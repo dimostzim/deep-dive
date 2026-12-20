@@ -1,7 +1,6 @@
 import {
   Check as CheckIcon,
   Compass,
-  FilePlus2,
   Globe,
   HelpCircle,
   Loader2,
@@ -12,10 +11,10 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import type {
   V2ActiveRunReport,
   V2FigureItem,
@@ -28,6 +27,7 @@ import {
   formatClaimProsePlain,
   formatClaimWhySentence,
   formatEvidenceRoleLabel,
+  formatEvidenceSourceLabel,
   formatPlainOutcomeLabel,
   formatRobustnessSummary,
   formatStaleReasonsPlain,
@@ -35,6 +35,7 @@ import {
   hasOpenDirectionBrief,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
+  sanitizeProgressMessage,
   stripClaimProsePrefix,
   truncatePlainText,
   type PlainOutcomeTone,
@@ -62,12 +63,14 @@ export interface DraftDocumentProps {
   allowWebSearch: boolean;
   answerSummary?: string;
   selectedClaimId?: string;
+  detailPane?: ReactNode;
   onUpdateMeta: (patch: { title?: string; question?: string; scopeNotes?: string }) => Promise<void>;
   onSelectQuestion: (question: string) => Promise<void>;
   onToggleAllowWebSearch: (allowWebSearch: boolean) => Promise<void>;
   onStartDirectionGrill: () => Promise<void>;
   onResolveDirectionGrill: (req: Omit<V2ResolveDirectionRequest, "choice">) => Promise<void>;
   onAddSources: () => void;
+  onOpenSourcesForData?: (claimId?: string) => void;
   onSearchPapers: () => Promise<void>;
   onStartIntake: () => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
@@ -81,6 +84,7 @@ export interface DraftDocumentProps {
   onTestClaim: (claimId: string) => Promise<void>;
   onSearchForClaim: (claimId: string, kind?: "papers" | "data" | "any") => Promise<void>;
   onOpenFigureLightbox?: (checkId: string) => void;
+  onStopRuns?: () => void;
   onAddHypothesis?: (
     text: string,
     options?: { explainsClaimId?: string; testImmediately?: boolean },
@@ -274,11 +278,22 @@ function toStatusDotTone(tone: PlainOutcomeTone): StatusDotTone {
   }
 }
 
-function StatusDot({ tone, label }: { tone: PlainOutcomeTone; label: string }) {
+function StatusDot({
+  tone,
+  label,
+  suffix,
+}: {
+  tone: PlainOutcomeTone;
+  label: string;
+  suffix?: string;
+}) {
   return (
     <span className={`v2-status-dot-row v2-status-dot-row--${toStatusDotTone(tone)}`}>
       <span className="v2-status-dot" aria-hidden="true" />
       <span className="v2-status-dot-label">{label}</span>
+      {suffix !== undefined && suffix !== "" && (
+        <span className="v2-status-dot-suffix">· {suffix}</span>
+      )}
     </span>
   );
 }
@@ -488,7 +503,6 @@ function formatLinkedHypothesesSummary(
     "fragile",
     "needs data",
     "untested",
-    "reported",
     "papers disagree",
     "needs rerun",
   ] as const;
@@ -496,7 +510,7 @@ function formatLinkedHypothesesSummary(
   for (const hyp of hypotheses) {
     const tone = resolvePlainOutcomeTone(hyp, checks, checkFreshness);
     const bucket =
-      tone === "held"
+      tone === "held" || tone === "reported"
         ? "supported"
         : tone === "ruled-out"
           ? "rejected"
@@ -504,13 +518,11 @@ function formatLinkedHypothesesSummary(
             ? "fragile"
             : tone === "needs-data"
               ? "needs data"
-              : tone === "reported"
-                ? "reported"
-                : tone === "papers-disagree"
-                  ? "papers disagree"
-                  : tone === "stale"
-                    ? "needs rerun"
-                    : "untested";
+              : tone === "papers-disagree"
+                ? "papers disagree"
+                : tone === "stale"
+                  ? "needs rerun"
+                  : "untested";
     counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
   }
 
@@ -568,9 +580,9 @@ function formatHypothesisObservedSummary(
   checks: Record<string, Check>,
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
 ): string | undefined {
-  const needs = getEffectiveNeedsData(evaluatedClaim, checks);
-  if (needs !== undefined) {
-    return `Needs data: ${resolveTextWithLiveValues(needs, checks, { checkFreshness })}`;
+  const tone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
+  if (tone === "needs-data") {
+    return undefined;
   }
   const robustness = formatRobustnessSummary(evaluatedClaim, checks, checkFreshness);
   if (robustness !== undefined && robustness.tone !== "ok") {
@@ -583,179 +595,45 @@ function formatHypothesisObservedSummary(
   return undefined;
 }
 
-function computeFixedMenuStyle(trigger: HTMLElement, estimatedHeight = 148): CSSProperties {
-  const rect = trigger.getBoundingClientRect();
-  const spaceBelow = window.innerHeight - rect.bottom;
-  const openAbove = spaceBelow < estimatedHeight && rect.top > estimatedHeight;
-  const right = Math.max(8, window.innerWidth - rect.right);
-  return openAbove
-    ? { bottom: Math.max(8, window.innerHeight - rect.top + 4), right }
-    : { top: Math.min(window.innerHeight - 16, rect.bottom + 4), right };
-}
-
-interface FindDataButtonProps {
-  claimId: string;
-  isBusy: boolean;
-  onSearchOnline: (claimId: string) => Promise<void>;
-  onAddFiles: () => void;
-}
-
-function FindDataMenuButton({ claimId, isBusy, onSearchOnline, onAddFiles }: FindDataButtonProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const [menuStyle, setMenuStyle] = useState<CSSProperties>();
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  useLayoutEffect(() => {
-    if (!isOpen || triggerRef.current === null) return;
-    setMenuStyle(computeFixedMenuStyle(triggerRef.current, 110));
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (
-        wrapRef.current !== null &&
-        !wrapRef.current.contains(target) &&
-        (menuRef.current === null || !menuRef.current.contains(target))
-      ) {
-        setIsOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setIsOpen(false);
-    };
-    const onScrollOrResize = (event: Event) => {
-      if (menuRef.current !== null && event.target instanceof Node && menuRef.current.contains(event.target)) {
-        return;
-      }
-      if (triggerRef.current === null || !triggerRef.current.isConnected) {
-        setIsOpen(false);
-        return;
-      }
-      const rect = triggerRef.current.getBoundingClientRect();
-      if (rect.bottom < 0 || rect.top > window.innerHeight) {
-        setIsOpen(false);
-        return;
-      }
-      setMenuStyle(computeFixedMenuStyle(triggerRef.current, 104));
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onScrollOrResize, true);
-    window.addEventListener("resize", onScrollOrResize);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onScrollOrResize, true);
-      window.removeEventListener("resize", onScrollOrResize);
-    };
-  }, [isOpen]);
-
-  const menuEl =
-    isOpen && typeof document !== "undefined"
-      ? createPortal(
-          <div
-            ref={menuRef}
-            className="v2-inline-popover-menu v2-inline-popover-menu--portal"
-            style={menuStyle}
-            role="menu"
-            aria-label="Find data options"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              className="v2-menu-item"
-              onClick={() => {
-                setIsOpen(false);
-                void onSearchOnline(claimId);
-              }}
-            >
-              <Globe size={13} strokeWidth={1.9} aria-hidden="true" />
-              <span>Search online</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="v2-menu-item"
-              onClick={() => {
-                setIsOpen(false);
-                onAddFiles();
-              }}
-            >
-              <FilePlus2 size={13} strokeWidth={1.9} aria-hidden="true" />
-              <span>Add my files</span>
-            </button>
-          </div>,
-          document.body,
-        )
-      : null;
-
-  return (
-    <div
-      ref={wrapRef}
-      className="v2-find-data-wrap"
-      onClick={(event) => event.stopPropagation()}
-    >
-      <button
-        ref={triggerRef}
-        type="button"
-        className="v2-row-action-btn"
-        disabled={isBusy}
-        aria-haspopup="menu"
-        aria-expanded={isOpen}
-        onClick={() => setIsOpen((open) => !open)}
-      >
-        {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
-        Find data
-      </button>
-      {menuEl}
-    </div>
-  );
+function claimHasDataCheck(evaluatedClaim: EvaluatedClaim, checks: Record<string, Check>): boolean {
+  return evaluatedClaim.claim.evidence.some((link) => {
+    const check = checks[link.checkId];
+    return check !== undefined && check.kind === "data";
+  });
 }
 
 interface ClaimRowActionsProps {
-  claimId: string;
   outcomeTone: PlainOutcomeTone;
+  isHypothesis: boolean;
+  hasDataCheck: boolean;
   isPinned: boolean;
   isBusy: boolean;
   isPinBusy: boolean;
   onChallenge: () => Promise<void>;
   onTest: () => Promise<void>;
-  onSearchForClaim: (claimId: string) => Promise<void>;
-  onAddSources: () => void;
   onPinToggle: () => Promise<void>;
   onStartEdit: () => void;
   onStartDismiss: () => void;
 }
 
 function ClaimRowActions({
-  claimId,
   outcomeTone,
+  isHypothesis,
+  hasDataCheck,
   isPinned,
   isBusy,
   isPinBusy,
   onChallenge,
   onTest,
-  onSearchForClaim,
-  onAddSources,
   onPinToggle,
   onStartEdit,
   onStartDismiss,
 }: ClaimRowActionsProps) {
+  const canStressTest =
+    !isHypothesis && hasDataCheck && (outcomeTone === "held" || outcomeTone === "fragile");
   return (
     <div className="v2-row-actions" onClick={(event) => event.stopPropagation()}>
-      {outcomeTone === "needs-data" ? (
-        <FindDataMenuButton
-          claimId={claimId}
-          isBusy={isBusy}
-          onSearchOnline={onSearchForClaim}
-          onAddFiles={onAddSources}
-        />
-      ) : outcomeTone === "not-tested" ? (
+      {isHypothesis && outcomeTone === "not-tested" && (
         <button
           type="button"
           className="v2-row-action-btn"
@@ -765,7 +643,9 @@ function ClaimRowActions({
           {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
           Test
         </button>
-      ) : (
+      )}
+
+      {canStressTest && (
         <div className="v2-hover-explain-anchor">
           <button
             type="button"
@@ -780,7 +660,6 @@ function ClaimRowActions({
             <div className="v2-hover-explain-title">Stress-test</div>
             <p className="v2-hover-explain-body">
               Runs new checks designed to break this finding—testing subgroups, confounders, or controls.
-              Results are added as evidence and may mark it Fragile or Rejected.
             </p>
           </div>
         </div>
@@ -799,8 +678,8 @@ function ClaimRowActions({
           <div className="v2-hover-explain-title">{isPinned ? "Unpin" : "Pin"}</div>
           <p className="v2-hover-explain-body">
             {isPinned
-              ? "Unlocks this finding so Full Auto can update it if new evidence arrives."
-              : "Locks this finding so Full Auto won't overwrite it without asking."}
+              ? "Unlocks this item so Full Auto can update it if new evidence arrives."
+              : "Locks this item so Full Auto won't overwrite it without asking."}
           </p>
         </div>
       </div>
@@ -809,21 +688,13 @@ function ClaimRowActions({
         Edit
       </button>
 
-      <div className="v2-hover-explain-anchor">
-        <button
-          type="button"
-          className="v2-row-action-btn v2-row-action-btn--danger"
-          onClick={onStartDismiss}
-        >
-          Dismiss
-        </button>
-        <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
-          <div className="v2-hover-explain-title">Dismiss</div>
-          <p className="v2-hover-explain-body">
-            Hides this finding from the active draft (you can restore it later).
-          </p>
-        </div>
-      </div>
+      <button
+        type="button"
+        className="v2-row-action-btn v2-row-action-btn--danger"
+        onClick={onStartDismiss}
+      >
+        Dismiss
+      </button>
     </div>
   );
 }
@@ -1012,16 +883,16 @@ interface HypothesisRowProps {
   figureByCheckId: ReadonlyMap<string, V2FigureItem>;
   pendingUpdates: TrackedChange[];
   selectedClaimId?: string;
+  isSplitView?: boolean;
   isBusy: boolean;
   isPinBusy: boolean;
   resolvingChangeIds: ReadonlySet<string>;
   onInspectClaim: (claimId: string, checkId?: string) => void;
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onOpenFigureLightbox?: (checkId: string) => void;
+  onOpenSourcesForData?: (claimId?: string) => void;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
-  onSearchForClaim: (claimId: string) => Promise<void>;
-  onAddSources: () => void;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onDismissClaim: (claimId: string, reason?: string) => Promise<void>;
@@ -1036,16 +907,16 @@ function HypothesisRow({
   figureByCheckId,
   pendingUpdates,
   selectedClaimId,
+  isSplitView,
   isBusy,
   isPinBusy,
   resolvingChangeIds,
   onInspectClaim,
   onInspectLiveValue,
   onOpenFigureLightbox,
+  onOpenSourcesForData,
   onChallengeClaim,
   onTestClaim,
-  onSearchForClaim,
-  onAddSources,
   onPinClaim,
   onEditClaim,
   onDismissClaim,
@@ -1066,6 +937,9 @@ function HypothesisRow({
   const isSelected = selectedClaimId === claimId;
   const tone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
   const label = formatPlainOutcomeLabel(evaluatedClaim, checks, checkFreshness);
+  const evidenceSource = formatEvidenceSourceLabel(evaluatedClaim, checks);
+  const effectiveNeedsData = tone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
+  const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
   const primaryFig = findPrimaryFigure(evaluatedClaim, figureByCheckId);
   const prediction = useMemo(() => formatHypothesisPrediction(evaluatedClaim), [evaluatedClaim]);
   const observedSummary = useMemo(
@@ -1117,21 +991,20 @@ function HypothesisRow({
     >
       <div className="v2-finding-head">
         <div className="v2-finding-badges">
-          <StatusDot tone={tone} label={label} />
+          <StatusDot tone={tone} label={label} suffix={evidenceSource} />
           {isPinned && <PinnedIndicator />}
         </div>
 
         {!isRetired && (
           <ClaimRowActions
-            claimId={claimId}
             outcomeTone={tone}
+            isHypothesis={true}
+            hasDataCheck={hasDataCheck}
             isPinned={isPinned}
             isBusy={isBusy}
             isPinBusy={isPinBusy}
             onChallenge={() => onChallengeClaim(claimId)}
             onTest={() => onTestClaim(claimId)}
-            onSearchForClaim={onSearchForClaim}
-            onAddSources={onAddSources}
             onPinToggle={() => onPinClaim(claimId, !isPinned)}
             onStartEdit={() => {
               setEditDraft(evaluatedClaim.claim.text);
@@ -1193,7 +1066,28 @@ function HypothesisRow({
         </p>
       )}
 
-      {primaryFig?.figureUrl !== undefined && (() => {
+      {effectiveNeedsData !== undefined && (
+        <div className="v2-needs-data-callout" role="note" onClick={(event) => event.stopPropagation()}>
+          <HelpCircle size={13} strokeWidth={2.1} aria-hidden="true" />
+          <span className="v2-needs-data-text">
+            <strong>Needs data:</strong> {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
+          </span>
+          {onOpenSourcesForData !== undefined && (
+            <button
+              type="button"
+              className="v2-needs-data-link"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenSourcesForData(claimId);
+              }}
+            >
+              Add data
+            </button>
+          )}
+        </div>
+      )}
+
+      {!isSplitView && primaryFig?.figureUrl !== undefined && (() => {
         const figTitle = resolveTextWithLiveValues(primaryFig.checkTitle, checks, { checkFreshness });
         return (
           <button
@@ -1262,20 +1156,16 @@ interface FindingCardProps {
   linkedHypotheses: EvaluatedClaim[];
   pendingUpdates: TrackedChange[];
   selectedClaimId?: string;
+  isSplitView?: boolean;
   busyClaimIds: ReadonlySet<string>;
   pinBusyClaimIds: ReadonlySet<string>;
   resolvingChangeIds: ReadonlySet<string>;
   onInspectClaim: (claimId: string, checkId?: string) => void;
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onOpenFigureLightbox?: (checkId: string) => void;
-  onAddHypothesis?: (
-    text: string,
-    options?: { explainsClaimId?: string; testImmediately?: boolean },
-  ) => Promise<void>;
+  onOpenSourcesForData?: (claimId?: string) => void;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
-  onSearchForClaim: (claimId: string) => Promise<void>;
-  onAddSources: () => void;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onDismissClaim: (claimId: string, reason?: string) => Promise<void>;
@@ -1291,17 +1181,16 @@ function FindingCard({
   linkedHypotheses,
   pendingUpdates,
   selectedClaimId,
+  isSplitView,
   busyClaimIds,
   pinBusyClaimIds,
   resolvingChangeIds,
   onInspectClaim,
   onInspectLiveValue,
   onOpenFigureLightbox,
-  onAddHypothesis,
+  onOpenSourcesForData,
   onChallengeClaim,
   onTestClaim,
-  onSearchForClaim,
-  onAddSources,
   onPinClaim,
   onEditClaim,
   onDismissClaim,
@@ -1315,7 +1204,6 @@ function FindingCard({
   const [isDismissOpen, setIsDismissOpen] = useState(false);
   const [dismissReason, setDismissReason] = useState("");
   const [isDismissing, setIsDismissing] = useState(false);
-  const [isAddingHyp, setIsAddingHyp] = useState(false);
 
   const claimId = evaluatedClaim.claim.id;
   const isSelected = selectedClaimId === claimId;
@@ -1324,7 +1212,10 @@ function FindingCard({
   const isPinned = evaluatedClaim.claim.reviewState !== "unreviewed";
   const outcomeTone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
   const outcomeLabel = formatPlainOutcomeLabel(evaluatedClaim, checks, checkFreshness);
-  const effectiveNeedsData = getEffectiveNeedsData(evaluatedClaim, checks);
+  const evidenceSource = formatEvidenceSourceLabel(evaluatedClaim, checks);
+  const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
+  const effectiveNeedsData =
+    outcomeTone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
   const primaryFigure = findPrimaryFigure(evaluatedClaim, figureByCheckId);
   const robustness = useMemo(
     () => formatRobustnessSummary(evaluatedClaim, checks, checkFreshness),
@@ -1379,27 +1270,26 @@ function FindingCard({
       id={`v2-claim-${claimId}`}
       className={isSelected ? "v2-finding-card v2-finding-card--selected" : "v2-finding-card"}
       onClick={() => {
-        if (!isEditing && !isDismissOpen && !isAddingHyp) {
+        if (!isEditing && !isDismissOpen) {
           onInspectClaim(claimId);
         }
       }}
     >
       <div className="v2-finding-head">
         <div className="v2-finding-badges">
-          <StatusDot tone={outcomeTone} label={outcomeLabel} />
+          <StatusDot tone={outcomeTone} label={outcomeLabel} suffix={evidenceSource} />
           {isPinned && <PinnedIndicator />}
         </div>
 
         <ClaimRowActions
-          claimId={claimId}
           outcomeTone={outcomeTone}
+          isHypothesis={false}
+          hasDataCheck={hasDataCheck}
           isPinned={isPinned}
           isBusy={isBusy}
           isPinBusy={isPinBusy}
           onChallenge={() => onChallengeClaim(claimId)}
           onTest={() => onTestClaim(claimId)}
-          onSearchForClaim={onSearchForClaim}
-          onAddSources={onAddSources}
           onPinToggle={() => onPinClaim(claimId, !isPinned)}
           onStartEdit={() => {
             setEditText(evaluatedClaim.claim.text);
@@ -1455,15 +1345,27 @@ function FindingCard({
       )}
 
       {effectiveNeedsData !== undefined && (
-        <div className="v2-needs-data-callout" role="note">
+        <div className="v2-needs-data-callout" role="note" onClick={(event) => event.stopPropagation()}>
           <HelpCircle size={13} strokeWidth={2.1} aria-hidden="true" />
-          <span>
+          <span className="v2-needs-data-text">
             <strong>Needs data:</strong> {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
           </span>
+          {onOpenSourcesForData !== undefined && (
+            <button
+              type="button"
+              className="v2-needs-data-link"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenSourcesForData(claimId);
+              }}
+            >
+              Add data
+            </button>
+          )}
         </div>
       )}
 
-      {primaryFigure !== undefined && primaryFigure.figureUrl !== undefined && (() => {
+      {!isSplitView && primaryFigure !== undefined && primaryFigure.figureUrl !== undefined && (() => {
         const figTitle = resolveTextWithLiveValues(primaryFigure.checkTitle, checks, { checkFreshness });
         return (
           <figure className="v2-claim-figure" onClick={(event) => event.stopPropagation()}>
@@ -1545,7 +1447,7 @@ function FindingCard({
         />
       ))}
 
-      {linkedHypSummary !== undefined ? (
+      {linkedHypSummary !== undefined && (
         <button
           type="button"
           className="v2-finding-hyp-link"
@@ -1557,24 +1459,6 @@ function FindingCard({
           }}
         >
           {linkedHypSummary}
-        </button>
-      ) : isAddingHyp ? (
-        <AddHypothesisForm
-          placeholder="What could explain this finding?"
-          explainsClaimId={claimId}
-          onAddHypothesis={onAddHypothesis}
-          onClose={() => setIsAddingHyp(false)}
-        />
-      ) : (
-        <button
-          type="button"
-          className="v2-finding-hyp-link"
-          onClick={(event) => {
-            event.stopPropagation();
-            setIsAddingHyp(true);
-          }}
-        >
-          + Add hypothesis
         </button>
       )}
     </article>
@@ -1620,6 +1504,7 @@ function DirectionGrillCard({
   );
   const [otherTextByQuestion, setOtherTextByQuestion] = useState<Record<string, string>>({});
   const [resolvingAction, setResolvingAction] = useState<"apply" | "skip">();
+  const [pickingOptionId, setPickingOptionId] = useState<string>();
   const [optimisticWebSearch, setOptimisticWebSearch] = useState<boolean>();
   const [isTogglingWeb, setIsTogglingWeb] = useState(false);
   const [localError, setLocalError] = useState<string>();
@@ -1630,6 +1515,7 @@ function DirectionGrillCard({
   useEffect(() => {
     setSelectedByQuestion(buildInitialDirectionSelections(directionBrief.questions));
     setOtherTextByQuestion({});
+    setPickingOptionId(undefined);
     setOptimisticWebSearch(undefined);
     setLocalError(undefined);
   }, [projectId, directionBrief.createdAt]);
@@ -1649,6 +1535,44 @@ function DirectionGrillCard({
     } finally {
       setOptimisticWebSearch(undefined);
       setIsTogglingWeb(false);
+    }
+  }
+
+  async function handlePickQuestionCard(questionId: string, optionId: string) {
+    if (resolvingAction !== undefined) return;
+    setResolvingAction("apply");
+    setPickingOptionId(optionId);
+    setLocalError(undefined);
+    try {
+      await onResolveDirectionGrill({
+        action: "apply",
+        answers: { [questionId]: { optionId } },
+        allowWebSearch: effectiveAllowWebSearch,
+      });
+    } catch (err) {
+      setLocalError((err as Error).message);
+    } finally {
+      setResolvingAction(undefined);
+      setPickingOptionId(undefined);
+    }
+  }
+
+  async function handleSubmitCustomDirectionQuestion(questionId: string, event: FormEvent) {
+    event.preventDefault();
+    const trimmed = (otherTextByQuestion[questionId] ?? "").trim();
+    if (trimmed === "" || resolvingAction !== undefined) return;
+    setResolvingAction("apply");
+    setLocalError(undefined);
+    try {
+      await onResolveDirectionGrill({
+        action: "apply",
+        answers: { [questionId]: { otherText: trimmed } },
+        allowWebSearch: effectiveAllowWebSearch,
+      });
+    } catch (err) {
+      setLocalError((err as Error).message);
+    } finally {
+      setResolvingAction(undefined);
     }
   }
 
@@ -1696,6 +1620,111 @@ function DirectionGrillCard({
   }
 
   const isBusy = resolvingAction !== undefined;
+  const isQuestionSelectionOnly =
+    directionBrief.questions.length === 1 &&
+    directionBrief.questions[0]!.effect === "sets-question";
+
+  if (isQuestionSelectionOnly) {
+    const q = directionBrief.questions[0]!;
+    const customDraft = otherTextByQuestion[q.id] ?? "";
+    return (
+      <section className="v2-direction-card v2-direction-card--cards" aria-label="Pick a direction to investigate">
+        {resolvedOverview !== undefined && (
+          <div className="v2-source-overview v2-direction-overview">
+            <span className="v2-doc-kicker">Source overview</span>
+            <p className="v2-source-overview-text">{resolvedOverview}</p>
+          </div>
+        )}
+
+        <div className="v2-direction-cards-block">
+          <span className="v2-doc-kicker">Pick a direction to investigate</span>
+          <div className="v2-suggested-cards">
+            {q.options.map((opt) => {
+              const resolvedLabel = resolveInline(opt.label);
+              const isPicking = pickingOptionId === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="v2-suggested-card"
+                  disabled={isBusy}
+                  onClick={() => void handlePickQuestionCard(q.id, opt.id)}
+                >
+                  <Sparkles size={14} strokeWidth={2} className="v2-accent-icon" aria-hidden="true" />
+                  <span className="v2-suggested-card-body">
+                    <span className="v2-suggested-card-text">{resolvedLabel}</span>
+                    {opt.recommended === true && (
+                      <span className="v2-suggested-card-rec">Recommended</span>
+                    )}
+                  </span>
+                  {isPicking && <Loader2 size={13} className="v2-spin" aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>
+
+          <form
+            className="v2-custom-question-form"
+            onSubmit={(event) => void handleSubmitCustomDirectionQuestion(q.id, event)}
+          >
+            <input
+              type="text"
+              className="v2-input"
+              value={customDraft}
+              disabled={isBusy}
+              onChange={(event) =>
+                setOtherTextByQuestion((prev) => ({
+                  ...prev,
+                  [q.id]: event.target.value,
+                }))
+              }
+              placeholder="Or type your own question…"
+              aria-label="Or type your own question"
+            />
+            <button
+              type="submit"
+              className="v2-btn v2-btn--primary v2-btn--sm"
+              disabled={isBusy || customDraft.trim() === ""}
+            >
+              {resolvingAction === "apply" && pickingOptionId === undefined && (
+                <Loader2 size={12} className="v2-spin" aria-hidden="true" />
+              )}
+              Continue
+            </button>
+          </form>
+        </div>
+
+        {localError !== undefined && <p className="v2-inline-error">{localError}</p>}
+
+        <div className="v2-direction-footer">
+          <label className="v2-direction-web-toggle">
+            <input
+              type="checkbox"
+              checked={effectiveAllowWebSearch}
+              disabled={isTogglingWeb || isBusy}
+              onChange={(event) => void handleToggleWeb(event.target.checked)}
+            />
+            <Globe size={13} strokeWidth={2} className="v2-muted-icon" aria-hidden="true" />
+            <span>Allow web search — search online if data is missing</span>
+          </label>
+
+          <div className="v2-direction-actions">
+            <button
+              type="button"
+              className="v2-btn v2-btn--secondary"
+              disabled={isBusy}
+              onClick={() => void handleSkip()}
+            >
+              {resolvingAction === "skip" && (
+                <Loader2 size={13} className="v2-spin" aria-hidden="true" />
+              )}
+              Skip &amp; run now
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="v2-direction-card" aria-label="Align your direction">
@@ -1704,9 +1733,6 @@ function DirectionGrillCard({
           <Compass size={16} strokeWidth={2} className="v2-accent-icon" aria-hidden="true" />
           <h2 className="v2-direction-title">Align your direction</h2>
         </div>
-        <p className="v2-direction-subtitle">
-          Pick how Deep Dive should focus on your files—defaults are already selected.
-        </p>
       </div>
 
       {resolvedOverview !== undefined && (
@@ -1847,7 +1873,7 @@ function DirectionGrillCard({
             ) : (
               <Play size={13} strokeWidth={2.2} aria-hidden="true" />
             )}
-            Start investigation
+            {isQuestionSelectionOnly ? "Continue" : "Start investigation"}
           </button>
         </div>
       </div>
@@ -1866,12 +1892,14 @@ export function DraftDocument({
   allowWebSearch,
   answerSummary,
   selectedClaimId,
+  detailPane,
   onUpdateMeta,
   onSelectQuestion,
   onToggleAllowWebSearch,
   onStartDirectionGrill,
   onResolveDirectionGrill,
   onAddSources,
+  onOpenSourcesForData,
   onSearchPapers,
   onStartIntake,
   onEditClaim,
@@ -1885,6 +1913,7 @@ export function DraftDocument({
   onTestClaim,
   onSearchForClaim,
   onOpenFigureLightbox,
+  onStopRuns,
   onAddHypothesis,
 }: DraftDocumentProps) {
   const { project } = evaluated;
@@ -1895,10 +1924,10 @@ export function DraftDocument({
   const [savingMeta, setSavingMeta] = useState(false);
   const [metaError, setMetaError] = useState<string>();
 
+  const isSplitView = detailPane !== undefined;
   const [resolvingChangeIds, setResolvingChangeIds] = useState<ReadonlySet<string>>(() => new Set());
   const [busyClaimIds, setBusyClaimIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pinBusyClaimIds, setPinBusyClaimIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [isStartingIntake, setIsStartingIntake] = useState(false);
   const [isStartingDirection, setIsStartingDirection] = useState(false);
   const [isSkippingDirectionProgress, setIsSkippingDirectionProgress] = useState(false);
   const [isSearchingPapers, setIsSearchingPapers] = useState(false);
@@ -2000,6 +2029,10 @@ export function DraftDocument({
     return rest;
   }, [project, directionBrief]);
   const isDirectionBriefOpen = hasOpenDirectionBrief(projectForDirection);
+  const hasParallelWorkers = useMemo(
+    () => activeRuns.some((run) => run.workers !== undefined && run.workers.length > 0),
+    [activeRuns],
+  );
   const showDirectionProgress = directionRun !== undefined && activeClaims.length === 0;
   const showDirectionCard = !showDirectionProgress && isDirectionBriefOpen;
   const showBlankQuestionPicker =
@@ -2013,7 +2046,8 @@ export function DraftDocument({
     if (raw === undefined || raw === "") {
       return "Reviewing your files to suggest focus areas and next steps…";
     }
-    const resolved = resolveTextWithLiveValues(raw, project.checks, {
+    const sanitized = sanitizeProgressMessage(raw, "direction");
+    const resolved = resolveTextWithLiveValues(sanitized, project.checks, {
       checkFreshness: evaluated.checkFreshness,
     }).trim();
     const normalized = resolved.replace(/[….]+$/, "").trim().toLowerCase();
@@ -2022,6 +2056,14 @@ export function DraftDocument({
     }
     return resolved;
   }, [directionRun?.progress, project.checks, evaluated.checkFreshness]);
+
+  const isRunning = activeRuns.length > 0;
+  useEffect(() => {
+    if (isRunning && editingQuestion) {
+      setEditingQuestion(false);
+      setQuestionDraft(project.question);
+    }
+  }, [isRunning, editingQuestion, project.question]);
 
   async function commitQuestion() {
     setSavingMeta(true);
@@ -2143,8 +2185,36 @@ export function DraftDocument({
     );
   }
 
+  async function handleContinueAnalysis() {
+    if (isStartingDirection) return;
+    setIsStartingDirection(true);
+    setMetaError(undefined);
+    try {
+      const unsavedQuestion = questionDraft.trim();
+      if (editingQuestion && unsavedQuestion !== "" && unsavedQuestion !== project.question.trim()) {
+        await onUpdateMeta({ question: unsavedQuestion });
+        setEditingQuestion(false);
+      } else if (editingQuestion) {
+        setEditingQuestion(false);
+      }
+      await onStartDirectionGrill();
+    } catch (err) {
+      setMetaError((err as Error).message);
+    } finally {
+      setIsStartingDirection(false);
+    }
+  }
+
   return (
-    <div className="v2-draft-page">
+    <div
+      className={
+        isSplitView
+          ? "v2-draft-page v2-draft-page--board v2-draft-page--split"
+          : hasAnyContent
+            ? "v2-draft-page v2-draft-page--board"
+            : "v2-draft-page"
+      }
+    >
       <header className="v2-doc-header">
         {showBlankQuestionPicker ? (
           <section className="v2-suggested-questions-block" aria-label="Choose a question">
@@ -2197,10 +2267,10 @@ export function DraftDocument({
               </button>
             </form>
           </section>
-        ) : showDirectionCard && project.question.trim() === "" ? null : (
+        ) : (showDirectionCard || showDirectionProgress) && project.question.trim() === "" ? null : (
           <div className="v2-doc-question-block">
             <span className="v2-doc-kicker">Question</span>
-            {editingQuestion ? (
+            {editingQuestion && !isRunning ? (
               <form
                 className="v2-inline-edit-form"
                 onSubmit={(event) => {
@@ -2236,6 +2306,12 @@ export function DraftDocument({
                   Cancel
                 </button>
               </form>
+            ) : isRunning ? (
+              <div className="v2-doc-question-readonly">
+                <h1 className="v2-doc-question">
+                  {project.question.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
+                </h1>
+              </div>
             ) : (
               <button
                 type="button"
@@ -2268,29 +2344,41 @@ export function DraftDocument({
       {showDirectionProgress && (
         <section className="v2-draft-empty" aria-label="Aligning direction">
           <div className="v2-intake-progress-card v2-direction-progress-card">
-            <Loader2 size={18} className="v2-spin v2-accent-icon" aria-hidden="true" />
+            <Loader2 size={16} className="v2-spin v2-accent-icon" aria-hidden="true" />
             <div className="v2-direction-progress-copy">
               <h2 className="v2-intake-title">Scanning your files to align direction…</h2>
               <p className="v2-intake-subtitle">{resolvedDirectionProgressSubtitle}</p>
             </div>
-            {project.question.trim() !== "" && (
-              <button
-                type="button"
-                className="v2-btn v2-btn--secondary v2-btn--sm"
-                disabled={isSkippingDirectionProgress}
-                onClick={() => {
-                  setIsSkippingDirectionProgress(true);
-                  void onResolveDirectionGrill({ action: "skip" }).finally(() =>
-                    setIsSkippingDirectionProgress(false),
-                  );
-                }}
-              >
-                {isSkippingDirectionProgress && (
-                  <Loader2 size={12} className="v2-spin" aria-hidden="true" />
-                )}
-                Skip &amp; run now
-              </button>
-            )}
+            <div className="v2-progress-row-actions">
+              {project.question.trim() !== "" && (
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--secondary v2-btn--sm"
+                  disabled={isSkippingDirectionProgress}
+                  onClick={() => {
+                    setIsSkippingDirectionProgress(true);
+                    void onResolveDirectionGrill({ action: "skip" }).finally(() =>
+                      setIsSkippingDirectionProgress(false),
+                    );
+                  }}
+                >
+                  {isSkippingDirectionProgress && (
+                    <Loader2 size={12} className="v2-spin" aria-hidden="true" />
+                  )}
+                  Skip &amp; run now
+                </button>
+              )}
+              {onStopRuns !== undefined && (
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--ghost v2-btn--xs v2-status-stop-btn"
+                  onClick={onStopRuns}
+                >
+                  <Square size={10} fill="currentColor" aria-hidden="true" />
+                  Stop
+                </button>
+              )}
+            </div>
           </div>
         </section>
       )}
@@ -2308,78 +2396,73 @@ export function DraftDocument({
         />
       )}
 
-      {!hasAnyContent && !showBlankQuestionPicker && !showDirectionProgress && !showDirectionCard ? (
+      {!hasAnyContent && !showBlankQuestionPicker && !showDirectionProgress && !showDirectionCard && (
         <section className="v2-draft-empty" aria-label="Getting started">
           {activeRuns.length > 0 ? (
-            <div className="v2-intake-progress-card">
-              <Loader2 size={18} className="v2-spin v2-accent-icon" aria-hidden="true" />
-              <div>
-                <h2 className="v2-intake-title">
-                  {formatActiveRunLabelPlain(
-                    activeRuns[0]!,
-                    evaluated.claims,
-                    project.checks,
-                    evaluated.checkFreshness,
-                  )}
-                </h2>
-                <p className="v2-intake-subtitle">
-                  {activeRuns[0]!.progress
-                    ? resolveTextWithLiveValues(activeRuns[0]!.progress, project.checks, {
-                        checkFreshness: evaluated.checkFreshness,
-                      })
-                    : "Reading your files and drafting initial findings…"}
-                </p>
+            hasParallelWorkers ? null : (
+              <div className="v2-intake-progress-card">
+                <Loader2 size={16} className="v2-spin v2-accent-icon" aria-hidden="true" />
+                <div className="v2-direction-progress-copy">
+                  <h2 className="v2-intake-title">
+                    {formatActiveRunLabelPlain(
+                      activeRuns[0]!,
+                      evaluated.claims,
+                      project.checks,
+                      evaluated.checkFreshness,
+                    )}
+                  </h2>
+                  <p className="v2-intake-subtitle">
+                    {activeRuns[0]!.progress
+                      ? resolveTextWithLiveValues(
+                          sanitizeProgressMessage(activeRuns[0]!.progress, activeRuns[0]!.kind),
+                          project.checks,
+                          { checkFreshness: evaluated.checkFreshness },
+                        )
+                      : "Reading your files and drafting initial findings…"}
+                  </p>
+                </div>
+                {onStopRuns !== undefined && (
+                  <div className="v2-progress-row-actions">
+                    <button
+                      type="button"
+                      className="v2-btn v2-btn--ghost v2-btn--xs v2-status-stop-btn"
+                      onClick={onStopRuns}
+                    >
+                      <Square size={10} fill="currentColor" aria-hidden="true" />
+                      Stop
+                    </button>
+                  </div>
+                )}
               </div>
-            </div>
+            )
           ) : (
             <div className="v2-empty-box">
               <h2 className="v2-empty-title">Your project is ready</h2>
               <p className="v2-empty-subtitle">
                 {sources.length > 0
                   ? "Analyze your files to extract findings and testable hypotheses, or ask a question below."
-                  : "Drop PDFs, CSV, or TSV files anywhere here, search for papers online, or ask a question below."}
+                  : "Drop papers and data files anywhere here, search for papers online, or ask a question below."}
               </p>
               <div className="v2-empty-actions">
                 {sources.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      className="v2-btn v2-btn--primary"
-                      disabled={isStartingIntake || isStartingDirection}
-                      onClick={() => {
-                        setIsStartingIntake(true);
-                        void onStartIntake().finally(() => setIsStartingIntake(false));
-                      }}
-                    >
-                      {isStartingIntake ? (
-                        <Loader2 size={14} className="v2-spin" aria-hidden="true" />
-                      ) : (
-                        <Play size={14} strokeWidth={2.2} aria-hidden="true" />
-                      )}
-                      Analyze files
-                    </button>
-                    <button
-                      type="button"
-                      className="v2-btn v2-btn--secondary"
-                      disabled={isStartingDirection || isStartingIntake}
-                      onClick={() => {
-                        setIsStartingDirection(true);
-                        void onStartDirectionGrill().finally(() => setIsStartingDirection(false));
-                      }}
-                    >
-                      {isStartingDirection ? (
-                        <Loader2 size={14} className="v2-spin" aria-hidden="true" />
-                      ) : (
-                        <Compass size={14} strokeWidth={2} aria-hidden="true" />
-                      )}
-                      Align direction
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--primary"
+                    disabled={isStartingDirection}
+                    onClick={() => void handleContinueAnalysis()}
+                  >
+                    {isStartingDirection ? (
+                      <Loader2 size={14} className="v2-spin" aria-hidden="true" />
+                    ) : (
+                      <Play size={14} strokeWidth={2.2} aria-hidden="true" />
+                    )}
+                    Continue analysis
+                  </button>
                 ) : (
                   <>
                     <button type="button" className="v2-btn v2-btn--primary" onClick={onAddSources}>
                       <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
-                      Add files
+                      Add from my files
                     </button>
                     <button
                       type="button"
@@ -2395,7 +2478,7 @@ export function DraftDocument({
                       ) : (
                         <Search size={14} strokeWidth={2} aria-hidden="true" />
                       )}
-                      Find papers
+                      Search online
                     </button>
                   </>
                 )}
@@ -2403,44 +2486,163 @@ export function DraftDocument({
             </div>
           )}
         </section>
-      ) : (
-        <>
-          {mainFindings.length > 0 && (
-            <section className="v2-findings-section v2-findings-stream" aria-label="Findings">
-              <div className="v2-section-heading-row">
-                <h2 className="v2-section-title">Findings</h2>
-              </div>
-              {mainFindings.map((claim) => (
-                <FindingCard
-                  key={claim.claim.id}
-                  evaluatedClaim={claim}
-                  checks={project.checks}
-                  checkFreshness={evaluated.checkFreshness}
-                  figureByCheckId={figureByCheckId}
-                  linkedHypotheses={hypothesesByFindingId.get(claim.claim.id) ?? []}
-                  pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
-                  selectedClaimId={selectedClaimId}
-                  busyClaimIds={busyClaimIds}
-                  pinBusyClaimIds={pinBusyClaimIds}
-                  resolvingChangeIds={resolvingChangeIds}
-                  onInspectClaim={onInspectClaim}
-                  onInspectLiveValue={onInspectLiveValue}
-                  onOpenFigureLightbox={onOpenFigureLightbox}
-                  onAddHypothesis={onAddHypothesis}
-                  onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
-                  onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
-                  onSearchForClaim={(id) => runBusyClaimAction(id, () => onSearchForClaim(id, "data"))}
-                  onAddSources={onAddSources}
-                  onPinClaim={handlePin}
-                  onEditClaim={onEditClaim}
-                  onDismissClaim={onDismissClaim}
-                  onAcceptChange={handleAccept}
-                  onRejectChange={handleReject}
-                />
-              ))}
-            </section>
-          )}
+      )}
 
+      {hasAnyContent && (() => {
+        const findingsColumn = (
+          <>
+            {mainFindings.length > 0 && (
+              <section className="v2-findings-section v2-findings-stream" aria-label="Findings">
+                <div className="v2-section-heading-row">
+                  <h2 className="v2-section-title">Findings</h2>
+                </div>
+                {mainFindings.map((claim) => (
+                  <FindingCard
+                    key={claim.claim.id}
+                    evaluatedClaim={claim}
+                    checks={project.checks}
+                    checkFreshness={evaluated.checkFreshness}
+                    figureByCheckId={figureByCheckId}
+                    linkedHypotheses={hypothesesByFindingId.get(claim.claim.id) ?? []}
+                    pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
+                    selectedClaimId={selectedClaimId}
+                    isSplitView={isSplitView}
+                    busyClaimIds={busyClaimIds}
+                    pinBusyClaimIds={pinBusyClaimIds}
+                    resolvingChangeIds={resolvingChangeIds}
+                    onInspectClaim={onInspectClaim}
+                    onInspectLiveValue={onInspectLiveValue}
+                    onOpenFigureLightbox={onOpenFigureLightbox}
+                    onOpenSourcesForData={onOpenSourcesForData}
+                    onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
+                    onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
+                    onPinClaim={handlePin}
+                    onEditClaim={onEditClaim}
+                    onDismissClaim={onDismissClaim}
+                    onAcceptChange={handleAccept}
+                    onRejectChange={handleReject}
+                  />
+                ))}
+              </section>
+            )}
+
+            {backgroundFindings.length > 0 && (
+              <details className="v2-background-section">
+                <summary className="v2-collapsible-summary">
+                  <span>Background &amp; context ({backgroundFindings.length})</span>
+                </summary>
+                <div className="v2-findings-stream v2-findings-stream--nested">
+                  {backgroundFindings.map((claim) => (
+                    <FindingCard
+                      key={claim.claim.id}
+                      evaluatedClaim={claim}
+                      checks={project.checks}
+                      checkFreshness={evaluated.checkFreshness}
+                      figureByCheckId={figureByCheckId}
+                      linkedHypotheses={hypothesesByFindingId.get(claim.claim.id) ?? []}
+                      pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
+                      selectedClaimId={selectedClaimId}
+                      isSplitView={isSplitView}
+                      busyClaimIds={busyClaimIds}
+                      pinBusyClaimIds={pinBusyClaimIds}
+                      resolvingChangeIds={resolvingChangeIds}
+                      onInspectClaim={onInspectClaim}
+                      onInspectLiveValue={onInspectLiveValue}
+                      onOpenFigureLightbox={onOpenFigureLightbox}
+                      onOpenSourcesForData={onOpenSourcesForData}
+                      onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
+                      onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
+                      onPinClaim={handlePin}
+                      onEditClaim={onEditClaim}
+                      onDismissClaim={onDismissClaim}
+                      onAcceptChange={handleAccept}
+                      onRejectChange={handleReject}
+                    />
+                  ))}
+                </div>
+              </details>
+            )}
+
+            {retiredOtherClaims.length > 0 && (
+              <details className="v2-ruled-out-section" data-section="rejected-dismissed">
+                <summary className="v2-collapsible-summary">
+                  <span>Rejected &amp; dismissed ({retiredOtherClaims.length})</span>
+                </summary>
+                <div className="v2-ruled-out-list">
+                  {retiredOtherClaims.map((retired) => renderRetiredCard(retired))}
+                </div>
+              </details>
+            )}
+
+            {legacyAddClaimChanges.length > 0 && (
+              <section className="v2-legacy-proposals" aria-label="Proposed findings">
+                <div className="v2-section-header">
+                  <h2 className="v2-section-title">Proposed findings</h2>
+                  <span className="v2-count-pill">{legacyAddClaimChanges.length}</span>
+                </div>
+                <div className="v2-changes-list">
+                  {legacyAddClaimChanges.map((change) => {
+                    const isBusy = resolvingChangeIds.has(change.id);
+                    const resolvedProposal = stripClaimProsePrefix(
+                      resolveTextWithLiveValues(change.proposedText ?? "", project.checks, {
+                        checkFreshness: evaluated.checkFreshness,
+                      }),
+                    );
+                    const resolvedReason = resolveTextWithLiveValues(change.reason, project.checks, {
+                      checkFreshness: evaluated.checkFreshness,
+                    });
+                    const proposedFig = (change.proposedEvidence ?? [])
+                      .map((link) => figureByCheckId.get(link.checkId))
+                      .find((fig) => fig?.figureUrl !== undefined);
+
+                    return (
+                      <article key={change.id} className="v2-change-card v2-change-card--add">
+                        <p className="v2-change-proposed">{resolvedProposal}</p>
+                        {proposedFig?.figureUrl !== undefined && (
+                          <div className="v2-figure-surface v2-figure-surface--inline">
+                            <img
+                              src={proposedFig.figureUrl}
+                              alt={resolveTextWithLiveValues(proposedFig.checkTitle, project.checks, {
+                                checkFreshness: evaluated.checkFreshness,
+                              })}
+                              className="v2-figure-img"
+                              loading="lazy"
+                            />
+                          </div>
+                        )}
+                        {resolvedReason.trim() !== "" && (
+                          <p className="v2-change-reason">{resolvedReason}</p>
+                        )}
+                        <div className="v2-change-actions">
+                          <button
+                            type="button"
+                            className="v2-btn v2-btn--accept v2-btn--xs"
+                            disabled={isBusy}
+                            onClick={() => void handleAccept(change.id)}
+                          >
+                            <CheckIcon size={12} strokeWidth={2.3} aria-hidden="true" />
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            className="v2-btn v2-btn--ghost v2-btn--xs"
+                            disabled={isBusy}
+                            onClick={() => void handleReject(change.id)}
+                          >
+                            <X size={12} strokeWidth={2.2} aria-hidden="true" />
+                            Dismiss
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </>
+        );
+
+        const hypothesesColumn = (
           <section className="v2-hypotheses-top-section" aria-label="Hypotheses">
             <div className="v2-section-heading-row">
               <h2 className="v2-section-title">Hypotheses</h2>
@@ -2505,16 +2707,16 @@ export function DraftDocument({
                       figureByCheckId={figureByCheckId}
                       pendingUpdates={pendingByClaimId.get(hyp.claim.id) ?? []}
                       selectedClaimId={selectedClaimId}
+                      isSplitView={isSplitView}
                       isBusy={busyClaimIds.has(hyp.claim.id)}
                       isPinBusy={pinBusyClaimIds.has(hyp.claim.id)}
                       resolvingChangeIds={resolvingChangeIds}
                       onInspectClaim={onInspectClaim}
                       onInspectLiveValue={onInspectLiveValue}
                       onOpenFigureLightbox={onOpenFigureLightbox}
+                      onOpenSourcesForData={onOpenSourcesForData}
                       onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
                       onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
-                      onSearchForClaim={(id) => runBusyClaimAction(id, () => onSearchForClaim(id, "data"))}
-                      onAddSources={onAddSources}
                       onPinClaim={handlePin}
                       onEditClaim={onEditClaim}
                       onDismissClaim={onDismissClaim}
@@ -2526,123 +2728,27 @@ export function DraftDocument({
               </div>
             ))}
           </section>
+        );
 
-          {backgroundFindings.length > 0 && (
-            <details className="v2-background-section">
-              <summary className="v2-collapsible-summary">
-                <span>Background &amp; context ({backgroundFindings.length})</span>
-              </summary>
-              <div className="v2-findings-stream v2-findings-stream--nested">
-                {backgroundFindings.map((claim) => (
-                  <FindingCard
-                    key={claim.claim.id}
-                    evaluatedClaim={claim}
-                    checks={project.checks}
-                    checkFreshness={evaluated.checkFreshness}
-                    figureByCheckId={figureByCheckId}
-                    linkedHypotheses={hypothesesByFindingId.get(claim.claim.id) ?? []}
-                    pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
-                    selectedClaimId={selectedClaimId}
-                    busyClaimIds={busyClaimIds}
-                    pinBusyClaimIds={pinBusyClaimIds}
-                    resolvingChangeIds={resolvingChangeIds}
-                    onInspectClaim={onInspectClaim}
-                    onInspectLiveValue={onInspectLiveValue}
-                    onOpenFigureLightbox={onOpenFigureLightbox}
-                    onAddHypothesis={onAddHypothesis}
-                    onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
-                    onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
-                    onSearchForClaim={(id) => runBusyClaimAction(id, () => onSearchForClaim(id, "data"))}
-                    onAddSources={onAddSources}
-                    onPinClaim={handlePin}
-                    onEditClaim={onEditClaim}
-                    onDismissClaim={onDismissClaim}
-                    onAcceptChange={handleAccept}
-                    onRejectChange={handleReject}
-                  />
-                ))}
+        if (detailPane !== undefined) {
+          return (
+            <div className="v2-split-layout">
+              <div className="v2-split-master">
+                {findingsColumn}
+                {hypothesesColumn}
               </div>
-            </details>
-          )}
+              <div className="v2-split-detail">{detailPane}</div>
+            </div>
+          );
+        }
 
-          {retiredOtherClaims.length > 0 && (
-            <details className="v2-ruled-out-section" data-section="rejected-dismissed">
-              <summary className="v2-collapsible-summary">
-                <span>Rejected &amp; dismissed ({retiredOtherClaims.length})</span>
-              </summary>
-              <div className="v2-ruled-out-list">
-                {retiredOtherClaims.map((retired) => renderRetiredCard(retired))}
-              </div>
-            </details>
-          )}
-
-          {legacyAddClaimChanges.length > 0 && (
-            <section className="v2-legacy-proposals" aria-label="Proposed findings">
-              <div className="v2-section-header">
-                <h2 className="v2-section-title">Proposed findings</h2>
-                <span className="v2-count-pill">{legacyAddClaimChanges.length}</span>
-              </div>
-              <div className="v2-changes-list">
-                {legacyAddClaimChanges.map((change) => {
-                  const isBusy = resolvingChangeIds.has(change.id);
-                  const resolvedProposal = stripClaimProsePrefix(
-                    resolveTextWithLiveValues(change.proposedText ?? "", project.checks, {
-                      checkFreshness: evaluated.checkFreshness,
-                    }),
-                  );
-                  const resolvedReason = resolveTextWithLiveValues(change.reason, project.checks, {
-                    checkFreshness: evaluated.checkFreshness,
-                  });
-                  const proposedFig = (change.proposedEvidence ?? [])
-                    .map((link) => figureByCheckId.get(link.checkId))
-                    .find((fig) => fig?.figureUrl !== undefined);
-
-                  return (
-                    <article key={change.id} className="v2-change-card v2-change-card--add">
-                      <p className="v2-change-proposed">{resolvedProposal}</p>
-                      {proposedFig?.figureUrl !== undefined && (
-                        <div className="v2-figure-surface v2-figure-surface--inline">
-                          <img
-                            src={proposedFig.figureUrl}
-                            alt={resolveTextWithLiveValues(proposedFig.checkTitle, project.checks, {
-                              checkFreshness: evaluated.checkFreshness,
-                            })}
-                            className="v2-figure-img"
-                            loading="lazy"
-                          />
-                        </div>
-                      )}
-                      {resolvedReason.trim() !== "" && (
-                        <p className="v2-change-reason">{resolvedReason}</p>
-                      )}
-                      <div className="v2-change-actions">
-                        <button
-                          type="button"
-                          className="v2-btn v2-btn--accept v2-btn--xs"
-                          disabled={isBusy}
-                          onClick={() => void handleAccept(change.id)}
-                        >
-                          <CheckIcon size={12} strokeWidth={2.3} aria-hidden="true" />
-                          Accept
-                        </button>
-                        <button
-                          type="button"
-                          className="v2-btn v2-btn--ghost v2-btn--xs"
-                          disabled={isBusy}
-                          onClick={() => void handleReject(change.id)}
-                        >
-                          <X size={12} strokeWidth={2.2} aria-hidden="true" />
-                          Dismiss
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-        </>
-      )}
+        return (
+          <div className="v2-two-col-board">
+            <div className="v2-board-col-findings">{findingsColumn}</div>
+            <div className="v2-board-col-hypotheses">{hypothesesColumn}</div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

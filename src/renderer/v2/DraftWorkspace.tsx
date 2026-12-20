@@ -41,9 +41,13 @@ import {
   formatAutopilotStepPlain,
   formatClaimProsePlain,
   formatClaimStatusTransitionLabel,
+  formatPlainOutcomeLabel,
   formatStopReasonPlain,
+  resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
+  sanitizeProgressMessage,
   stripClaimProsePrefix,
+  type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
 import type { ClaimPrimaryStatus } from "../../v2/types.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
@@ -126,6 +130,25 @@ function statusToDotTone(status: ClaimPrimaryStatus | undefined): StatusDotTone 
   }
 }
 
+function plainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
+  switch (tone) {
+    case "held":
+      return "good";
+    case "fragile":
+    case "stale":
+    case "needs-data":
+    case "papers-disagree":
+      return "warn";
+    case "ruled-out":
+      return "danger";
+    case "reported":
+      return "accent";
+    case "not-tested":
+    case "retired":
+      return "neutral";
+  }
+}
+
 const SSE_RECONNECT_DELAY_MS = 2_500;
 
 function formatRemainingShort(deadlineAt: string | undefined, nowMs: number): string | undefined {
@@ -192,8 +215,9 @@ function formatWorkerDetail(worker: V2WorkerProgressItem): string {
       return "Done";
     }
     case "running": {
-      const progress = worker.progress?.trim();
-      return progress !== undefined && progress !== "" ? progress : "Working…";
+      const raw = worker.progress?.trim();
+      const cleaned = raw !== undefined && raw !== "" ? sanitizeProgressMessage(raw, "orchestrate") : "";
+      return cleaned !== "" ? cleaned : "Working…";
     }
     case "queued":
       return "Queued";
@@ -228,6 +252,7 @@ export function DraftWorkspace({
   const [confirmingRemoveSource, setConfirmingRemoveSource] = useState<string>();
   const [isSearchingPapers, setIsSearchingPapers] = useState(false);
   const [drawerTarget, setDrawerTarget] = useState<DrawerTarget>();
+  const [isDetailExpanded, setIsDetailExpanded] = useState(false);
   const [lightboxCheckId, setLightboxCheckId] = useState<string>();
   const [lightboxZoomActual, setLightboxZoomActual] = useState(false);
   const [focusedAskClaimId, setFocusedAskClaimId] = useState<string>();
@@ -383,10 +408,62 @@ export function DraftWorkspace({
     setLightboxZoomActual(false);
   }, [lightboxCheckId]);
 
-  const lightboxFigures = useMemo(
-    () => (state?.figures ?? []).filter((fig) => fig.figureUrl !== undefined),
-    [state?.figures],
-  );
+  const lightboxFigures = useMemo(() => {
+    const withUrl = (state?.figures ?? []).filter((fig) => fig.figureUrl !== undefined);
+    if (state === undefined || withUrl.length <= 1) return withUrl;
+
+    const activeClaims = state.evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
+    const isHypothesis = (c: (typeof activeClaims)[number]): boolean =>
+      c.claim.explainsClaimId !== undefined ||
+      c.claim.competingGroupId !== undefined ||
+      c.claim.relevanceRole === "alternative";
+
+    const directFindings = activeClaims.filter(
+      (c) => !isHypothesis(c) && (c.claim.relevanceRole === undefined || c.claim.relevanceRole === "direct"),
+    );
+    const limitationFindings = activeClaims.filter(
+      (c) => !isHypothesis(c) && c.claim.relevanceRole === "limitation",
+    );
+    const hypothesisClaims = activeClaims.filter((c) => isHypothesis(c));
+    const backgroundFindings = activeClaims.filter(
+      (c) => !isHypothesis(c) && c.claim.relevanceRole === "background",
+    );
+
+    const roleOrder: Record<string, number> = {
+      primary: 0,
+      replication: 1,
+      control: 2,
+      "break-it": 3,
+      context: 4,
+    };
+
+    const visualRank = new Map<string, number>();
+    let rank = 0;
+    for (const c of [
+      ...directFindings,
+      ...limitationFindings,
+      ...hypothesisClaims,
+      ...backgroundFindings,
+    ]) {
+      const sortedLinks = [...c.claim.evidence].sort(
+        (a, b) => (roleOrder[a.role] ?? 9) - (roleOrder[b.role] ?? 9),
+      );
+      for (const link of sortedLinks) {
+        if (!visualRank.has(link.checkId)) {
+          visualRank.set(link.checkId, rank++);
+        }
+      }
+    }
+
+    return withUrl
+      .map((fig, idx) => ({
+        fig,
+        idx,
+        rank: visualRank.get(fig.checkId) ?? Number.MAX_SAFE_INTEGER,
+      }))
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+      .map(({ fig }) => fig);
+  }, [state]);
 
   const activeLightboxIndex = useMemo(() => {
     if (lightboxCheckId === undefined) return -1;
@@ -430,12 +507,8 @@ export function DraftWorkspace({
       }
       setDrawerTarget(target);
       setActiveTab("draft");
-      if (target.checkId === undefined) {
-        requestAnimationFrame(() => {
-          if (workspaceMainRef.current !== null) {
-            workspaceMainRef.current.scrollTop = 0;
-          }
-        });
+      if (target.claimId !== undefined) {
+        setFocusedAskClaimId(target.claimId);
       }
     },
     [drawerTarget, activeTab],
@@ -443,10 +516,59 @@ export function DraftWorkspace({
 
   const closeDetailView = useCallback(() => {
     setDrawerTarget(undefined);
+    setIsDetailExpanded(false);
     const restoreTop = savedScrollTopRef.current;
     requestAnimationFrame(() => {
       if (workspaceMainRef.current !== null) {
         workspaceMainRef.current.scrollTop = restoreTop;
+      }
+    });
+  }, []);
+
+  const navigableClaimIds = useMemo(() => {
+    if (state === undefined) return [];
+    return state.evaluated.claims
+      .filter((item) => item.claim.retiredAt === undefined)
+      .map((item) => item.claim.id);
+  }, [state]);
+
+  useEffect(() => {
+    if (drawerTarget?.claimId === undefined || navigableClaimIds.length <= 1) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (lightboxCheckId !== undefined) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl !== null &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.tagName === "SELECT" ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      const idx = navigableClaimIds.indexOf(drawerTarget.claimId!);
+      if (idx < 0) return;
+      const nextIdx =
+        event.key === "ArrowDown"
+          ? Math.min(navigableClaimIds.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+      if (nextIdx === idx) return;
+      event.preventDefault();
+      const nextId = navigableClaimIds[nextIdx]!;
+      openDetailView({ claimId: nextId, tab: "evidence" });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerTarget?.claimId, navigableClaimIds, lightboxCheckId, openDetailView]);
+
+  const handleOpenSourcesForData = useCallback(() => {
+    setIsSourcesOpen(true);
+    setIsFocusOpen(false);
+    setIsAutopilotOpen(false);
+    requestAnimationFrame(() => {
+      if (workspaceMainRef.current !== null) {
+        workspaceMainRef.current.scrollTop = 0;
       }
     });
   }, []);
@@ -1087,18 +1209,45 @@ export function DraftWorkspace({
         claim !== undefined
           ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
           : resolveTextWithLiveValues(tr.summary, checks, opts).trim() || "Finding updated";
-      const statusBadge =
-        tr.beforeStatus === undefined && tr.afterStatus !== undefined
-          ? `Added · ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
-          : tr.beforeStatus !== undefined && tr.afterStatus !== undefined
-            ? `${formatClaimStatusTransitionLabel(tr.beforeStatus)} → ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
-            : tr.afterStatus !== undefined
-              ? formatClaimStatusTransitionLabel(tr.afterStatus)
-              : "Updated";
+
+      let statusBadge: string;
+      let statusTone: StatusDotTone;
+      if (claim !== undefined) {
+        const plainTone = resolvePlainOutcomeTone(claim, checks, state.evaluated.checkFreshness);
+        const plainLabel = formatPlainOutcomeLabel(claim, checks, state.evaluated.checkFreshness);
+        const isHypothesis =
+          claim.claim.explainsClaimId !== undefined ||
+          claim.claim.competingGroupId !== undefined ||
+          claim.claim.relevanceRole === "alternative";
+        const isBackground = !isHypothesis && claim.claim.relevanceRole === "background";
+        statusTone = plainOutcomeToDotTone(plainTone);
+        if (tr.beforeStatus === undefined) {
+          statusBadge = isBackground
+            ? `Background · ${plainLabel}`
+            : isHypothesis
+              ? `Hypothesis · ${plainLabel}`
+              : `Added · ${plainLabel}`;
+        } else {
+          const beforeLabel = formatClaimStatusTransitionLabel(tr.beforeStatus);
+          statusBadge =
+            beforeLabel !== plainLabel ? `${beforeLabel} → ${plainLabel}` : plainLabel;
+        }
+      } else {
+        statusTone = statusToDotTone(tr.afterStatus);
+        statusBadge =
+          tr.beforeStatus === undefined && tr.afterStatus !== undefined
+            ? `Added · ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
+            : tr.beforeStatus !== undefined && tr.afterStatus !== undefined
+              ? `${formatClaimStatusTransitionLabel(tr.beforeStatus)} → ${formatClaimStatusTransitionLabel(tr.afterStatus)}`
+              : tr.afterStatus !== undefined
+                ? formatClaimStatusTransitionLabel(tr.afterStatus)
+                : "Updated";
+      }
+
       pushItem({
         text,
         statusBadge,
-        statusTone: statusToDotTone(tr.afterStatus),
+        statusTone,
         ...(claim !== undefined ? { claimId: tr.claimId } : {}),
       });
     }
@@ -1161,11 +1310,67 @@ export function DraftWorkspace({
       });
     }
 
-    return items.slice(0, 8);
+    return items.slice(0, 12);
   }, [state, persistedBriefing, fallbackBriefing]);
 
+  const groupedWhatChanged = useMemo(() => {
+    const groups: Array<{
+      key: string;
+      statusBadge?: string;
+      statusTone?: "good" | "warn" | "danger" | "neutral" | "accent";
+      items: WhatChangedItem[];
+    }> = [];
+    const byKey = new Map<string, (typeof groups)[number]>();
+    for (const item of whatChangedItems) {
+      const key = item.statusBadge ?? "__plain__";
+      let group = byKey.get(key);
+      if (group === undefined) {
+        group = {
+          key,
+          ...(item.statusBadge !== undefined ? { statusBadge: item.statusBadge } : {}),
+          ...(item.statusTone !== undefined ? { statusTone: item.statusTone } : {}),
+          items: [],
+        };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.items.push(item);
+    }
+    return groups;
+  }, [whatChangedItems]);
+
+  const hasAnyDocumentContent =
+    state !== undefined &&
+    (state.evaluated.claims.length > 0 ||
+      state.evaluated.project.trackedChanges.some(
+        (tc) => tc.status === "pending" && tc.kind === "add-claim",
+      ));
+  const hasParallelWorkers =
+    activeWorkerRun?.workers !== undefined && activeWorkerRun.workers.length > 0;
+  const isDirectionRunActive = state?.activeRuns.some((r) => r.kind === "direction") === true;
+  const activeDirectionBrief = state?.directionBrief ?? state?.evaluated.project.directionBrief;
+  const activeSuggestedQuestions =
+    state?.suggestedQuestions ?? state?.evaluated.project.suggestedQuestions;
+  const isDirectionCardOpen =
+    !isDirectionRunActive &&
+    activeDirectionBrief?.status === "awaiting-user" &&
+    activeDirectionBrief.questions.length > 0;
+  const hasLegacyQuestionPicker =
+    !isDirectionCardOpen &&
+    !isDirectionRunActive &&
+    (state?.evaluated.project.question.trim() ?? "") === "" &&
+    (activeSuggestedQuestions?.some((q) => q.trim() !== "") ?? false);
+  const isShowingInlineEmptyProgress =
+    isRunningAnything &&
+    activeTab === "draft" &&
+    drawerTarget === undefined &&
+    !hasAnyDocumentContent &&
+    !hasParallelWorkers &&
+    (isDirectionRunActive || (!isDirectionCardOpen && !hasLegacyQuestionPicker));
+
   const showStatusBar =
-    isRunningAnything || resolvedRunSummary !== undefined || undoAvailable;
+    (!isShowingInlineEmptyProgress && isRunningAnything) ||
+    (!isRunningAnything && (resolvedRunSummary !== undefined || undoAvailable));
 
   const topBarControls =
     state !== undefined && runBarSlot !== null
@@ -1459,9 +1664,11 @@ export function DraftWorkspace({
 
   const resolvedPrimaryProgress =
     primaryActiveRun?.progress !== undefined && primaryActiveRun.progress.trim() !== ""
-      ? resolveTextWithLiveValues(primaryActiveRun.progress, state.evaluated.project.checks, {
-          checkFreshness: state.evaluated.checkFreshness,
-        }).trim()
+      ? resolveTextWithLiveValues(
+          sanitizeProgressMessage(primaryActiveRun.progress, primaryActiveRun.kind),
+          state.evaluated.project.checks,
+          { checkFreshness: state.evaluated.checkFreshness },
+        ).trim()
       : undefined;
   const normalizeStatusText = (text: string): string => text.replace(/[….]+$/, "").trim().toLowerCase();
   const showProgressSuffix =
@@ -1523,7 +1730,7 @@ export function DraftWorkspace({
                     onClick={handleChooseFiles}
                   >
                     <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
-                    Add files
+                    Add from my files
                   </button>
                   <button
                     type="button"
@@ -1536,7 +1743,7 @@ export function DraftWorkspace({
                     ) : (
                       <Search size={12} strokeWidth={2} aria-hidden="true" />
                     )}
-                    Find papers
+                    Search online
                   </button>
                   <button
                     type="button"
@@ -1557,7 +1764,7 @@ export function DraftWorkspace({
                   <h3 className="v2-sources-group-title">Your files ({localSources.length})</h3>
                   {localSources.length === 0 ? (
                     <p className="v2-sources-empty">
-                      No local files yet. Drop PDFs, CSV, or TSV files here, or click Find papers.
+                      No local files yet. Drop papers and data files here, or click Find papers.
                     </p>
                   ) : (
                     <ul className="v2-sources-list">
@@ -1884,54 +2091,56 @@ export function DraftWorkspace({
                 </div>
               )}
 
-              {!isRunningAnything && isWhatChangedOpen && whatChangedItems.length > 0 && (
-                <ul className="v2-what-changed-list">
-                  {whatChangedItems.map((item, idx) => (
-                    <li key={idx} className="v2-what-changed-item">
-                      {item.claimId !== undefined ? (
-                        <button
-                          type="button"
-                          className="v2-what-changed-btn"
-                          onClick={() => {
-                            const target = state.evaluated.claims.find((c) => c.claim.id === item.claimId);
-                            if (target !== undefined && target.claim.retiredAt === undefined) {
-                              setFocusedAskClaimId(item.claimId);
-                            }
-                            openDetailView({ claimId: item.claimId, tab: "evidence" });
-                          }}
-                        >
-                          {item.statusBadge !== undefined && (
-                            <span
-                              className={`v2-status-dot-row v2-status-dot-row--${item.statusTone ?? "neutral"} v2-what-changed-status`}
-                            >
-                              <span className="v2-status-dot" aria-hidden="true" />
-                              <span className="v2-status-dot-label">{item.statusBadge}</span>
+              {!isRunningAnything && isWhatChangedOpen && groupedWhatChanged.length > 0 && (
+                <div className="v2-what-changed-groups">
+                  {groupedWhatChanged.map((group) => (
+                    <div key={group.key} className="v2-what-changed-group">
+                      {group.statusBadge !== undefined && (
+                        <div className="v2-what-changed-group-head">
+                          <span
+                            className={`v2-status-dot-row v2-status-dot-row--${group.statusTone ?? "neutral"}`}
+                          >
+                            <span className="v2-status-dot" aria-hidden="true" />
+                            <span className="v2-status-dot-label">
+                              {group.statusBadge} ({group.items.length})
                             </span>
-                          )}
-                          <span className="v2-what-changed-text">{item.text}</span>
-                        </button>
-                      ) : (
-                        <div className="v2-what-changed-static">
-                          {item.statusBadge !== undefined && (
-                            <span
-                              className={`v2-status-dot-row v2-status-dot-row--${item.statusTone ?? "neutral"} v2-what-changed-status`}
-                            >
-                              <span className="v2-status-dot" aria-hidden="true" />
-                              <span className="v2-status-dot-label">{item.statusBadge}</span>
-                            </span>
-                          )}
-                          <span className="v2-what-changed-text">{item.text}</span>
+                          </span>
                         </div>
                       )}
-                    </li>
+                      <ul className="v2-what-changed-list">
+                        {group.items.map((item, idx) => (
+                          <li key={idx} className="v2-what-changed-item">
+                            {item.claimId !== undefined ? (
+                              <button
+                                type="button"
+                                className="v2-what-changed-btn"
+                                onClick={() => {
+                                  const target = state.evaluated.claims.find((c) => c.claim.id === item.claimId);
+                                  if (target !== undefined && target.claim.retiredAt === undefined) {
+                                    setFocusedAskClaimId(item.claimId);
+                                  }
+                                  openDetailView({ claimId: item.claimId, tab: "evidence" });
+                                }}
+                              >
+                                <span className="v2-what-changed-text">{item.text}</span>
+                              </button>
+                            ) : (
+                              <div className="v2-what-changed-static">
+                                <span className="v2-what-changed-text">{item.text}</span>
+                              </div>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   ))}
-                </ul>
+                </div>
               )}
             </section>
           )}
 
           {activeTab === "draft" ? (
-            drawerTarget !== undefined ? (
+            drawerTarget !== undefined && isDetailExpanded ? (
               <EvidenceDrawer
                 projectId={projectId}
                 evaluated={state.evaluated}
@@ -1940,8 +2149,13 @@ export function DraftWorkspace({
                 claimId={drawerTarget.claimId}
                 initialCheckId={drawerTarget.checkId}
                 initialTab={drawerTarget.tab}
+                isSplitPane={false}
+                isExpanded={true}
+                onToggleExpand={() => setIsDetailExpanded(false)}
                 onStateUpdated={adoptState}
                 onClose={closeDetailView}
+                onSelectClaim={(nextClaimId) => openDetailView({ claimId: nextClaimId, tab: "evidence" })}
+                onOpenSourcesForData={handleOpenSourcesForData}
                 onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
                 onPinClaim={handlePinClaim}
                 onEditClaim={handleEditClaim}
@@ -1961,13 +2175,41 @@ export function DraftWorkspace({
                 directionBrief={directionBrief}
                 allowWebSearch={allowWebSearch}
                 answerSummary={answerSummary}
-                selectedClaimId={focusedAskClaimId}
+                selectedClaimId={drawerTarget?.claimId ?? focusedAskClaimId}
+                detailPane={
+                  drawerTarget !== undefined ? (
+                    <EvidenceDrawer
+                      projectId={projectId}
+                      evaluated={state.evaluated}
+                      sources={state.sources}
+                      figures={state.figures}
+                      claimId={drawerTarget.claimId}
+                      initialCheckId={drawerTarget.checkId}
+                      initialTab={drawerTarget.tab}
+                      isSplitPane={true}
+                      isExpanded={false}
+                      onToggleExpand={() => setIsDetailExpanded(true)}
+                      onStateUpdated={adoptState}
+                      onClose={closeDetailView}
+                      onSelectClaim={(nextClaimId) => openDetailView({ claimId: nextClaimId, tab: "evidence" })}
+                      onOpenSourcesForData={handleOpenSourcesForData}
+                      onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
+                      onPinClaim={handlePinClaim}
+                      onEditClaim={handleEditClaim}
+                      onDismissClaim={handleDismissClaim}
+                      onChallengeClaim={handleChallengeClaim}
+                      onTestClaim={handleTestClaim}
+                      onAddHypothesis={handleAddHypothesis}
+                    />
+                  ) : undefined
+                }
                 onUpdateMeta={handleUpdateMeta}
                 onSelectQuestion={handleSelectQuestion}
                 onToggleAllowWebSearch={handleToggleAllowWebSearch}
                 onStartDirectionGrill={handleStartDirectionGrill}
                 onResolveDirectionGrill={handleResolveDirectionGrill}
                 onAddSources={handleChooseFiles}
+                onOpenSourcesForData={handleOpenSourcesForData}
                 onSearchPapers={handleSearchPapers}
                 onStartIntake={handleStartIntake}
                 onEditClaim={handleEditClaim}
@@ -1997,6 +2239,7 @@ export function DraftWorkspace({
                 onTestClaim={handleTestClaim}
                 onSearchForClaim={handleSearchForClaim}
                 onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
+                onStopRuns={handleStopRuns}
                 onAddHypothesis={handleAddHypothesis}
               />
             )
@@ -2068,13 +2311,18 @@ export function DraftWorkspace({
               className="v2-ask-input"
               value={askPrompt}
               onChange={(event) => setAskPrompt(event.target.value)}
-              placeholder="Ask a question, propose a hypothesis, search for papers or data, or steer the next run…"
+              placeholder={
+                isRunningAnything
+                  ? "Wait for the current run to finish, or click Stop…"
+                  : "Ask a question, propose a hypothesis, search for papers or data, or steer the next run…"
+              }
               aria-label="Ask or steer project"
             />
             <button
               type="submit"
               className="v2-btn v2-btn--primary v2-ask-send"
-              disabled={isSendingAsk || askPrompt.trim() === ""}
+              disabled={isRunningAnything || isSendingAsk || askPrompt.trim() === ""}
+              title={isRunningAnything ? "Wait for the current run to finish, or click Stop" : undefined}
             >
               {isSendingAsk ? (
                 <Loader2 size={14} className="v2-spin" aria-hidden="true" />
@@ -2091,7 +2339,7 @@ export function DraftWorkspace({
         <div className="v2-drop-cover" aria-hidden="true">
           <div className="v2-drop-cover-inner">
             <FileUp size={26} strokeWidth={1.6} aria-hidden="true" />
-            <span>Drop PDFs, CSV, or TSV files to add them to this project</span>
+            <span>Drop papers and data files to add them to this project</span>
           </div>
         </div>
       )}
@@ -2179,16 +2427,6 @@ export function DraftWorkspace({
                       { checkFreshness: state.evaluated.checkFreshness },
                     )}
                   </span>
-                  {activeLightboxFigure.caption !== undefined &&
-                    activeLightboxFigure.caption.trim() !== "" && (
-                      <span className="v2-lightbox-caption">
-                        {resolveTextWithLiveValues(
-                          activeLightboxFigure.caption,
-                          state.evaluated.project.checks,
-                          { checkFreshness: state.evaluated.checkFreshness },
-                        )}
-                      </span>
-                    )}
                 </div>
 
                 <div className="v2-lightbox-controls">

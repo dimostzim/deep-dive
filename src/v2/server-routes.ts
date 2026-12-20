@@ -1685,6 +1685,15 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
 
         const questionChanged = question !== project.question;
+        if (
+          questionChanged &&
+          (listMergedActiveRuns(projectId).length > 0 || autopilot.readStatus(projectId).isRunning)
+        ) {
+          throw new V2HttpError(
+            409,
+            "Cannot change the research question while a run is in progress. Stop the run first.",
+          );
+        }
         const { answerSummary: _droppedAnswer, ...metaBase } = project;
         const updatedProject: DraftProject = {
           ...metaBase,
@@ -2694,6 +2703,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
 
       let handedOffToRun = false;
+      let shouldRunFollowUpDirection = false;
       try {
         await withProjectLock(projectDir, async () => {
           if (deletingProjects.has(projectId)) {
@@ -2865,6 +2875,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       assertAndReserveOutermostRun(projectId, reservedRunToken);
 
       let handedOffToRun = false;
+      let shouldRunFollowUpDirection = false;
       try {
         await withProjectLock(projectDir, async () => {
           if (deletingProjects.has(projectId)) {
@@ -2943,6 +2954,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
             if (guidanceList.length !== (project.guidance ?? []).length) {
               nextGuidance = guidanceList;
             }
+            const onlyAskedMainQuestion =
+              brief.questions.length > 0 && brief.questions.every((q) => q.effect === "sets-question");
+            if (wasBlankQuestion && onlyAskedMainQuestion && nextQuestion.trim() !== "") {
+              shouldRunFollowUpDirection = true;
+            }
             nextBrief = {
               ...brief,
               status: "applied",
@@ -2999,14 +3015,18 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
         lastErrorByProject.delete(projectId);
         handedOffToRun = true;
-        await launchTrackedUserRun(
-          projectId,
-          projectDir,
-          "intake",
-          ({ onWorkerIngested }) =>
-            agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, { onWorkerIngested }),
-          { reservedRunToken },
-        );
+        if (shouldRunFollowUpDirection) {
+          await launchDirectionGrillRun(projectId, projectDir, choice, { reservedRunToken });
+        } else {
+          await launchTrackedUserRun(
+            projectId,
+            projectDir,
+            "intake",
+            ({ onWorkerIngested }) =>
+              agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, { onWorkerIngested }),
+            { reservedRunToken },
+          );
+        }
       } catch (err) {
         if (!handedOffToRun) {
           releaseOutermostRun(projectId, reservedRunToken);

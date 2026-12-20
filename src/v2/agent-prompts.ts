@@ -213,13 +213,18 @@ export function createDirectionPrompt(
 
   const questionRules = isBlankQuestion
     ? [
-        '1. Question 1 MUST have `"effect": "sets-question"` offering 3 concrete research questions these files can actually investigate, with the strongest option marked `"recommended": true`.',
-        '2. Optional questions 2 and 3 (at most 3 total) MUST have `"effect": "focus"` narrowing scope, endpoints/metrics, subgroups, or confounders.',
+        '1. Return EXACTLY 1 question with `"effect": "sets-question"` offering 3 distinct, OVERARCHING high-level research directions spanning the whole set of files (each ~8–14 plain words, max 80 chars, covering genuinely different big-picture angles rather than narrow technical sub-questions), with the strongest option marked `"recommended": true`.',
+        "2. Do NOT add question 2 or question 3 while the main research question is still unset—once the scientist picks an overarching direction, Deep Dive will optionally ask any needed follow-up focus questions tailored to it.",
       ]
     : [
-        '1. Every question MUST have `"effect": "focus"` sharpening a genuine ambiguity in the scientist\'s question (endpoint/metric choice, subgroup or assay scope, comparison baseline, or key confounder to check).',
-        '2. NEVER use `"effect": "sets-question"` and NEVER rewrite or replace the scientist\'s typed question.',
+        '1. Return 0 to 3 questions. Every question MUST have `"effect": "focus"` sharpening a genuine ambiguity in the scientist\'s question (endpoint/metric choice, subgroup or assay scope, comparison baseline, or key confounder to check).',
+        '2. If the scientist\'s question is already clear and specific enough to investigate directly, return `"directionQuestions": []` so investigation starts immediately without extra prompts.',
+        '3. NEVER use `"effect": "sets-question"` and NEVER rewrite or replace the scientist\'s typed question.',
       ];
+
+  const questionTaskLine = isBlankQuestion
+    ? '2. Set `directionQuestions` in `proposal.json` to EXACTLY 1 crisp multiple-choice question (`"effect": "sets-question"`) proposing 3 distinct, overarching research directions these files can investigate.'
+    : '2. Set `directionQuestions` in `proposal.json` to 0 to 3 crisp multiple-choice focus questions (`"effect": "focus"`) ONLY if an answer genuinely changes which analyses or comparisons run next; return `[]` if the question is already specific enough.';
 
   return [
     "You are conducting a fast, lightweight orientation and direction check before analysis begins.",
@@ -229,8 +234,8 @@ export function createDirectionPrompt(
     JSON.stringify(payload, null, 2),
     "",
     "Tasks:",
-    "1. Set `overviewSummary` in `proposal.json` to 2 to 3 short, plain-English sentences for a scientist summarizing what the dropped files cover (data scope, biological or experimental context, and papers). Do NOT list raw column names, snake_case identifiers, or file paths—describe concepts in plain words (for example, 'evolutionary conservation and transcript region').",
-    "2. Set `directionQuestions` in `proposal.json` to 1 to 3 crisp multiple-choice questions that genuinely steer which analyses and comparisons will run next.",
+    "1. Set `overviewSummary` in `proposal.json` to a clear, high-level plain-English overview for a scientist describing what the dropped files cover and what kinds of questions they can address. Scale length naturally to the number of files, but keep the tone strictly high-level and readable: NO exact row/sample/parameter counts, NO parenthetical metric dumps, and NO raw column names, snake_case identifiers, or file paths.",
+    questionTaskLine,
     "",
     "Question rules:",
     ...questionRules,
@@ -253,6 +258,10 @@ export function createDirectionPrompt(
  * 3. Data or mixed (`csvProfiles.length > 0`): runnable Python checks & figures leading, with papers
  *    providing context, rivals, and cross-checks.
  */
+function hasNonPdfSourceFiles(sourceFiles: readonly string[]): boolean {
+  return sourceFiles.some((file) => !file.trim().toLowerCase().endsWith(".pdf"));
+}
+
 export function createIntakePrompt(
   projectQuestion: string,
   scopeNotes: string,
@@ -263,7 +272,7 @@ export function createIntakePrompt(
   const guidance = context.guidance ?? [];
   const rejectedNotes = context.rejectedNotes ?? [];
   const trimmedQuestion = projectQuestion.trim();
-  const isPapersOnly = csvProfiles.length === 0;
+  const isPapersOnly = csvProfiles.length === 0 && !hasNonPdfSourceFiles(sourceFiles);
 
   const payload: Record<string, unknown> = {
     question: trimmedQuestion,
@@ -293,8 +302,8 @@ export function createIntakePrompt(
       JSON.stringify(payload, null, 2),
       "",
       "Tasks:",
-      "1. Set `overviewSummary` in `proposal.json` to 2 to 3 short, plain-English sentences for a scientist summarizing what the source files cover (data scope, biological or experimental context, and papers), without listing raw column names, snake_case identifiers, or file paths.",
-      "2. Set `suggestedQuestions` in `proposal.json` to an array of exactly 3 concrete, specific research questions that these sources can investigate (plain question strings with no leading numbering).",
+      "1. Set `overviewSummary` in `proposal.json` to a clear, high-level plain-English overview for a scientist describing what the source files cover and what kinds of questions they can address. Scale length naturally to the number of files, keeping the tone strictly high-level: NO exact row/sample/parameter counts, NO parenthetical metric dumps, and NO raw column names, snake_case identifiers, or file paths.",
+      "2. Set `suggestedQuestions` in `proposal.json` to an array of exactly 3 distinct, overarching high-level research directions (~8–15 plain words each, no leading numbering) spanning the project as a whole rather than narrow technical sub-questions.",
       "3. Only propose high-signal findings (`checks` and `changes`) or open hypotheses if clearly warranted directly by the files; leaving `checks: []` and `changes: []` is completely valid for blank-question intake.",
       ...(isPapersOnly
         ? [
@@ -320,9 +329,9 @@ export function createIntakePrompt(
       "",
       "Tasks:",
       "1. Do NOT write Python scripts over hand-transcribed numbers from PDF tables (unless the scientist explicitly requested a quantitative comparison of published values). Use `kind: \"passage\"` checks backed by exact verbatim quotes and accurate page numbers.",
-      "2. Extract concise reported findings (each claim: 1 plain sentence with at most 3 numbers) directly relevant to the project question, backed by verified `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`).",
+      "2. Extract concise reported findings directly relevant to the project question, backed by verified `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`). Keep each finding's `proposedText` to ONE short, plain-language sentence (ideally under 25 words) with NO parenthetical metric lists, table/figure callouts, or multi-sentence summaries—exact numbers belong in the quoted passage or check `metrics`. NEVER set `proposedNeedsData` on a finding that is already supported by a linked paper excerpt.",
       "3. Surface genuine cross-paper agreements and disagreements clearly: when papers disagree on an effect or mechanism, link both supporting (`verdict: \"supports\"`) and contradicting (`verdict: \"contradicts\"`) passage checks to the same claim so disagreement is explicitly captured.",
-      "4. Where the question benefits from competing explanations, propose coherent competing hypotheses sharing a `proposedCompetingGroupId` and `proposedExplainsClaimId` explaining the SAME observation under the SAME conditions, each setting `proposedNeedsData` (10 to 300 characters, with NO primary or replication links) naming the exact missing measurement required to distinguish them. Do NOT force a rival group when the question does not benefit from one.",
+      "4. Where the question benefits from competing explanations or unmeasured follow-up questions (for example, runtime, FLOPs, or a missing dataset not reported in the papers), propose coherent competing hypotheses (`proposedCompetingGroupId` and `proposedExplainsClaimId` explaining the SAME observation under the SAME conditions, with NO supporting passage/primary links) and put `proposedNeedsData` (10 to 300 characters) ONLY on those untested hypotheses. Do NOT force a rival group when the question does not benefit from one.",
       "5. Set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) and `proposedRelevanceNote` (1 concise line explaining how it relates to the question) on every proposed claim or hypothesis.",
       `6. Set \`answerSummary\` in \`proposal.json\` to ${ANSWER_SUMMARY_STYLE_RULE}.`,
       "",
@@ -342,7 +351,7 @@ export function createIntakePrompt(
     "",
     "Tasks:",
     "1. Inspect each source file factually: experimental design or provenance, columns/variables, units, sample or cohort identifiers, and obvious caveats or missingness.",
-    "2. Propose 2 to 3 concise, falsifiable factual observation claims (each 1 plain sentence, at most 3 numbers) directly addressing the project question, each backed by a primary data check (and cited passage checks where papers add context or cross-checks).",
+    "2. Propose 2 to 3 concise, falsifiable factual observation claims directly addressing the project question, each backed by a primary data check (and cited passage checks where papers add context or cross-checks). Keep each claim's `proposedText` to ONE short, plain-language sentence (ideally under 25 words) with NO parenthetical metric dumps, CI lists, or table references—put detailed numbers in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a finding already supported by a check.",
     "   - Whenever a primary data check compares two groups or a numeric threshold on a source CSV or TSV, declare a valid `design` object on the check (`input_csv`, `value_column`, `comparison`, optional `unit_column` and `group_columns`) so deterministic robustness checks can run automatically.",
     "   - Report finite `metrics`, confidence `intervals` where applicable, and render a figure to `out/figure.svg` (or `out/figure.png`).",
     "3. Where the question benefits from mechanistic explanations, propose a coherent rival set (`proposedCompetingGroupId`) of at least 2 competing hypotheses (`proposedExplainsClaimId`) explaining the SAME observation under the SAME conditions:",
@@ -949,7 +958,7 @@ export function createOrchestratorPlanPrompt(
   csvProfiles: readonly CsvProfile[],
   rejectedNotes: readonly string[] = [],
 ): string {
-  const hasTabular = csvProfiles.length > 0;
+  const hasDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
   const payload: Record<string, unknown> = {
     question: project.question.trim(),
     scopeNotes: project.scopeNotes.trim(),
@@ -961,7 +970,7 @@ export function createOrchestratorPlanPrompt(
       ...(s.columns !== undefined ? { columns: s.columns } : {}),
     })),
   };
-  if (hasTabular) {
+  if (csvProfiles.length > 0) {
     payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
   }
   const guidance = project.guidance ?? [];
@@ -994,7 +1003,7 @@ export function createOrchestratorPlanPrompt(
             id: "short-slug",
             title: "Plain 3–6 word title",
             goal: "1–2 plain sentences specifying what this worker checks and what it leaves to sibling workers.",
-            kind: hasTabular ? "data | papers | mixed" : "papers",
+            kind: hasDataSources ? "data | papers | mixed" : "papers",
             estimatedSpeed: "fast | medium",
           },
         ],
@@ -1006,13 +1015,13 @@ export function createOrchestratorPlanPrompt(
     "Rules:",
     "- Produce 2 to 4 workstreams (never more than 4). Each worker owns a distinct angle—no two workers should run the same analysis or duplicate the same script.",
     "- At least ONE workstream MUST have `estimatedSpeed: \"fast\"` (for example, a quick dataset/split/balance audit or fast baseline check) so verified findings appear on screen quickly while deeper workers finish.",
-    ...(hasTabular
+    ...(hasDataSources
       ? [
           "- Keep each data workstream tight and fast on CPU (1–2 focused checks per worker, avoiding heavy multi-minute deep-learning training loops on the first wave; prefer fast baselines, ablations, stratified checks, or lightweight models).",
-          "- If the project includes both papers and data tables, assign papers/literature baselines to a dedicated `papers` workstream so it runs in parallel with `data` workers.",
+          "- If the project includes both papers and data files, assign papers/literature baselines to a dedicated `papers` workstream so it runs in parallel with `data` workers.",
         ]
       : [
-          "- Because there are no CSV/TSV data tables, EVERY workstream MUST have `kind: \"papers\"` (verbatim verified PDF passages and cross-paper synthesis; no Python data scripts).",
+          "- Because there are no local data files, EVERY workstream MUST have `kind: \"papers\"` (verbatim verified PDF passages and cross-paper synthesis; no Python data scripts).",
         ]),
     "- Write every `title` (max 80 chars) and `goal` (max 320 chars) in plain scientific English without raw snake_case column dumps or `{{...}}` placeholders.",
     "- Respect all scientist `guidance` notes and avoid repeating proposals already rejected in `rejectedChangeNotes`.",
@@ -1033,7 +1042,8 @@ export function createWorkerTaskPrompt(
   const csvProfiles = context.csvProfiles ?? [];
   const guidance = context.guidance ?? [];
   const rejectedNotes = context.rejectedNotes ?? [];
-  const isPapersOnlyWorker = workstream.kind === "papers" || csvProfiles.length === 0;
+  const isPapersOnlyWorker =
+    workstream.kind === "papers" || (csvProfiles.length === 0 && !hasNonPdfSourceFiles(sourceFiles));
 
   const payload: Record<string, unknown> = {
     question: project.question.trim(),
@@ -1070,12 +1080,12 @@ export function createWorkerTaskPrompt(
       ? [
           "1. Produce 1 to 2 verified `kind: \"passage\"` checks with exact verbatim quotes copied from the PDF text and accurate `page` numbers addressing your assigned workstream.",
           "2. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
-          "3. Propose 1 to 2 crisp, question-relevant claims (`add-claim`) grounded in those verified passages, setting `proposedRelevanceRole`, `proposedRelevanceNote`, and `proposedNeedsData` where local data is needed.",
+          "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) grounded in those verified passages. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no dense parenthetical stats or table citations; keep exact numbers in the quoted passage or check `metrics`). NEVER set `proposedNeedsData` on a finding already supported by a paper excerpt—if an unmeasured follow-up (e.g. runtime, FLOPs, or a missing dataset) is worth tracking, propose it as a separate untested hypothesis (`proposedExplainsClaimId`, no supporting links, with `proposedNeedsData`).",
         ]
       : [
           "1. Produce 1 to 2 focused, reproducible Python `kind: \"data\"` checks (plus verified PDF `passage` checks only if directly needed for comparison) addressing ONLY your assigned workstream.",
-          "2. RUNTIME BUDGET: Keep each Python script fast and lean—it MUST finish in under 45 seconds on CPU. Do NOT train slow multi-minute neural networks or run huge grid searches on this first pass; use fast vectorized baselines, concise cross-validation/holdout runs, or lightweight models that complete reliably and emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries.",
-          "3. Propose 1 to 2 crisp, question-relevant claims (`add-claim`) backed by your checks with live value references (`{{checkId:metric}}`), setting `proposedRelevanceRole` and `proposedRelevanceNote`.",
+          "2. RUNTIME BUDGET & CLEAN PLOTS: Keep each Python script fast and lean—it MUST finish in under 45 seconds on CPU. Do NOT train slow multi-minute neural networks or run huge grid searches on this first pass; use fast vectorized baselines, concise cross-validation/holdout runs, or lightweight models that complete reliably and emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips.",
+          "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) backed by your checks. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no parenthetical CI dumps or table citations) binding any headline number with a live value reference (`{{checkId:metric}}`) and putting full breakdowns in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a supported finding.",
         ]),
     `- Use unique check IDs prefixed with your workstream slug (for example, \`chk-${workstream.id}-...\`) so they never collide with sibling workers.`,
     "- Write claim prose and titles in plain scientific English without raw snake_case column dumps.",
@@ -1118,9 +1128,12 @@ export function createWaveSynthesisPrompt(
     ),
     "",
     "Task:",
-    "Write `proposal.json` with ONLY `{ \"answerSummary\": \"...\" }`:",
-    `- Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above.`,
-    "- Do NOT invent facts not present in `liveFindings`, and do NOT include raw `{{...}}` placeholders, parenthetical metric dumps, confidence intervals, p-values, or raw column names—leave exact metrics and figures to the Findings below.",
+    "Write `proposal.json` with `{ \"answerSummary\": \"...\", \"hypotheses\": [...] }`:",
+    `1. Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above.`,
+    "   - Do NOT invent facts not present in `liveFindings`, and do NOT include raw `{{...}}` placeholders, parenthetical metric dumps, confidence intervals, p-values, or raw column names—leave exact metrics and figures to the Findings below.",
+    "2. Set `hypotheses` to 2 to 4 crisp, testable hypotheses explaining the findings above or proposing the highest-value next mechanistic/follow-up tests (each item: `{ \"text\": \"1 plain sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\" }`).",
+    "   - Prefer testable hypotheses that the scientist can test against the current files with one click (`needsData` omitted), and include `needsData` ONLY when the current files genuinely lack the measurement needed.",
+    "   - Write each hypothesis `text` as ONE plain-language sentence with NO `{{...}}` placeholders, NO raw column names, and NO dense parenthetical stats.",
     "- Leave `checks` and `changes` omitted or empty (`[]`).",
   ].join("\n");
 }

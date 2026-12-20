@@ -489,7 +489,54 @@ test("G1 prompt & strict validator: enforces anti-filler limits, effect rules, e
   assert.ok(edgeCases.itemErrors.some((e) => e.error.includes("exactly 1 option with recommended: true")));
   assert.ok(edgeCases.itemErrors.some((e) => e.error.includes("exceeds 120 characters")));
 
-  // Blank question requires Q1 to be sets-question and forbids sets-question on Q2.
+  // Valid typed-question proposal with 0 questions (question already specific -> auto-start intake).
+  const validZeroTyped = validateDirectionProposalDocument(
+    makeProject("Does treatment raise value?"),
+    {
+      overviewSummary: "Assay measurements cover eight treated and vehicle samples across two sites.",
+      directionQuestions: [],
+    },
+    sources,
+    csvProfiles,
+  );
+  assert.equal(validZeroTyped.itemErrors.length, 0);
+  assert.equal(validZeroTyped.validQuestions.length, 0);
+
+  // Blank question rejects >1 question (only Q1 sets-question before main question is chosen).
+  const blankTooMany = validateDirectionProposalDocument(
+    makeProject(""),
+    {
+      overviewSummary: "Assay measurements cover eight treated and vehicle samples across two sites.",
+      directionQuestions: [
+        {
+          id: "q1",
+          prompt: "Which question should we investigate first?",
+          effect: "sets-question",
+          groundedIn: ["assay.csv"],
+          options: [
+            { id: "a", label: "Does treatment raise value?", recommended: true },
+            { id: "b", label: "Do sites differ at baseline?" },
+          ],
+        },
+        {
+          id: "q2",
+          prompt: "Which site should lead?",
+          effect: "focus",
+          groundedIn: ["site"],
+          options: [
+            { id: "a", label: "SiteA", recommended: true },
+            { id: "b", label: "SiteB" },
+          ],
+        },
+      ],
+    },
+    sources,
+    csvProfiles,
+  );
+  assert.ok(blankTooMany.itemErrors.some((e) => e.error.includes("must contain exactly 1 question")));
+  assert.equal(blankTooMany.validQuestions.length, 1);
+
+  // Blank question requires Q1 to be sets-question.
   const blankWrongOrder = validateDirectionProposalDocument(
     makeProject(""),
     {
@@ -503,16 +550,6 @@ test("G1 prompt & strict validator: enforces anti-filler limits, effect rules, e
           options: [
             { id: "a", label: "SiteA", recommended: true },
             { id: "b", label: "SiteB" },
-          ],
-        },
-        {
-          id: "q2",
-          prompt: "Which question?",
-          effect: "sets-question",
-          groundedIn: ["assay.csv"],
-          options: [
-            { id: "a", label: "Does treatment raise value?", recommended: true },
-            { id: "b", label: "Do sites differ?" },
           ],
         },
       ],
@@ -608,6 +645,40 @@ test("G1 runner: startDirectionRun triggers automatic repair on ungrounded Turn 
     assert.equal(savedAfterRepair.suggestedQuestions, undefined, "Legacy suggestedQuestions should be cleared");
     assert.ok(savedAfterRepair.overviewSummary?.includes("assay.csv"));
 
+    // 1b. Clean 0-question proposal on a typed question -> records skipped with NO error and preserves overviewSummary.
+    const { program: zeroQProgram, calls: zeroQCalls } = makeScriptedAgentProgram(
+      "fake-zero-q",
+      async (_req, stagingDir) => {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            overviewSummary: "The assay table compares treated and vehicle responses across two sites.",
+            directionQuestions: [],
+          }),
+          "utf8",
+        );
+      },
+    );
+    const runnerZero = new V2AgentRunner({
+      agentPrograms: [zeroQProgram],
+      packageCacheFolder: path.join(tempRoot, "pkg-cache"),
+      pythonsFolder: path.join(tempRoot, "pythons"),
+      uvPath: path.join(STAND_IN_UV_FOLDER, "uv"),
+      sandboxMode: "workspace-only",
+    });
+    const launchedZero = await runnerZero.startDirectionRun("proj-repair", projectDir);
+    const outcomeZero = await launchedZero.done;
+    assert.equal(zeroQCalls.length, 1, "Clean 0-question typed proposal must NOT trigger a repair turn");
+    assert.equal(outcomeZero.stopped, false);
+    assert.equal(outcomeZero.error, undefined);
+    assert.equal(outcomeZero.directionBrief?.status, "skipped");
+    assert.equal(outcomeZero.directionBrief?.questions.length, 0);
+    const savedAfterZero = await readProject(projectDir);
+    assert.equal(
+      savedAfterZero.overviewSummary,
+      "The assay table compares treated and vehicle responses across two sites.",
+    );
+
     // 2. Total failure (agent throws) -> never throws unhandled, records skipped with resolvedBy: "full-auto".
     const { program: failProgram } = makeScriptedAgentProgram("fake-fail", async () => {
       throw new Error("Simulated provider failure");
@@ -651,7 +722,7 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
   await writeFile(csvPath, ASSAY_CSV, "utf8");
 
   let server: RunningServer | undefined;
-  let behaviorMode: "normal" | "ungrounded-direction" | "slow-direction" | "slow-intake" = "normal";
+  let behaviorMode: "normal" | "zero-questions-typed" | "ungrounded-direction" | "slow-direction" | "slow-intake" = "normal";
   let slowDirectionStartedResolve: (() => void) | undefined;
   let slowDirectionStarted = new Promise<void>((resolve) => {
     slowDirectionStartedResolve = resolve;
@@ -699,6 +770,18 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
         return;
       }
 
+      if (behaviorMode === "zero-questions-typed") {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            overviewSummary: "The uploaded data directly compares treated and vehicle values across two sites.",
+            directionQuestions: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+
       const isBlank = request.instruction.includes('"question": ""');
       const questions = isBlank
         ? [
@@ -711,16 +794,6 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
                 { id: "opt-q1", label: "Does treatment raise value compared to vehicle?", recommended: true },
                 { id: "opt-q2", label: "Does baseline value vary across sites?" },
                 { id: "opt-q3", label: "Is batch correlated with value?" },
-              ],
-            },
-            {
-              id: "q-focus",
-              prompt: "Should we adjust for site or batch?",
-              effect: "focus",
-              groundedIn: ["site", "batch"],
-              options: [
-                { id: "opt-f1", label: "Check site-level consistency", recommended: true },
-                { id: "opt-f2", label: "Check batch confounding" },
               ],
             },
           ]
@@ -908,14 +981,17 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
     const afterBlankSkipIntake = await waitForIdleProject(server, blankSkipId);
     assert.equal(afterBlankSkipIntake.evaluated.claims.length, 1);
 
-    // 3. Blank question -> Apply sets question from chosen option + adds focus guidance.
+    // 3. Blank question -> Q1 only -> Apply sets question and runs follow-up direction check (0-3 tailored focus questions).
     const blankApplyCreate = await api<V2ProjectStateResponse>("/api/v2/projects", "POST", {
       title: "Blank Apply Study",
       question: "",
       sourcePaths: [csvPath],
     });
     const blankApplyId = blankApplyCreate.body.evaluated.project.id;
-    await waitForIdleProject(server, blankApplyId);
+    const afterBlankQ1 = await waitForIdleProject(server, blankApplyId);
+    assert.equal(afterBlankQ1.directionBrief?.questions.length, 1, "Blank question must ask ONLY Q1 sets-question");
+    assert.equal(afterBlankQ1.directionBrief?.questions[0]?.effect, "sets-question");
+
     const blankApplied = await api<V2ProjectStateResponse>(
       `/api/v2/projects/${blankApplyId}/direction/resolve`,
       "POST",
@@ -923,17 +999,48 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
         action: "apply",
         answers: {
           "q-question": { optionId: "opt-q2" },
-          "q-focus": { optionId: "opt-f2" },
         },
       },
     );
     assert.equal(blankApplied.status, 202);
     assert.equal(blankApplied.body.evaluated.project.question, "Does baseline value vary across sites?");
-    assert.deepEqual(
-      (blankApplied.body.guidance ?? []).map((g) => g.text),
-      ["Check batch confounding"],
+
+    // Follow-up direction check tailored to the chosen question now awaits user focus choices.
+    const afterBlankFollowUp = await waitForIdleProject(server, blankApplyId);
+    assert.equal(afterBlankFollowUp.directionBrief?.status, "awaiting-user");
+    assert.equal(afterBlankFollowUp.directionBrief?.questions[0]?.effect, "focus");
+    assert.equal(afterBlankFollowUp.evaluated.claims.length, 0);
+
+    const followUpApplied = await api<V2ProjectStateResponse>(
+      `/api/v2/projects/${blankApplyId}/direction/resolve`,
+      "POST",
+      {
+        action: "apply",
+        answers: {
+          "q-scope": { optionId: "opt-batch" },
+        },
+      },
     );
-    await waitForIdleProject(server, blankApplyId);
+    assert.equal(followUpApplied.status, 202);
+    assert.deepEqual(
+      (followUpApplied.body.guidance ?? []).map((g) => g.text),
+      ["Stratify results by batch", "Report all sites together"],
+    );
+    const afterBlankFinalIntake = await waitForIdleProject(server, blankApplyId);
+    assert.equal(afterBlankFinalIntake.evaluated.claims.length, 1);
+
+    // 3b. Typed question where model returns 0 directionQuestions -> auto-starts intake with NO error!
+    behaviorMode = "zero-questions-typed";
+    const zeroQCreate = await api<V2ProjectStateResponse>("/api/v2/projects", "POST", {
+      title: "Clear Typed Study",
+      question: "Does treatment raise assay value across SiteA and SiteB?",
+      sourcePaths: [csvPath],
+    });
+    const zeroQId = zeroQCreate.body.evaluated.project.id;
+    const afterZeroQ = await waitForIdleProject(server, zeroQId);
+    assert.equal(afterZeroQ.directionBrief?.status, "skipped");
+    assert.equal(afterZeroQ.lastError, undefined, "Clean 0-question handoff must not report an error");
+    assert.equal(afterZeroQ.evaluated.claims.length, 1, "Clean 0-question handoff must auto-start intake");
 
     // 4. Auto-fallback to intake when direction grill fails / produces 0 valid questions on typed question.
     behaviorMode = "ungrounded-direction";

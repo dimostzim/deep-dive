@@ -472,7 +472,7 @@ test("blank-question intake and papers-only intake prompts branch cleanly and pe
     const blankPrompt = createIntakePrompt("", "", ["paper1.pdf"], { csvProfiles: [] });
     assert.match(blankPrompt, /overviewSummary/);
     assert.match(blankPrompt, /suggestedQuestions/);
-    assert.match(blankPrompt, /exactly 3 concrete, specific research questions/i);
+    assert.match(blankPrompt, /exactly 3 distinct, overarching high-level research directions/i);
     assert.match(blankPrompt, /do NOT write Python scripts over hand-transcribed numbers/i);
 
     const papersOnlyPrompt = createIntakePrompt("Does fasting activate Gene A?", "", ["paper1.pdf"], { csvProfiles: [] });
@@ -1553,7 +1553,7 @@ out.mkdir(parents=True, exist_ok=True)
           { actor: "agent", agentProgram: "Codex" },
           { sandboxMode: "workspace-only" },
         ),
-      /Papers-only projects cannot run quantitative Python checks without a CSV\/TSV table/,
+      /Papers-only projects cannot run quantitative Python checks without a local data file/,
     );
 
     // 2. With allowPublishedValueDataChecks: true (via startAskRun), the same check succeeds!

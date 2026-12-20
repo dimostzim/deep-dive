@@ -5,10 +5,14 @@ import {
   Copy,
   Database,
   ExternalLink,
+  HelpCircle,
   Loader2,
+  Maximize2,
+  Minimize2,
   Play,
   Plus,
   RotateCcw,
+  X,
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type {
@@ -19,9 +23,11 @@ import type {
   V2UpdateParamsResponse,
 } from "../../v2/api-types.ts";
 import {
+  formatClaimProsePlain,
   formatClaimStatusTransitionLabel,
   formatClaimWhySentence,
   formatEvidenceRoleLabel,
+  formatEvidenceSourceLabel,
   formatPlainOutcomeLabel,
   formatStaleReasonsPlain,
   getEffectiveNeedsData,
@@ -56,8 +62,13 @@ export interface EvidenceDrawerProps {
   claimId?: string;
   initialCheckId?: string;
   initialTab?: EvidenceDrawerTab;
+  isSplitPane?: boolean;
+  isExpanded?: boolean;
+  onToggleExpand?: () => void;
   onStateUpdated: (state: V2ProjectStateResponse) => void;
   onClose: () => void;
+  onSelectClaim?: (claimId: string) => void;
+  onOpenSourcesForData?: (claimId?: string) => void;
   onOpenFigureLightbox?: (checkId: string) => void;
   onPinClaim?: (claimId: string, pinned: boolean) => Promise<void>;
   onEditClaim?: (claimId: string, text: string) => Promise<void>;
@@ -475,8 +486,13 @@ export function EvidenceDrawer({
   claimId,
   initialCheckId,
   initialTab = "evidence",
+  isSplitPane = false,
+  isExpanded = false,
+  onToggleExpand,
   onStateUpdated,
   onClose,
+  onSelectClaim,
+  onOpenSourcesForData,
   onOpenFigureLightbox,
   onPinClaim,
   onEditClaim,
@@ -527,6 +543,19 @@ export function EvidenceDrawer({
     evaluatedClaim !== undefined &&
     !isRetired &&
     evaluatedClaim.claim.reviewState !== "unreviewed";
+  const isHypothesisClaim =
+    evaluatedClaim !== undefined &&
+    (evaluatedClaim.claim.explainsClaimId !== undefined ||
+      evaluatedClaim.claim.competingGroupId !== undefined ||
+      evaluatedClaim.claim.relevanceRole === "alternative");
+
+  const linkedHypotheses = useMemo(() => {
+    if (evaluatedClaim === undefined) return [];
+    const targetId = evaluatedClaim.claim.id;
+    return evaluated.claims.filter(
+      (item) => item.claim.retiredAt === undefined && item.claim.explainsClaimId === targetId,
+    );
+  }, [evaluatedClaim, evaluated.claims]);
 
   // Reset inline header forms when switching findings.
   useEffect(() => {
@@ -900,40 +929,109 @@ export function EvidenceDrawer({
   const resolveDrawerText = (text: string): string =>
     resolveTextWithLiveValues(text, evaluated.project.checks, { checkFreshness: evaluated.checkFreshness });
 
-  const claimOutcomeTone: StatusDotTone | undefined =
+  const claimRawTone: PlainOutcomeTone | undefined =
     evaluatedClaim !== undefined
-      ? mapPlainOutcomeToDotTone(
-          resolvePlainOutcomeTone(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness),
-        )
+      ? resolvePlainOutcomeTone(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)
       : undefined;
+  const claimOutcomeTone: StatusDotTone | undefined =
+    claimRawTone !== undefined ? mapPlainOutcomeToDotTone(claimRawTone) : undefined;
   const claimOutcomeLabel =
     evaluatedClaim !== undefined
       ? formatPlainOutcomeLabel(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)
       : undefined;
-  const claimNeedsData =
+  const claimEvidenceSource =
     evaluatedClaim !== undefined
+      ? formatEvidenceSourceLabel(evaluatedClaim, evaluated.project.checks)
+      : undefined;
+  const claimNeedsData =
+    evaluatedClaim !== undefined && claimRawTone === "needs-data"
       ? getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)
       : undefined;
-  const isClaimUntested =
+  const hasDataCheck = linkedChecks.some(({ check }) => check.kind === "data");
+  const canStressTestFinding =
     evaluatedClaim !== undefined &&
     !isRetired &&
-    evaluatedClaim.primaryStatus === "untested";
+    !isHypothesisClaim &&
+    hasDataCheck &&
+    (claimRawTone === "held" || claimRawTone === "fragile");
+  const canTestHypothesis =
+    evaluatedClaim !== undefined &&
+    !isRetired &&
+    isHypothesisClaim &&
+    claimRawTone === "not-tested" &&
+    onTestClaim !== undefined;
 
   return (
-    <section className="v2-detail-page" aria-label="Evidence inspector">
+    <section
+      className={isSplitPane && !isExpanded ? "v2-detail-page v2-detail-page--split" : "v2-detail-page"}
+      aria-label="Evidence inspector"
+    >
       <div className="v2-detail-topbar">
-        <button
-          type="button"
-          className="v2-row-action-btn v2-detail-back-btn"
-          onClick={onClose}
-          title="Return to findings (Esc)"
-        >
-          <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
-          <span>Back to findings</span>
-        </button>
+        {isSplitPane && !isExpanded ? (
+          <>
+            <div className="v2-detail-topbar-left">
+              <button
+                type="button"
+                className="v2-row-action-btn v2-detail-back-btn v2-detail-back-btn--narrow-only"
+                onClick={onClose}
+                title="Return to findings (Esc)"
+              >
+                <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
+                <span>Back to findings</span>
+              </button>
+              <span className="v2-doc-kicker">{isHypothesisClaim ? "Hypothesis" : "Finding"}</span>
+            </div>
+            <div className="v2-detail-topbar-right">
+              {onToggleExpand !== undefined && (
+                <button
+                  type="button"
+                  className="v2-icon-btn"
+                  onClick={onToggleExpand}
+                  aria-label="Expand to full page"
+                  title="Expand to full page"
+                >
+                  <Maximize2 size={14} strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
+              <button
+                type="button"
+                className="v2-icon-btn"
+                onClick={onClose}
+                aria-label="Close detail"
+                title="Close (Esc)"
+              >
+                <X size={15} strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="v2-row-action-btn v2-detail-back-btn"
+              onClick={onClose}
+              title="Return to findings (Esc)"
+            >
+              <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
+              <span>Back to findings</span>
+            </button>
+            {onToggleExpand !== undefined && (
+              <button
+                type="button"
+                className="v2-row-action-btn"
+                onClick={onToggleExpand}
+                aria-label="Return to split view"
+                title="Return to split view"
+              >
+                <Minimize2 size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Split view</span>
+              </button>
+            )}
+          </>
+        )}
       </div>
 
-      <header className="v2-detail-header">
+      <header className="v2-detail-header v2-detail-section v2-detail-section--claim">
         {evaluatedClaim !== undefined ? (
           <>
             <div className="v2-detail-header-meta">
@@ -942,6 +1040,9 @@ export function EvidenceDrawer({
                   <span className={`v2-status-dot-row v2-status-dot-row--${claimOutcomeTone}`}>
                     <span className="v2-status-dot" aria-hidden="true" />
                     <span className="v2-status-dot-label">{claimOutcomeLabel}</span>
+                    {claimEvidenceSource !== undefined && (
+                      <span className="v2-status-dot-suffix">· {claimEvidenceSource}</span>
+                    )}
                   </span>
                 )}
                 {isPinned && <span className="v2-detail-pinned-label">Pinned</span>}
@@ -949,93 +1050,67 @@ export function EvidenceDrawer({
 
               {!isRetired && (
                 <div className="v2-row-actions v2-row-actions--visible">
-                  {isClaimUntested ? (
-                    onTestClaim !== undefined && (
-                      <div className="v2-hover-explain-anchor">
-                        <button
-                          type="button"
-                          className="v2-row-action-btn"
-                          disabled={headerBusyAction !== undefined}
-                          onClick={async () => {
-                            setHeaderBusyAction("test");
-                            setHeaderError(undefined);
-                            try {
-                              await onTestClaim(evaluatedClaim.claim.id);
-                            } catch (err) {
-                              setHeaderError((err as Error).message);
-                            } finally {
-                              setHeaderBusyAction(undefined);
-                            }
-                          }}
-                        >
-                          {headerBusyAction === "test" ? "Testing…" : "Test"}
-                        </button>
-                        <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
-                          <div className="v2-hover-explain-title">Test against files</div>
-                          <p className="v2-hover-explain-body">
-                            Writes and runs a reproducible check against your project files to see whether the data supports or rejects this statement.
-                          </p>
-                        </div>
-                      </div>
-                    )
-                  ) : (
-                    onChallengeClaim !== undefined && (
-                      <div className="v2-hover-explain-anchor">
-                        <button
-                          type="button"
-                          className="v2-row-action-btn"
-                          disabled={headerBusyAction !== undefined}
-                          onClick={async () => {
-                            setHeaderBusyAction("challenge");
-                            setHeaderError(undefined);
-                            try {
-                              await onChallengeClaim(evaluatedClaim.claim.id);
-                            } catch (err) {
-                              setHeaderError((err as Error).message);
-                            } finally {
-                              setHeaderBusyAction(undefined);
-                            }
-                          }}
-                        >
-                          {headerBusyAction === "challenge" ? "Stress-testing…" : "Stress-test"}
-                        </button>
-                        <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
-                          <div className="v2-hover-explain-title">Stress-test finding</div>
-                          <p className="v2-hover-explain-body">
-                            Runs adversarial follow-up checks (subgroups, alternative cutoffs, confounders, or controls) to test whether this result still holds.
-                          </p>
-                        </div>
-                      </div>
-                    )
+                  {canTestHypothesis && (
+                    <button
+                      type="button"
+                      className="v2-row-action-btn"
+                      disabled={headerBusyAction !== undefined}
+                      onClick={async () => {
+                        setHeaderBusyAction("test");
+                        setHeaderError(undefined);
+                        try {
+                          await onTestClaim!(evaluatedClaim.claim.id);
+                        } catch (err) {
+                          setHeaderError((err as Error).message);
+                        } finally {
+                          setHeaderBusyAction(undefined);
+                        }
+                      }}
+                    >
+                      {headerBusyAction === "test" ? "Testing…" : "Test"}
+                    </button>
+                  )}
+
+                  {canStressTestFinding && onChallengeClaim !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-row-action-btn"
+                      disabled={headerBusyAction !== undefined}
+                      onClick={async () => {
+                        setHeaderBusyAction("challenge");
+                        setHeaderError(undefined);
+                        try {
+                          await onChallengeClaim(evaluatedClaim.claim.id);
+                        } catch (err) {
+                          setHeaderError((err as Error).message);
+                        } finally {
+                          setHeaderBusyAction(undefined);
+                        }
+                      }}
+                    >
+                      {headerBusyAction === "challenge" ? "Stress-testing…" : "Stress-test"}
+                    </button>
                   )}
 
                   {onPinClaim !== undefined && (
-                    <div className="v2-hover-explain-anchor">
-                      <button
-                        type="button"
-                        className="v2-row-action-btn"
-                        disabled={headerBusyAction !== undefined}
-                        onClick={async () => {
-                          setHeaderBusyAction("pin");
-                          setHeaderError(undefined);
-                          try {
-                            await onPinClaim(evaluatedClaim.claim.id, !isPinned);
-                          } catch (err) {
-                            setHeaderError((err as Error).message);
-                          } finally {
-                            setHeaderBusyAction(undefined);
-                          }
-                        }}
-                      >
-                        {isPinned ? "Unpin" : "Pin"}
-                      </button>
-                      <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
-                        <div className="v2-hover-explain-title">{isPinned ? "Unpin finding" : "Pin finding"}</div>
-                        <p className="v2-hover-explain-body">
-                          Pinned findings stay locked in place and are never rewritten or retired automatically during Full Auto runs.
-                        </p>
-                      </div>
-                    </div>
+                    <button
+                      type="button"
+                      className="v2-row-action-btn"
+                      disabled={headerBusyAction !== undefined}
+                      onClick={async () => {
+                        setHeaderBusyAction("pin");
+                        setHeaderError(undefined);
+                        try {
+                          await onPinClaim(evaluatedClaim.claim.id, !isPinned);
+                        } catch (err) {
+                          setHeaderError((err as Error).message);
+                        } finally {
+                          setHeaderBusyAction(undefined);
+                        }
+                      }}
+                    >
+                      {isPinned ? "Unpin" : "Pin"}
+                    </button>
                   )}
 
                   {onEditClaim !== undefined && (
@@ -1046,7 +1121,6 @@ export function EvidenceDrawer({
                         setEditDraft(evaluatedClaim.claim.text);
                         setIsEditing((open) => !open);
                         setIsDismissing(false);
-                        setIsAddingHypothesis(false);
                       }}
                     >
                       Edit
@@ -1054,39 +1128,15 @@ export function EvidenceDrawer({
                   )}
 
                   {onDismissClaim !== undefined && (
-                    <div className="v2-hover-explain-anchor">
-                      <button
-                        type="button"
-                        className="v2-row-action-btn v2-row-action-btn--danger"
-                        onClick={() => {
-                          setIsDismissing((open) => !open);
-                          setIsEditing(false);
-                          setIsAddingHypothesis(false);
-                        }}
-                      >
-                        Dismiss
-                      </button>
-                      <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
-                        <div className="v2-hover-explain-title">Dismiss</div>
-                        <p className="v2-hover-explain-body">
-                          Moves this item out of your active results while preserving its checks and provenance in history.
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  {onAddHypothesis !== undefined && (
                     <button
                       type="button"
-                      className="v2-row-action-btn"
+                      className="v2-row-action-btn v2-row-action-btn--danger"
                       onClick={() => {
-                        setIsAddingHypothesis((open) => !open);
+                        setIsDismissing((open) => !open);
                         setIsEditing(false);
-                        setIsDismissing(false);
                       }}
                     >
-                      <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
-                      <span>Add hypothesis</span>
+                      Dismiss
                     </button>
                   )}
                 </div>
@@ -1131,13 +1181,25 @@ export function EvidenceDrawer({
               </h1>
             )}
 
-            <p className="v2-detail-why">
-              {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
-            </p>
-
-            {claimNeedsData !== undefined && (
-              <p className="v2-detail-needs-data">
-                <strong>Needs data:</strong> {resolveDrawerText(claimNeedsData)}
+            {claimNeedsData !== undefined ? (
+              <div className="v2-needs-data-callout" role="note">
+                <HelpCircle size={13} strokeWidth={2.1} aria-hidden="true" />
+                <span className="v2-needs-data-text">
+                  <strong>Needs data:</strong> {resolveDrawerText(claimNeedsData)}
+                </span>
+                {onOpenSourcesForData !== undefined && (
+                  <button
+                    type="button"
+                    className="v2-needs-data-link"
+                    onClick={() => onOpenSourcesForData(evaluatedClaim.claim.id)}
+                  >
+                    Add data
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="v2-detail-why">
+                {formatClaimWhySentence(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)}
               </p>
             )}
 
@@ -1172,48 +1234,6 @@ export function EvidenceDrawer({
               </form>
             )}
 
-            {isAddingHypothesis && (
-              <form
-                className="v2-add-hypothesis-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void handleSubmitHypothesis(false);
-                }}
-              >
-                <input
-                  type="text"
-                  className="v2-input v2-input--sm v2-add-hypothesis-input"
-                  value={hypothesisDraft}
-                  onChange={(event) => setHypothesisDraft(event.target.value)}
-                  placeholder="Propose an explanation for this finding…"
-                  aria-label="New hypothesis"
-                  autoFocus
-                />
-                <button
-                  type="submit"
-                  className="v2-btn v2-btn--secondary v2-btn--xs"
-                  disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
-                >
-                  Add
-                </button>
-                <button
-                  type="button"
-                  className="v2-btn v2-btn--primary v2-btn--xs"
-                  disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
-                  onClick={() => void handleSubmitHypothesis(true)}
-                >
-                  {isSubmittingHypothesis ? "Working…" : "Add & test"}
-                </button>
-                <button
-                  type="button"
-                  className="v2-btn v2-btn--ghost v2-btn--xs"
-                  onClick={() => setIsAddingHypothesis(false)}
-                >
-                  Cancel
-                </button>
-              </form>
-            )}
-
             {headerError !== undefined && <p className="v2-inline-error">{headerError}</p>}
           </>
         ) : (
@@ -1225,83 +1245,101 @@ export function EvidenceDrawer({
 
       {openPdfError !== undefined && <p className="v2-inline-error">{openPdfError}</p>}
 
-      {linkedChecks.length === 0 ? (
-        <div className="v2-detail-empty">
-          <p className="v2-empty-title">No evidence attached yet</p>
-          <p className="v2-empty-subtitle">
-            Run Test or Stress-test to evaluate this statement against your files.
-          </p>
+      <section className="v2-detail-section v2-detail-section--evidence" aria-label="Evidence">
+        <div className="v2-detail-section-head">
+          <h2 className="v2-detail-section-heading">
+            Evidence <span className="v2-detail-section-count">({linkedChecks.length})</span>
+          </h2>
         </div>
-      ) : (
-        <div className="v2-detail-checks-stack">
-          {linkedChecks.map(({ check, link }) => {
-            const checkDetail = detailsByCheckId[check.id];
-            const checkFreshness = evaluated.checkFreshness[check.id];
-            const isStale = checkFreshness?.isStale === true || check.verdict === "stale";
-            const effVerdict = computeEffectiveVerdict(check, link);
-            const verdictDisplay = formatEffectiveVerdictDisplay(effVerdict, isStale);
-            const rawRoleLabel = formatEvidenceRoleLabel(link.role).trim();
-            const roleLabel = link.role === "primary" ? "" : rawRoleLabel;
 
-            const resolvedTitle = resolveDrawerText(check.title);
-            const resolvedSummary = resolveDrawerText(check.summary);
-            const staleReasonsPlain = checkFreshness?.isStale
-              ? formatStaleReasonsPlain(checkFreshness.reasons, evaluated.project.checks)
-              : [];
+        {linkedChecks.length === 0 ? (
+          <div className="v2-detail-empty">
+            <p className="v2-empty-title">No evidence attached yet</p>
+            <p className="v2-empty-subtitle">
+              {isHypothesisClaim
+                ? "Run Test or add supporting files to evaluate this hypothesis."
+                : "No supporting checks are attached yet."}
+            </p>
+          </div>
+        ) : (
+          <div className="v2-detail-checks-stack">
+            {linkedChecks.map(({ check, link }) => {
+              const isPassageCheck = check.kind === "passage";
+              const checkDetail = detailsByCheckId[check.id];
+              const checkFreshness = evaluated.checkFreshness[check.id];
+              const isStale = checkFreshness?.isStale === true || check.verdict === "stale";
+              const effVerdict = computeEffectiveVerdict(check, link);
+              const verdictDisplay = formatEffectiveVerdictDisplay(effVerdict, isStale);
+              const rawRoleLabel = formatEvidenceRoleLabel(link.role).trim();
+              const roleLabel = isPassageCheck
+                ? "Paper excerpt"
+                : link.role === "primary"
+                  ? ""
+                  : rawRoleLabel;
+              const showVerdictDot = isStale || effVerdict !== "supports";
 
-            const fetchedMeta = findFetchedMetaForCheck(check);
-            const safeFetchedUrl = isSafeHttpUrl(fetchedMeta?.finalUrl)
-              ? fetchedMeta.finalUrl
-              : isSafeHttpUrl(fetchedMeta?.requestedUrl)
-                ? fetchedMeta.requestedUrl
-                : undefined;
+              const resolvedTitle = resolveDrawerText(check.title);
+              const resolvedSummary = resolveDrawerText(check.summary);
+              const staleReasonsPlain = checkFreshness?.isStale
+                ? formatStaleReasonsPlain(checkFreshness.reasons, evaluated.project.checks)
+                : [];
 
-            const sourceDisplay =
-              check.passage !== undefined
-                ? `${check.passage.sourceFile} · p.${check.passage.page}`
-                : check.declaredInputs.length > 0
-                  ? check.declaredInputs.join(", ")
-                  : fetchedMeta?.title;
+              const fetchedMeta = findFetchedMetaForCheck(check);
+              const safeFetchedUrl = isSafeHttpUrl(fetchedMeta?.finalUrl)
+                ? fetchedMeta.finalUrl
+                : isSafeHttpUrl(fetchedMeta?.requestedUrl)
+                  ? fetchedMeta.requestedUrl
+                  : undefined;
 
-            const figureUrl = checkDetail?.figureUrl ?? figureByCheckId.get(check.id)?.figureUrl;
-            const activeResult = checkDetail?.result ?? check.result;
-            const draftKey = makeCheckDraftKey(projectId, check.id);
-            const loadedParamDrafts = buildParamDrafts(checkDetail?.params);
-            const isDirty = dirtyDraftsByKey.has(draftKey);
-            const paramDrafts = isDirty ? dirtyDraftsByKey.get(draftKey)! : loadedParamDrafts;
-            const paramEntries = Object.entries(paramDrafts);
-            const isRerunning = rerunningKeys.has(draftKey);
-            const paramError = paramErrorByCheckId[check.id];
-            const detailError = detailErrorByCheckId[check.id];
-            const isLoadingThisCheck = loadingCheckIds.has(check.id) && checkDetail === undefined;
-            const rerunFeedback = rerunFeedbackByCheckId[check.id];
-            const defaultCodeOpen = initialTab === "code" && initialCheckId === check.id;
+              const figureUrl = checkDetail?.figureUrl ?? figureByCheckId.get(check.id)?.figureUrl;
+              const activeResult = checkDetail?.result ?? check.result;
+              const metricEntries =
+                activeResult !== undefined ? Object.entries(activeResult.metrics) : [];
+              const draftKey = makeCheckDraftKey(projectId, check.id);
+              const loadedParamDrafts = buildParamDrafts(checkDetail?.params);
+              const isDirty = dirtyDraftsByKey.has(draftKey);
+              const paramDrafts = isDirty ? dirtyDraftsByKey.get(draftKey)! : loadedParamDrafts;
+              const paramEntries = Object.entries(paramDrafts);
+              const isRerunning = rerunningKeys.has(draftKey);
+              const paramError = paramErrorByCheckId[check.id];
+              const detailError = detailErrorByCheckId[check.id];
+              const isLoadingThisCheck = loadingCheckIds.has(check.id) && checkDetail === undefined;
+              const rerunFeedback = rerunFeedbackByCheckId[check.id];
+              const defaultCodeOpen = initialTab === "code" && initialCheckId === check.id;
+              const sampleCount = check.dataUnit.unitIds.length;
 
-            return (
-              <article
-                key={check.id}
-                id={`v2-check-${check.id}`}
-                className="v2-detail-check-section"
-              >
-                <div className="v2-detail-check-header">
-                  <span className={`v2-status-dot-row v2-status-dot-row--${verdictDisplay.tone}`}>
-                    <span className="v2-status-dot" aria-hidden="true" />
-                    <span className="v2-status-dot-label">{verdictDisplay.label}</span>
-                  </span>
+              return (
+                <article
+                  key={check.id}
+                  id={`v2-check-${check.id}`}
+                  className={
+                    isPassageCheck
+                      ? "v2-detail-check-section v2-detail-check-section--passage"
+                      : "v2-detail-check-section v2-detail-check-section--data"
+                  }
+                >
+                  <div className="v2-detail-check-header">
+                    {showVerdictDot && (
+                      <>
+                        <span className={`v2-status-dot-row v2-status-dot-row--${verdictDisplay.tone}`}>
+                          <span className="v2-status-dot" aria-hidden="true" />
+                          <span className="v2-status-dot-label">{verdictDisplay.label}</span>
+                        </span>
+                        <span className="v2-detail-sep" aria-hidden="true">·</span>
+                      </>
+                    )}
 
-                  {roleLabel !== "" && (
-                    <>
-                      <span className="v2-detail-sep" aria-hidden="true">·</span>
-                      <span className="v2-detail-check-role">{roleLabel}</span>
-                    </>
-                  )}
+                    {roleLabel !== "" && (
+                      <>
+                        <span className="v2-detail-check-role">{roleLabel}</span>
+                        <span className="v2-detail-sep" aria-hidden="true">·</span>
+                      </>
+                    )}
 
-                  <span className="v2-detail-sep" aria-hidden="true">·</span>
-                  <h2 className="v2-detail-check-title">{resolvedTitle}</h2>
+                    <h3 className="v2-detail-check-title">{resolvedTitle}</h3>
 
-                  {(safeFetchedUrl !== undefined || sourceDisplay !== undefined) && (
-                    <span className="v2-detail-check-meta">
-                      {safeFetchedUrl !== undefined ? (
+                    {safeFetchedUrl !== undefined && (
+                      <span className="v2-detail-check-meta">
                         <a
                           href={safeFetchedUrl}
                           target="_blank"
@@ -1309,81 +1347,62 @@ export function EvidenceDrawer({
                           className="v2-detail-source-link"
                           title={safeFetchedUrl}
                         >
-                          <span>{fetchedMeta?.host ?? sourceDisplay ?? "Online source"}</span>
+                          <span>{fetchedMeta?.host ?? "Online source"}</span>
                           <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
                         </a>
-                      ) : (
-                        <span className="v2-detail-source-text" title={sourceDisplay}>
-                          {sourceDisplay}
-                        </span>
-                      )}
-                    </span>
-                  )}
-                </div>
-
-                {figureUrl !== undefined && (
-                  <button
-                    type="button"
-                    className="v2-detail-figure-btn"
-                    onClick={() => onOpenFigureLightbox?.(check.id)}
-                    aria-label={`View ${resolvedTitle} full screen`}
-                  >
-                    <img src={figureUrl} alt={resolvedTitle} className="v2-figure-img" />
-                    <span className="v2-detail-figure-hint" aria-hidden="true">
-                      Click to view full screen
-                    </span>
-                  </button>
-                )}
-
-                {resolvedSummary !== "" && (
-                  <p className="v2-detail-check-summary">{resolvedSummary}</p>
-                )}
-
-                {staleReasonsPlain.length > 0 && (
-                  <ul className="v2-stale-reasons">
-                    {staleReasonsPlain.map((reason, idx) => (
-                      <li key={idx}>{reason}</li>
-                    ))}
-                  </ul>
-                )}
-
-                {check.passage !== undefined && (
-                  <div className="v2-passage-box">
-                    <blockquote className="v2-passage-quote">“{check.passage.quote}”</blockquote>
-                    <div className="v2-passage-footer">
-                      <span className="v2-passage-source" title={check.passage.sourceFile}>
-                        {check.passage.sourceFile} · p.{check.passage.page}
-                        {check.passage.figureOrTable !== undefined
-                          ? ` (${check.passage.figureOrTable})`
-                          : ""}
                       </span>
-                      <button
-                        type="button"
-                        className="v2-row-action-btn"
-                        onClick={() => void handleOpenPdf(check.passage!.sourceFile, check.passage!.page)}
-                      >
-                        <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
-                        <span>Open page {check.passage.page}</span>
-                      </button>
-                    </div>
+                    )}
                   </div>
-                )}
 
-                {activeResult !== undefined && Object.keys(activeResult.metrics).length > 0 && (
-                  <div className="v2-detail-subsection">
-                    <h3 className="v2-detail-subsection-title">Key metrics</h3>
-                    <dl className="v2-metrics-grid">
-                      {Object.entries(activeResult.metrics).map(([metricKey, val]) => (
-                        <div key={metricKey} className="v2-metric-item">
-                          <dt>{metricKey}</dt>
-                          <dd>{String(val)}</dd>
-                        </div>
+                  {!isPassageCheck && figureUrl !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-detail-figure-btn"
+                      onClick={() => onOpenFigureLightbox?.(check.id)}
+                      aria-label={`View ${resolvedTitle} full screen`}
+                    >
+                      <img src={figureUrl} alt={resolvedTitle} className="v2-figure-img" />
+                      <span className="v2-detail-figure-hint" aria-hidden="true">
+                        Click to view full screen
+                      </span>
+                    </button>
+                  )}
+
+                  {!isPassageCheck && resolvedSummary !== "" && (
+                    <p className="v2-detail-check-summary">{resolvedSummary}</p>
+                  )}
+
+                  {staleReasonsPlain.length > 0 && (
+                    <ul className="v2-stale-reasons">
+                      {staleReasonsPlain.map((reason, idx) => (
+                        <li key={idx}>{reason}</li>
                       ))}
-                    </dl>
-                  </div>
-                )}
+                    </ul>
+                  )}
 
-                {activeResult?.table !== undefined && (
+                  {check.passage !== undefined && (
+                    <div className="v2-passage-box">
+                      <blockquote className="v2-passage-quote">“{check.passage.quote}”</blockquote>
+                      <div className="v2-passage-footer">
+                        <span className="v2-passage-source" title={check.passage.sourceFile}>
+                          {check.passage.sourceFile} · p.{check.passage.page}
+                          {check.passage.figureOrTable !== undefined
+                            ? ` (${check.passage.figureOrTable})`
+                            : ""}
+                        </span>
+                        <button
+                          type="button"
+                          className="v2-row-action-btn"
+                          onClick={() => void handleOpenPdf(check.passage!.sourceFile, check.passage!.page)}
+                        >
+                          <ExternalLink size={12} strokeWidth={2} aria-hidden="true" />
+                          <span>Open page {check.passage.page}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {!isPassageCheck && activeResult?.table !== undefined && (
                   <div className="v2-detail-subsection">
                     <div className="v2-drawer-block-head">
                       <h3 className="v2-detail-subsection-title">
@@ -1600,6 +1619,7 @@ export function EvidenceDrawer({
                   </div>
                 )}
 
+                {!isPassageCheck && (
                 <details className="v2-repro-details" open={defaultCodeOpen ? true : undefined}>
                   <summary className="v2-repro-summary">Code &amp; provenance</summary>
                   <div className="v2-repro-body">
@@ -1709,6 +1729,27 @@ export function EvidenceDrawer({
                       </div>
                     )}
 
+                    {metricEntries.length > 0 && (
+                      <div className="v2-detail-repro-block">
+                        <h4 className="v2-drawer-block-title">Recorded metrics</h4>
+                        <dl className="v2-kv-list">
+                          {metricEntries.map(([metricKey, rawVal]) => {
+                            const interval = activeResult?.intervals?.[metricKey];
+                            const formattedValue =
+                              interval !== undefined
+                                ? `${String(rawVal)} (${String(interval.low)} to ${String(interval.high)})`
+                                : String(rawVal);
+                            return (
+                              <div key={metricKey} className="v2-kv-row">
+                                <dt><code>{metricKey}</code></dt>
+                                <dd>{formattedValue}</dd>
+                              </div>
+                            );
+                          })}
+                        </dl>
+                      </div>
+                    )}
+
                     <div className="v2-detail-repro-block">
                       <h4 className="v2-drawer-block-title">Input files &amp; sampling provenance</h4>
                       <dl className="v2-kv-list">
@@ -1716,10 +1757,12 @@ export function EvidenceDrawer({
                           <dt>Inputs</dt>
                           <dd>{check.declaredInputs.join(", ") || "—"}</dd>
                         </div>
-                        <div className="v2-kv-row">
-                          <dt>Unit kind</dt>
-                          <dd>{check.dataUnit.unitKind ?? "unspecified"}</dd>
-                        </div>
+                        {check.dataUnit.unitKind !== undefined && (
+                          <div className="v2-kv-row">
+                            <dt>Unit kind</dt>
+                            <dd>{check.dataUnit.unitKind}</dd>
+                          </div>
+                        )}
                         {check.dataUnit.unitColumn !== undefined && (
                           <div className="v2-kv-row">
                             <dt>Unit column</dt>
@@ -1732,10 +1775,12 @@ export function EvidenceDrawer({
                             <dd>{check.dataUnit.studyId}</dd>
                           </div>
                         )}
-                        <div className="v2-kv-row">
-                          <dt>Observed units</dt>
-                          <dd>{check.dataUnit.unitIds.length}</dd>
-                        </div>
+                        {sampleCount > 0 && (
+                          <div className="v2-kv-row">
+                            <dt>Observed units</dt>
+                            <dd>{sampleCount}</dd>
+                          </div>
+                        )}
                         {check.dataUnit.cohortIds.length > 0 && (
                           <div className="v2-kv-row">
                             <dt>Cohorts</dt>
@@ -1746,10 +1791,106 @@ export function EvidenceDrawer({
                     </div>
                   </div>
                 </details>
+                )}
               </article>
             );
           })}
         </div>
+      )}
+      </section>
+
+      {evaluatedClaim !== undefined && (!isHypothesisClaim || linkedHypotheses.length > 0) && (
+        <section className="v2-detail-section v2-detail-section--hypotheses" aria-label="Hypotheses from this finding">
+          <div className="v2-detail-section-head">
+            <h2 className="v2-detail-section-heading">
+              Hypotheses from this finding{" "}
+              {linkedHypotheses.length > 0 && (
+                <span className="v2-detail-section-count">({linkedHypotheses.length})</span>
+              )}
+            </h2>
+            {!isRetired && onAddHypothesis !== undefined && (
+              <button
+                type="button"
+                className="v2-row-action-btn"
+                onClick={() => setIsAddingHypothesis((open) => !open)}
+              >
+                <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
+                <span>Add hypothesis</span>
+              </button>
+            )}
+          </div>
+
+          {isAddingHypothesis && (
+            <form
+              className="v2-add-hypothesis-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSubmitHypothesis(false);
+              }}
+            >
+              <input
+                type="text"
+                className="v2-input v2-input--sm v2-add-hypothesis-input"
+                value={hypothesisDraft}
+                onChange={(event) => setHypothesisDraft(event.target.value)}
+                placeholder="Propose an explanation for this finding…"
+                aria-label="New hypothesis"
+                autoFocus
+              />
+              <button
+                type="submit"
+                className="v2-btn v2-btn--secondary v2-btn--xs"
+                disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
+              >
+                Add
+              </button>
+              <button
+                type="button"
+                className="v2-btn v2-btn--primary v2-btn--xs"
+                disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
+                onClick={() => void handleSubmitHypothesis(true)}
+              >
+                {isSubmittingHypothesis ? "Working…" : "Add & test"}
+              </button>
+              <button
+                type="button"
+                className="v2-btn v2-btn--ghost v2-btn--xs"
+                onClick={() => setIsAddingHypothesis(false)}
+              >
+                Cancel
+              </button>
+            </form>
+          )}
+
+          {linkedHypotheses.length === 0 ? (
+            !isAddingHypothesis && (
+              <p className="v2-section-hint">No hypotheses linked to this finding yet.</p>
+            )
+          ) : (
+            <ul className="v2-detail-hyp-list">
+              {linkedHypotheses.map((hyp) => {
+                const hypTone = resolvePlainOutcomeTone(hyp, evaluated.project.checks, evaluated.checkFreshness);
+                const hypLabel = formatPlainOutcomeLabel(hyp, evaluated.project.checks, evaluated.checkFreshness);
+                const hypText = formatClaimProsePlain(hyp, evaluated.project.checks, evaluated.checkFreshness);
+                return (
+                  <li key={hyp.claim.id}>
+                    <button
+                      type="button"
+                      className="v2-detail-hyp-item"
+                      onClick={() => onSelectClaim?.(hyp.claim.id)}
+                    >
+                      <span className={`v2-status-dot-row v2-status-dot-row--${mapPlainOutcomeToDotTone(hypTone)}`}>
+                        <span className="v2-status-dot" aria-hidden="true" />
+                        <span className="v2-status-dot-label">{hypLabel}</span>
+                      </span>
+                      <span className="v2-detail-hyp-text">{hypText}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
       )}
 
       {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (

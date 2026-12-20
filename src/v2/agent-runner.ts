@@ -64,7 +64,7 @@ import {
   validateCheckDesignAgainstCsv,
   type CsvProfile,
 } from "./csv-profile.ts";
-import { renderDraftMarkdown } from "./draft-renderer.ts";
+import { renderDraftMarkdown, sanitizeProgressMessage } from "./draft-renderer.ts";
 import { evaluateProject, predictionsOverlap } from "./evaluator.ts";
 import { parseValueRefs } from "./live-values.ts";
 import {
@@ -772,7 +772,7 @@ function buildDirectionProtocolInstructions(stagingRelDir: string, taskPrompt: s
     "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     "- Do NOT write Python scripts, do NOT run analyses, and do NOT propose `checks` or `changes` (omit `checks` and `changes` or set them to `[]`).",
     `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object matching the schema below.`,
-    "- `directionQuestions` must contain 1 to 3 questions; each `prompt` <= 120 chars; each question must have 2 to 4 `options` (each `label` <= 80 chars, unique option IDs, and EXACTLY ONE option with `recommended: true`).",
+    "- Follow the `directionQuestions` count and `effect` rules in the task above (exactly 1 `sets-question` when the research question is blank; 0 to 3 `focus` questions when a question is already set, or `[]` when no clarification is needed). For each question included: `prompt` <= 120 chars, 2 to 4 `options` (each `label` <= 80 chars, unique option IDs, and EXACTLY ONE option with `recommended: true`).",
     "- Every `groundedIn` array must be non-empty and contain ONLY exact filenames from `sources` or exact column names from `csvProfiles`.",
     "- Do NOT include `{{...}}` placeholders in `overviewSummary`, `prompt`, or option `label`.",
     "",
@@ -800,7 +800,7 @@ function buildWaveSynthesisProtocolInstructions(stagingRelDir: string, taskPromp
     "Workspace and staging rules (strictly enforced):",
     "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     "- Do NOT write Python scripts, do NOT execute analyses, and do NOT propose `checks` or `changes`.",
-    `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object containing ONLY \`{ "answerSummary": "..." }\`.`,
+    `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object containing \`{ "answerSummary": "...", "hypotheses": [...] }\`.`,
   ].join("\n");
 }
 
@@ -811,10 +811,8 @@ function cloneActiveRunReport(report: V2ActiveRunReport): V2ActiveRunReport {
   };
 }
 
-function cleanWorkerProgress(raw: string): string {
-  const collapsed = raw.trim().replace(/\s+/g, " ");
-  if (collapsed.length <= 96) return collapsed;
-  return `${collapsed.slice(0, 93).trimEnd()}…`;
+function cleanWorkerProgress(raw: string, runKind?: string): string {
+  return sanitizeProgressMessage(raw, runKind);
 }
 
 function allocateUniqueRemappedId(originalId: string, workstreamSlug: string, reserved: Set<string>): string {
@@ -1118,16 +1116,23 @@ export function validateDirectionProposalDocument(
   if (!Array.isArray(rawDoc.directionQuestions)) {
     itemErrors.push({
       itemRef: `${PROPOSAL_FILE}.directionQuestions`,
-      error: "proposal.json directionQuestions must be an array of 1 to 3 questions",
+      error: isBlankQuestion
+        ? "proposal.json directionQuestions must be an array with exactly 1 sets-question"
+        : "proposal.json directionQuestions must be an array of 0 to 3 focus questions",
     });
   } else {
     const rawQuestions = rawDoc.directionQuestions as unknown[];
-    if (rawQuestions.length === 0) {
+    if (isBlankQuestion && rawQuestions.length === 0) {
       itemErrors.push({
         itemRef: `${PROPOSAL_FILE}.directionQuestions`,
-        error: "directionQuestions must contain at least 1 question",
+        error: "When project.question is blank, directionQuestions must contain exactly 1 sets-question",
       });
-    } else if (rawQuestions.length > MAX_DIRECTION_QUESTIONS) {
+    } else if (isBlankQuestion && rawQuestions.length > 1) {
+      itemErrors.push({
+        itemRef: `${PROPOSAL_FILE}.directionQuestions`,
+        error: `When project.question is blank, directionQuestions must contain exactly 1 question (got ${rawQuestions.length}); follow-up focus questions are asked after the main question is chosen`,
+      });
+    } else if (!isBlankQuestion && rawQuestions.length > MAX_DIRECTION_QUESTIONS) {
       itemErrors.push({
         itemRef: `${PROPOSAL_FILE}.directionQuestions`,
         error: `directionQuestions must contain at most ${MAX_DIRECTION_QUESTIONS} questions (got ${rawQuestions.length})`,
@@ -1135,7 +1140,9 @@ export function validateDirectionProposalDocument(
     }
 
     const seenQuestionIds = new Set<string>();
-    const limit = Math.min(rawQuestions.length, MAX_DIRECTION_QUESTIONS);
+    const limit = isBlankQuestion
+      ? Math.min(rawQuestions.length, 1)
+      : Math.min(rawQuestions.length, MAX_DIRECTION_QUESTIONS);
     for (let i = 0; i < limit; i += 1) {
       const rawQ = rawQuestions[i];
       const qRef = `${PROPOSAL_FILE}.directionQuestions[${i}]`;
@@ -1332,10 +1339,10 @@ export function validateDirectionProposalDocument(
     validQuestions = [];
   }
 
-  if (validQuestions.length === 0 && itemErrors.length === 0) {
+  if (isBlankQuestion && validQuestions.length === 0 && itemErrors.length === 0) {
     itemErrors.push({
       itemRef: `${PROPOSAL_FILE}.directionQuestions`,
-      error: "directionQuestions must produce at least 1 valid file-grounded question",
+      error: "directionQuestions must produce 1 valid file-grounded question when project.question is blank",
     });
   }
 
@@ -1485,8 +1492,8 @@ function buildStagingProtocolInstructions(
       ? `- Available Python runtime: \`${options.pythonPath.trim()}\` with packages \`numpy\`, \`pandas\`, \`scipy\`, \`matplotlib\` (plus the Python standard library). Do not import other third-party packages.`
       : "- Available Python packages: `numpy`, `pandas`, `scipy`, `matplotlib` (plus the Python standard library). Do not import other third-party packages.";
   const figureRuleLine = options?.requireFigure
-    ? `- Every primary, replication, or break-it data check MUST render a figure to \`<out>/figure.svg\` (or \`<out>/figure.png\`) and set \`"figurePath": "figure.svg"\` in \`result.json\`. A publication Matplotlib stylesheet (\`${PLOT_STYLE_FILE}\`) is available in the check working directory when Matplotlib is installed; otherwise emit clean standalone SVG.`
-    : `- Every primary, replication, or break-it data check with quantitative comparisons must render a clean figure to \`<out>/figure.svg\` (or \`<out>/figure.png\`) and set \`"figurePath": "figure.svg"\` in \`result.json\`. A publication Matplotlib stylesheet (\`${PLOT_STYLE_FILE}\`) is available in the check working directory when Matplotlib is installed; otherwise emit clean standalone SVG.`;
+    ? `- Every primary, replication, or break-it data check MUST render a figure to \`<out>/figure.svg\` (or \`<out>/figure.png\`) and set \`"figurePath": "figure.svg"\` in \`result.json\`. A publication Matplotlib stylesheet (\`${PLOT_STYLE_FILE}\`) is available in the check working directory when Matplotlib is installed; otherwise emit clean standalone SVG. Keep figures visually clean: NO suptitles, subtitles, footnotes, or caption paragraphs inside the plot; use short panel labels, clear axis labels, and \`bbox_inches="tight"\` so no text clips.`
+    : `- Every primary, replication, or break-it data check with quantitative comparisons must render a clean figure to \`<out>/figure.svg\` (or \`<out>/figure.png\`) and set \`"figurePath": "figure.svg"\` in \`result.json\`. A publication Matplotlib stylesheet (\`${PLOT_STYLE_FILE}\`) is available in the check working directory when Matplotlib is installed; otherwise emit clean standalone SVG. Keep figures visually clean: NO suptitles, subtitles, footnotes, or caption paragraphs inside the plot; use short panel labels, clear axis labels, and \`bbox_inches="tight"\` so no text clips.`;
 
   parts.push(
     "Workspace and staging rules (strictly enforced):",
@@ -2159,10 +2166,12 @@ async function validateProposalDocument(
   }
 
   const { byName: csvProfilesByName, errorsByName: csvProfileErrors } = await profileProjectCsvSources(sourcesRootDir);
-  const hasAnyTabularSource =
+  const quickSources = await inspectSourcesQuick(sourcesRootDir);
+  const hasAnyLocalDataSource =
     csvProfilesByName.size > 0 ||
     csvProfileErrors.size > 0 ||
-    Array.from(stagedFetchedSources?.keys() ?? []).some((rel) => isTabularSourceFile(rel));
+    quickSources.some((s) => s.kind !== "pdf") ||
+    Array.from(stagedFetchedSources?.keys() ?? []).some((rel) => !rel.toLowerCase().endsWith(".pdf"));
   const allCsvHeaders = new Set<string>();
   for (const profile of csvProfilesByName.values()) {
     for (const col of profile.columns) {
@@ -2440,9 +2449,9 @@ async function validateProposalDocument(
       const refutesClaimOnFailure = raw.refutesClaimOnFailure as boolean | undefined;
 
       if (raw.kind === "data") {
-        if (!hasAnyTabularSource && !allowPublishedValueDataChecks) {
+        if (!hasAnyLocalDataSource && !allowPublishedValueDataChecks) {
           throw new Error(
-            "Papers-only projects cannot run quantitative Python checks without a CSV/TSV table unless published-value comparison is explicitly requested.",
+            "Papers-only projects cannot run quantitative Python checks without a local data file unless published-value comparison is explicitly requested.",
           );
         }
         const fetchedPdfInput = findFetchedPdfInput(declaredInputs, project, stagedFetchedSources);
@@ -5009,9 +5018,9 @@ export class V2AgentRunner extends EventEmitter {
       };
 
       currentAgentRun = program.startRun(request, (message: string) => {
-        const trimmed = message.trim();
-        if (trimmed.length === 0) return;
-        report.progress = trimmed;
+        const cleaned = cleanWorkerProgress(message, report.kind);
+        if (cleaned.length === 0) return;
+        report.progress = cleaned;
         this.emit("changed", projectId);
       });
     } catch (err) {
@@ -5173,9 +5182,9 @@ export class V2AgentRunner extends EventEmitter {
                 webAccess: false,
               };
               const repairRun = program.startRun(repairRequest, (message: string) => {
-                const trimmed = message.trim();
-                if (trimmed.length === 0) return;
-                report.progress = trimmed;
+                const cleaned = cleanWorkerProgress(message, report.kind);
+                if (cleaned.length === 0) return;
+                report.progress = cleaned;
                 this.emit("changed", projectId);
               });
               currentAgentRun = repairRun;
@@ -5213,7 +5222,9 @@ export class V2AgentRunner extends EventEmitter {
 
               if (
                 turn1Validation.validQuestions.length > 0 &&
-                (repairFailed || postRepair.validQuestions.length < turn1Validation.validQuestions.length)
+                (repairFailed ||
+                  (postRepair.validQuestions.length < turn1Validation.validQuestions.length &&
+                    postRepair.itemErrors.length > 0))
               ) {
                 if (turn1ProposalRaw !== undefined) {
                   await writeFile(path.join(disposableStagingDir, PROPOSAL_FILE), turn1ProposalRaw, "utf8").catch(
@@ -5224,7 +5235,10 @@ export class V2AgentRunner extends EventEmitter {
                 runError = undefined;
               } else {
                 validation = postRepair;
-                if (postRepair.validQuestions.length > 0 && !repairFailed) {
+                if (
+                  !repairFailed &&
+                  (postRepair.validQuestions.length > 0 || postRepair.itemErrors.length === 0)
+                ) {
                   runError = undefined;
                 }
               }
@@ -5249,6 +5263,7 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       const now = new Date().toISOString();
+      const latestQuestionIsBlank = (await readProject(projectDir).catch(() => project)).question.trim().length === 0;
       if (validation.validQuestions.length >= 1 && (runError === undefined || cutShort)) {
         const directionBrief: ProjectDirectionBrief = {
           status: "awaiting-user",
@@ -5286,6 +5301,55 @@ export class V2AgentRunner extends EventEmitter {
           stopped: false,
           executedCheckCount: 0,
           directionBrief,
+        };
+      }
+
+      // Clean 0-question result on a typed question: question is already specific enough -> hand off directly to intake with no error.
+      if (
+        !latestQuestionIsBlank &&
+        validation.validQuestions.length === 0 &&
+        validation.itemErrors.length === 0 &&
+        runError === undefined
+      ) {
+        const skippedBrief: ProjectDirectionBrief = {
+          status: "skipped",
+          questions: [],
+          resolvedBy: "full-auto",
+          createdAt: now,
+          resolvedAt: now,
+        };
+        try {
+          await persistDirectionOutcome(skippedBrief, validation.overviewSummary);
+        } catch (err) {
+          if (err instanceof ProjectNotFoundError) {
+            return {
+              runId,
+              kind: "direction",
+              agentProgram: choice.agentProgram,
+              model: choice.model,
+              stopped: true,
+              executedCheckCount: 0,
+            };
+          }
+          return {
+            runId,
+            kind: "direction",
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: false,
+            executedCheckCount: 0,
+            directionBrief: skippedBrief,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        return {
+          runId,
+          kind: "direction",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          executedCheckCount: 0,
+          directionBrief: skippedBrief,
         };
       }
 
@@ -5382,7 +5446,8 @@ export class V2AgentRunner extends EventEmitter {
       guidance,
       rejectedNotes,
     });
-    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const isBlankQuestionIntake = sources.length > 0 && project.question.trim().length === 0;
 
     return this.launchRun({
@@ -5450,7 +5515,8 @@ export class V2AgentRunner extends EventEmitter {
     const questionAtLaunch = project.question;
     const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
     const beforeEval = evaluateProject(project, beforeHashes);
-    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const sourcesSummaryText = sources.length > 0 ? `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}` : undefined;
 
     const runId = generateValidId("orchestrate");
@@ -5786,7 +5852,7 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       const planResult = hasReadableProposal
-        ? parseOrchestratorPlan(parsedPlanRaw, { hasTabularSources: csvProfiles.length > 0 })
+        ? parseOrchestratorPlan(parsedPlanRaw, { hasTabularSources: hasLocalDataSources })
         : ({ kind: "fallback", reason: plannerError ?? "Planner produced no readable proposal.json" } as const);
 
       // Case A: Agent returned direct checks/changes (e.g. FakeAgentProgram tests or direct single-turn reply).
@@ -5894,7 +5960,7 @@ export class V2AgentRunner extends EventEmitter {
               return { stopped: true, executedCheckCount: 0 };
             }
 
-            const workerRequireFigure = ws.kind !== "papers" && csvProfiles.length > 0 ? this.requireFigure : false;
+            const workerRequireFigure = ws.kind !== "papers" && hasLocalDataSources ? this.requireFigure : false;
             const workerPrompt = createWorkerTaskPrompt(project, ws, workstreams, sourceNames, {
               csvProfiles,
               guidance,
@@ -6152,21 +6218,146 @@ export class V2AgentRunner extends EventEmitter {
                 PROPOSAL_FILE,
               );
               const synthParsed: unknown = JSON.parse(await readFile(synthProposalPath, "utf8"));
-              if (isPlainObject(synthParsed) && typeof synthParsed.answerSummary === "string") {
-                const candidateSummary = synthParsed.answerSummary.trim();
-                const parsedRefs = parseValueRefs(candidateSummary);
-                const refsValid =
-                  parsedRefs.malformedRefs.length === 0 &&
-                  parsedRefs.refs.every((r) => Object.hasOwn(latestProject.checks, r.checkId));
-                if (candidateSummary.length > 0 && refsValid) {
+              if (isPlainObject(synthParsed)) {
+                let validSummary: string | undefined;
+                if (typeof synthParsed.answerSummary === "string") {
+                  const candidateSummary = synthParsed.answerSummary.trim();
+                  const parsedRefs = parseValueRefs(candidateSummary);
+                  const refsValid =
+                    parsedRefs.malformedRefs.length === 0 &&
+                    parsedRefs.refs.every((r) => Object.hasOwn(latestProject.checks, r.checkId));
+                  if (candidateSummary.length > 0 && refsValid) {
+                    validSummary = candidateSummary;
+                  }
+                }
+
+                interface SynthHypothesis {
+                  text: string;
+                  explainsClaimId?: string;
+                  competingGroupId?: string;
+                  needsData?: string;
+                }
+                const validHypotheses: SynthHypothesis[] = [];
+                if (Array.isArray(synthParsed.hypotheses)) {
+                  const seenTexts = new Set<string>();
+                  for (const rawHyp of synthParsed.hypotheses.slice(0, 4)) {
+                    if (!isPlainObject(rawHyp) || typeof rawHyp.text !== "string") continue;
+                    const text = rawHyp.text.trim();
+                    if (text.length < 8) continue;
+                    const textRefs = parseValueRefs(text);
+                    if (textRefs.malformedRefs.length > 0 || textRefs.refs.length > 0) continue;
+                    const key = text.toLowerCase();
+                    if (seenTexts.has(key)) continue;
+                    seenTexts.add(key);
+
+                    const rawExplains =
+                      typeof rawHyp.explainsClaimId === "string" ? rawHyp.explainsClaimId.trim() : undefined;
+                    const rawGroup =
+                      typeof rawHyp.competingGroupId === "string" ? rawHyp.competingGroupId.trim() : undefined;
+                    const rawNeeds =
+                      typeof rawHyp.needsData === "string" ? rawHyp.needsData.trim() : undefined;
+                    validHypotheses.push({
+                      text,
+                      ...(rawExplains !== undefined && isValidId(rawExplains)
+                        ? { explainsClaimId: rawExplains }
+                        : {}),
+                      ...(rawGroup !== undefined && isValidId(rawGroup)
+                        ? { competingGroupId: rawGroup }
+                        : {}),
+                      ...(rawNeeds !== undefined && rawNeeds.length >= 10 && rawNeeds.length <= 300
+                        ? { needsData: rawNeeds }
+                        : {}),
+                    });
+                  }
+                }
+
+                if (validSummary !== undefined || validHypotheses.length > 0) {
                   await withProjectLock(projectDir, async () => {
                     const current = await readProject(projectDir);
                     if (current.question.trim() !== questionAtLaunch.trim()) return;
                     const now = new Date().toISOString();
-                    const updated = updateProjectMeta(current, { answerSummary: candidateSummary }, now);
+                    let updated =
+                      validSummary !== undefined
+                        ? updateProjectMeta(current, { answerSummary: validSummary }, now)
+                        : current;
+
+                    if (validHypotheses.length > 0) {
+                      const liveClaimIds = new Set(
+                        updated.claims.filter((c) => c.retiredAt === undefined).map((c) => c.id),
+                      );
+                      const existingLowerTexts = new Set(
+                        updated.claims
+                          .filter((c) => c.retiredAt === undefined)
+                          .map((c) => c.text.trim().toLowerCase()),
+                      );
+                      const nextClaims = [...updated.claims];
+                      const nextChanges = [...updated.trackedChanges];
+                      const synthAuthor = {
+                        actor: "agent" as const,
+                        agentProgram: choice.agentProgram,
+                        model: choice.model,
+                      };
+
+                      for (const hyp of validHypotheses) {
+                        if (existingLowerTexts.has(hyp.text.toLowerCase())) continue;
+                        existingLowerTexts.add(hyp.text.toLowerCase());
+                        const hypClaimId = generateValidId("hyp");
+                        const changeId = generateValidId("chg");
+                        const validExplainsId =
+                          hyp.explainsClaimId !== undefined && liveClaimIds.has(hyp.explainsClaimId)
+                            ? hyp.explainsClaimId
+                            : undefined;
+
+                        nextClaims.push({
+                          id: hypClaimId,
+                          text: hyp.text,
+                          evidence: [],
+                          relevanceRole: "alternative",
+                          reviewState: "unreviewed",
+                          ...(validExplainsId !== undefined ? { explainsClaimId: validExplainsId } : {}),
+                          ...(hyp.competingGroupId !== undefined
+                            ? { competingGroupId: hyp.competingGroupId }
+                            : {}),
+                          ...(hyp.needsData !== undefined ? { needsData: hyp.needsData } : {}),
+                          authoredBy: synthAuthor,
+                          createdAt: now,
+                          updatedAt: now,
+                        });
+                        nextChanges.push({
+                          id: changeId,
+                          kind: "add-claim",
+                          claimId: hypClaimId,
+                          proposedText: hyp.text,
+                          proposedEvidence: [],
+                          proposedRelevanceRole: "alternative",
+                          ...(validExplainsId !== undefined ? { proposedExplainsClaimId: validExplainsId } : {}),
+                          ...(hyp.competingGroupId !== undefined
+                            ? { proposedCompetingGroupId: hyp.competingGroupId }
+                            : {}),
+                          ...(hyp.needsData !== undefined ? { proposedNeedsData: hyp.needsData } : {}),
+                          reason: "Synthesized testable hypothesis from completed parallel wave.",
+                          status: "accepted",
+                          authoredBy: synthAuthor,
+                          createdAt: now,
+                          resolvedAt: now,
+                          resolvedBy: "full-auto",
+                        });
+                        allAddedChangeIds.push(changeId);
+                      }
+
+                      updated = {
+                        ...updated,
+                        claims: nextClaims,
+                        trackedChanges: nextChanges,
+                        updatedAt: now,
+                      };
+                    }
+
                     await writeProject(projectDir, updated);
                     await regenerateDraftMarkdown(projectDir, updated, now);
-                    mergedAnswerSummary = candidateSummary;
+                    if (validSummary !== undefined) {
+                      mergedAnswerSummary = validSummary;
+                    }
                   });
                 }
               }
@@ -6292,7 +6483,8 @@ export class V2AgentRunner extends EventEmitter {
       options.isHypothesis === true
         ? createHypothesisPrompt(trimmedPrompt, project, evaluated, sources, promptContext)
         : createAskPrompt(trimmedPrompt, kind, project, evaluated, sources, promptContext);
-    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
 
     return this.launchRun({
       projectId,
@@ -6457,7 +6649,10 @@ export class V2AgentRunner extends EventEmitter {
       throw new Error(`Cannot run Break-It on retired claim "${safeClaimId}"`);
     }
 
-    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir);
+    const [sources, { profiles: csvProfiles }] = await Promise.all([
+      inspectSourcesQuick(projectDir),
+      profileProjectCsvSources(projectDir),
+    ]);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const resolved = this.resolveBreakItChoice(target.claim.authoredBy, requestedChoice, options);
@@ -6466,7 +6661,8 @@ export class V2AgentRunner extends EventEmitter {
       guidance,
       rejectedNotes,
     });
-    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
 
     return this.launchRun({
       projectId,
@@ -6514,12 +6710,16 @@ export class V2AgentRunner extends EventEmitter {
       );
     }
 
-    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir);
+    const [sources, { profiles: csvProfiles }] = await Promise.all([
+      inspectSourcesQuick(projectDir),
+      profileProjectCsvSources(projectDir),
+    ]);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(requestedChoice);
     const basePrompt = createRivalsPrompt(target, project, csvProfiles, guidance, rejectedNotes);
-    const requireFigureForRun = csvProfiles.length > 0 ? this.requireFigure : false;
+    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
 
     return this.launchRun({
       projectId,
@@ -6847,9 +7047,9 @@ export class V2AgentRunner extends EventEmitter {
       };
 
       const turnAAgentRun = program.startRun(turnARequest, (message: string) => {
-        const trimmed = message.trim();
-        if (trimmed.length === 0) return;
-        report.progress = trimmed;
+        const cleaned = cleanWorkerProgress(message, report.kind);
+        if (cleaned.length === 0) return;
+        report.progress = cleaned;
         this.emit("changed", projectId);
       });
       currentAgentRun = turnAAgentRun;
@@ -6929,9 +7129,9 @@ export class V2AgentRunner extends EventEmitter {
           webAccess: true,
         };
         const repairRun = program.startRun(repairRequest, (message: string) => {
-          const trimmed = message.trim();
-          if (trimmed.length === 0) return;
-          report.progress = trimmed;
+          const cleaned = cleanWorkerProgress(message, report.kind);
+          if (cleaned.length === 0) return;
+          report.progress = cleaned;
           this.emit("changed", projectId);
         });
         currentAgentRun = repairRun;
@@ -7224,9 +7424,9 @@ export class V2AgentRunner extends EventEmitter {
         webAccess: false,
       };
       const turnBAgentRun = program.startRun(turnBRequest, (message: string) => {
-        const trimmed = message.trim();
-        if (trimmed.length === 0) return;
-        report.progress = trimmed;
+        const cleaned = cleanWorkerProgress(message, report.kind);
+        if (cleaned.length === 0) return;
+        report.progress = cleaned;
         this.emit("changed", projectId);
       });
       currentAgentRun = turnBAgentRun;
@@ -7370,9 +7570,9 @@ export class V2AgentRunner extends EventEmitter {
                   webAccess: false,
                 },
                 (message: string) => {
-                  const trimmed = message.trim();
-                  if (trimmed.length === 0) return;
-                  report.progress = trimmed;
+                  const cleaned = cleanWorkerProgress(message, report.kind);
+                  if (cleaned.length === 0) return;
+                  report.progress = cleaned;
                   this.emit("changed", projectId);
                 },
               );
@@ -7736,9 +7936,9 @@ export class V2AgentRunner extends EventEmitter {
       };
 
       currentAgentRun = params.program.startRun(request, (message: string) => {
-        const trimmed = message.trim();
-        if (trimmed.length === 0) return;
-        report.progress = trimmed;
+        const cleaned = cleanWorkerProgress(message, report.kind);
+        if (cleaned.length === 0) return;
+        report.progress = cleaned;
         this.emit("changed", params.projectId);
       });
     } catch (err) {
@@ -7904,9 +8104,9 @@ export class V2AgentRunner extends EventEmitter {
                 webAccess: effectiveWebAccess,
               };
               const repairRun = params.program.startRun(repairRequest, (message: string) => {
-                const trimmed = message.trim();
-                if (trimmed.length === 0) return;
-                report.progress = trimmed;
+                const cleaned = cleanWorkerProgress(message, report.kind);
+                if (cleaned.length === 0) return;
+                report.progress = cleaned;
                 this.emit("changed", params.projectId);
               });
               currentAgentRun = repairRun;

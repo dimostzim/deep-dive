@@ -20,11 +20,13 @@ import {
   classifyRetiredKind,
   formatClaimProsePlain,
   formatClaimWhySentence,
+  formatEvidenceSourceLabel,
   formatPlainOutcomeLabel,
   formatRobustnessSummary,
   getEffectiveNeedsData,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
+  sanitizeProgressMessage,
 } from "../../src/v2/draft-renderer.ts";
 import { addV2Sources } from "../../src/renderer/v2/v2-api.ts";
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
@@ -249,7 +251,7 @@ with sync_playwright() as p:
     page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
 
     page.goto(launch_url, wait_until="networkidle")
-    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
 
     # 1. Open typed-question project with awaiting direction brief.
     page.locator(".v2-project-row-main", has_text=typed_title).click()
@@ -257,7 +259,8 @@ with sync_playwright() as p:
     card.wait_for()
     assert page.locator(".v2-doc-question").inner_text().strip() == "Does TR9 raise fluorescence across sites?"
     assert "Align your direction" in card.inner_text()
-    assert "Pick how Deep Dive should focus on your files" in card.inner_text()
+    assert page.locator(".v2-direction-subtitle").count() == 0, "Direction card must not show filler subtitle"
+    assert page.locator(".v2-hypotheses-top-section").count() == 0, "Hypotheses section must stay hidden while aligning direction"
     assert "12 samples across SiteA, SiteB, and SiteC" in card.inner_text()
     assert "[value unavailable]" in card.inner_text(), "Unresolved placeholder must be scrubbed cleanly"
     assert page.locator(".v2-direction-grounding-pill").count() == 0, "No raw file/column tags should be shown in UI"
@@ -344,54 +347,58 @@ with sync_playwright() as p:
     focus_dialog.wait_for(state="detached")
     assert_clean_ui(page, "typed-direction-post-apply")
 
-    # 2. Open blank-question project with awaiting direction brief (sets-question + focus).
+    # 2. Open blank-question project with awaiting direction brief (Q1 sets-question only -> 3 clickable overarching cards).
     assert page.locator(".v2-topbar-btn--back").count() == 0, "Redundant Projects back button must be removed"
     page.get_by_role("button", name="Back to projects").click()
-    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=blank_title).click()
-    blank_card = page.locator(".v2-direction-card")
+    blank_card = page.locator(".v2-direction-card--cards")
     blank_card.wait_for()
     assert page.locator(".v2-suggested-questions-block").count() == 0, "Legacy picker must not render when directionBrief exists"
-    blank_q_blocks = blank_card.locator(".v2-direction-question")
-    assert blank_q_blocks.count() == 2
-    assert blank_q_blocks.nth(0).get_by_role("radio").nth(0).get_attribute("aria-checked") == "true"
-    # Select second option for sets-question.
-    blank_q_blocks.nth(0).get_by_role("radio").nth(1).click()
-    assert blank_q_blocks.nth(0).get_by_role("radio").nth(1).get_attribute("aria-checked") == "true"
+    blank_cards = blank_card.locator(".v2-suggested-card")
+    assert blank_cards.count() >= 2
+    assert blank_card.get_by_placeholder("Or type your own question…").is_visible()
     assert_clean_ui(page, "blank-direction-light-1280")
-    blank_card.get_by_role("button", name="Start investigation").click()
+    # Click second overarching direction card -> immediately sets question & starts follow-up direction check!
+    blank_cards.nth(1).click()
     blank_card.wait_for(state="detached", timeout=10000)
     page.locator(".v2-doc-question", has_text="Does baseline value differ across sites?").wait_for(timeout=10000)
-    page.locator(".v2-topbar-btn", has_text="Focus").click()
-    focus_dialog2 = page.get_by_role("dialog", name="Focus rules")
-    focus_dialog2.wait_for(timeout=10000)
-    focus_dialog2.locator(".v2-focus-rule-text", has_text="Check leave-one-site-out sensitivity").wait_for(timeout=10000)
-    focus_dialog2.get_by_role("button", name="Close Focus rules").click()
-    focus_dialog2.wait_for(state="detached")
     assert_clean_ui(page, "blank-direction-post-apply")
 
-    # 3. Open empty project with sources (no brief yet) -> verify Align direction button alongside Analyze files.
+    # 3. Open empty project with sources (no brief yet) -> verify single Continue analysis button.
     page.get_by_role("button", name="Back to projects").click()
-    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=reopen_title).click()
     empty_box = page.locator(".v2-empty-box")
     empty_box.wait_for()
-    assert empty_box.get_by_role("button", name="Analyze files").is_visible()
-    assert empty_box.get_by_role("button", name="Align direction").is_visible()
-    # Click Align direction -> starts direction run -> shows progress card with Skip & run now on typed question.
-    empty_box.get_by_role("button", name="Align direction").click()
+    assert empty_box.get_by_role("button", name="Continue analysis").is_visible()
+    assert empty_box.get_by_role("button", name="Analyze files").count() == 0
+    assert empty_box.get_by_role("button", name="Align direction").count() == 0
+    # Click Continue analysis -> starts direction run -> shows ONE borderless progress row (no duplicate top bar, no premature Hypotheses, question locked read-only, Send disabled).
+    empty_box.get_by_role("button", name="Continue analysis").click()
     progress_card = page.locator(".v2-direction-progress-card")
     progress_card.wait_for(timeout=10000)
     assert "Scanning your files to align direction…" in progress_card.inner_text()
     assert progress_card.get_by_role("button", name="Skip & run now").is_visible()
-    status_text = page.locator(".v2-status-bar--running").inner_text()
-    assert "Scanning your files to align direction…" in status_text
-    assert "— Scanning your files to align direction" not in status_text, f"Awkward duplicate status bar text: {status_text!r}"
+    assert progress_card.get_by_role("button", name="Stop").is_visible()
+    assert page.locator(".v2-doc-question-btn").count() == 0, "Question must be read-only while a run is active"
+    assert page.locator(".v2-doc-question-readonly").is_visible()
+    page.locator(".v2-ask-input").fill("Test prompt while running")
+    assert page.locator(".v2-ask-send").is_disabled(), "Send button must be disabled while a run is active"
+    page.locator(".v2-ask-input").fill("")
+    assert page.locator(".v2-status-bar--running").count() == 0, "Top running status bar must be suppressed while inline empty-project progress row is shown"
+    assert page.locator(".v2-hypotheses-top-section").count() == 0, "Hypotheses section must stay hidden while scanning files"
     assert_clean_ui(page, "direction-progress-card")
+    page.get_by_role("button", name="Switch to dark mode").click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+    page.wait_for_timeout(150)
+    page.screenshot(path=os.path.join(screenshots_dir, "direction-progress-dark-1280.png"), full_page=False)
+    page.get_by_role("button", name="Switch to light mode").click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
 
     # 4. Open blank-question project whose directionBrief was auto-skipped -> legacy suggestedQuestions picker MUST render!
     page.get_by_role("button", name="Back to projects").click()
-    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=skipped_blank_title).click()
     page.locator(".v2-suggested-questions-block").wait_for(timeout=10000)
     assert page.locator(".v2-direction-card").count() == 0
@@ -424,10 +431,12 @@ with sync_playwright() as p:
     # 1. Open app Home (light theme) and verify simplified creation form (no Scope field).
     page.goto(launch_url, wait_until="networkidle")
     assert page.evaluate("document.documentElement.dataset.theme") == "light", "Expected initial light theme"
-    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
     home_text = page.locator(".v2-home").inner_text()
-    assert "Research question (optional — leave blank for suggested questions)" in home_text
-    assert "Drop PDFs, CSV, or TSV files" in home_text
+    assert "Research question (optional)" in home_text
+    assert "leave blank for suggested questions" not in home_text.lower()
+    assert "Drop papers and data files" in home_text
+    page.screenshot(path=os.path.join(screenshots_dir, "home-light-1280.png"), full_page=False)
     assert "Scope & preferences" not in home_text, "Redundant Scope field must be removed from home form"
     assert "{{" not in home_text, f"Raw {{ leaked into Home project list: {home_text!r}"
     assert "TR9 Fluorescence Study (n=6)" in home_text, f"Expected resolved project title on Home: {home_text!r}"
@@ -445,7 +454,7 @@ with sync_playwright() as p:
     assert "+42.5" in page.locator(".v2-suggested-card").first.inner_text()
     assert page.get_by_placeholder("Or type your own question…").is_visible()
     page.get_by_role("button", name="Back to projects").click()
-    page.get_by_role("heading", name="Projects", exact=True).wait_for()
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
 
     # 2. Open the main investigation workspace.
     page.locator(".v2-project-row-main", has_text=project_title).click()
@@ -492,19 +501,20 @@ with sync_playwright() as p:
     assert "[needs rerun]" in answer_text, f"Expected [needs rerun] for stale check in Answer block: {answer_text!r}"
     assert "99.9" not in answer_text, f"Stale metric number leaked into Answer block: {answer_text!r}"
 
-    # 2d. Finding cards: Supported + Pinned on claim-1, inline Keep mine / Use this update banner,
-    #     Fragile + Robustness strip on claim-2 (NO Unreviewed badge, NO hidden overflow menu!).
+    # 2d. Side-by-side Findings | Hypotheses board at 1280px + directly visible actions (no '...' overflow menu).
+    assert page.locator(".v2-two-col-board").is_visible(), "Expected side-by-side Findings | Hypotheses board at 1280px"
     claim1 = page.locator("#v2-claim-claim-1")
     claim1_text = claim1.inner_text()
     assert "Supported" in claim1_text
+    assert "Data check" in claim1_text
     assert "Pinned" in claim1_text
     assert "42.5" in claim1_text
     assert "Suggested update to your pinned finding:" in claim1_text
+    assert claim1.get_by_role("button", name="More actions").count() == 0, "Overflow '...' menu must be removed in favor of visible actions"
     assert claim1.get_by_role("button", name="Stress-test").is_visible()
     assert claim1.get_by_role("button", name="Unpin").is_visible()
     assert claim1.get_by_role("button", name="Edit").is_visible()
     assert claim1.get_by_role("button", name="Dismiss").is_visible()
-    assert claim1.get_by_role("button", name="More actions").count() == 0, "Overflow (...) menu must be replaced by visible actions"
     assert claim1.get_by_role("button", name="Keep mine").is_visible()
     assert claim1.get_by_role("button", name="Use this").is_visible()
     assert claim1.locator(".v2-relevance-note").count() == 0, "Meta relevanceNote subtext must be removed from main findings"
@@ -521,23 +531,29 @@ with sync_playwright() as p:
     assert "Robustness: 0/1 passed" in claim2_text
     assert "SiteC" in claim2_text
 
-    # 2e. Top-level Hypotheses section with + Add hypothesis, Needs data (Find data), and Untested (Test).
+    # 2e. Top-level Hypotheses section with + Add hypothesis, Needs data (Add data -> unified Sources), and Untested (Test).
     hyp_section = page.locator(".v2-hypotheses-top-section")
     assert hyp_section.is_visible()
     assert hyp_section.get_by_role("button", name="Add hypothesis").first.is_visible()
     needs_row = page.locator("#v2-claim-claim-needs")
     assert "Needs data" in needs_row.inner_text()
     assert "24h and 48h time-course" in needs_row.inner_text()
-    needs_row.get_by_role("button", name="Find data").click()
-    assert page.get_by_role("menuitem", name="Search online").is_visible()
-    assert page.get_by_role("menuitem", name="Add my files").is_visible()
-    page.keyboard.press("Escape")
+    assert needs_row.get_by_role("button", name="Find data").count() == 0, "Duplicated Find data dropdown must be removed"
+    needs_row.get_by_role("button", name="Add data").click()
+    sources_from_needs = page.locator(".v2-sources-panel")
+    sources_from_needs.wait_for()
+    assert sources_from_needs.get_by_role("button", name="Add from my files").is_visible()
+    assert sources_from_needs.get_by_role("button", name="Search online").is_visible()
+    page.get_by_role("button", name="Close Sources panel").click()
+    sources_from_needs.wait_for(state="detached")
 
     untested_row = page.locator("#v2-claim-claim-untested")
     assert "Untested" in untested_row.inner_text()
     assert untested_row.get_by_role("button", name="Test").is_visible()
     assert untested_row.get_by_role("button", name="Pin").is_visible()
+    assert untested_row.get_by_role("button", name="Edit").is_visible()
     assert untested_row.get_by_role("button", name="Dismiss").is_visible()
+    assert untested_row.get_by_role("button", name="More actions").count() == 0
 
     # 2f. Background & context (1) and Rejected & dismissed (2) are collapsed by default.
     bg_section = page.locator("details.v2-background-section")
@@ -568,11 +584,15 @@ with sync_playwright() as p:
     page.locator(".v2-workspace-main").evaluate("el => { el.scrollTop = 0; }")
     page.screenshot(path=os.path.join(screenshots_dir, "draft-light-1280.png"), full_page=False)
 
-    # 2h. Clicking inline figure opens full-screen Figure Lightbox with Fit/100% zoom & Esc close.
+    # 2h. Clicking Finding 1's inline figure opens Lightbox at 1 / N with clean header (no summary caption paragraph).
     claim1.locator(".v2-claim-figure img").first.click()
     lightbox = page.get_by_role("dialog", name="Figure viewer")
     lightbox.wait_for()
     assert lightbox.get_by_role("button", name="100%").is_visible()
+    assert lightbox.locator(".v2-lightbox-caption").count() == 0, "Long summary paragraph must not clutter lightbox header"
+    counter_el = lightbox.locator(".v2-lightbox-counter")
+    if counter_el.count() > 0:
+        assert counter_el.inner_text().strip().startswith("1 / "), f"Expected first finding's figure to open at 1 / N, got {counter_el.inner_text()!r}"
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(screenshots_dir, "figure-lightbox-1280.png"), full_page=False)
     page.keyboard.press("Escape")
@@ -589,8 +609,8 @@ with sync_playwright() as p:
     assert "doi.org" in sources_text
     assert "42.5%" in sources_text, f"Expected resolved live value in fetched source reason: {sources_text!r}"
     assert "{{" not in sources_text, f"Raw {{ leaked into Sources panel: {sources_text!r}"
-    assert sources_panel.get_by_role("button", name="Add files").is_visible()
-    assert sources_panel.get_by_role("button", name="Find papers").is_visible()
+    assert sources_panel.get_by_role("button", name="Add from my files").is_visible()
+    assert sources_panel.get_by_role("button", name="Search online").is_visible()
     # Two-click source removal guard: first click shows Confirm remove + Cancel without deleting.
     sources_panel.get_by_role("button", name="Remove lab1_assay.csv").click()
     assert sources_panel.get_by_role("button", name="Confirm remove lab1_assay.csv").is_visible()
@@ -608,8 +628,8 @@ with sync_playwright() as p:
     status_text = status_bar.inner_text()
     assert "held" in status_text.lower() or "TR9 raised fluorescence in Assay 1" in status_text, f"Unexpected status bar text: {status_text!r}"
     status_bar.get_by_role("button", name="What changed").click()
-    page.locator(".v2-what-changed-list").wait_for()
-    assert "New → Observed" not in page.locator(".v2-what-changed-list").inner_text()
+    page.locator(".v2-what-changed-groups").wait_for()
+    assert "New → Observed" not in page.locator(".v2-what-changed-groups").inner_text()
     status_bar.get_by_role("button", name="What changed").click()
 
     # 5. Clean bottom steering bar (no Always toggle) + Top-bar Focus popover adds & deletes a rule.
@@ -646,21 +666,41 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Close Full Auto menu").click()
     full_auto_dialog.wait_for(state="detached")
 
-    # 7. Click claim-1 -> opens Full-Page Finding Detail View (not a narrow side drawer!) with stacked checks + collapsed Code & provenance.
+    # 7. Click claim-1 -> opens Master-Detail Split View below full-width Question + Answer, with visible actions and clean evidence headers!
     claim1.locator(".v2-claim-prose").click()
+    assert page.locator(".v2-split-layout").is_visible(), "Expected master-detail split layout at 1280px"
+    assert page.locator(".v2-split-master #v2-claim-claim-2").is_visible(), "Sibling findings must stay visible in split view"
+    # Question + Answer stay full-width above the split (outside .v2-split-master).
+    assert page.locator(".v2-split-master .v2-doc-header").count() == 0, "Question must remain full-width above split layout"
+    assert page.locator(".v2-split-master .v2-answer-card").count() == 0, "Answer must remain full-width above split layout"
+    assert page.locator(".v2-answer-card").is_visible()
     detail_page = page.locator("section.v2-detail-page[aria-label='Evidence inspector']")
     detail_page.wait_for()
     assert "Your file" not in detail_page.inner_text(), "Redundant 'Your file' badge must be removed"
-    assert "Supports" in detail_page.inner_text()
+    assert "Key numbers" not in detail_page.inner_text(), "Raw snake_case Key numbers table must be tucked inside Code & provenance"
+    assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="More actions").count() == 0
+    assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="Stress-test").is_visible()
+    assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="Edit").is_visible()
+    assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="Dismiss").is_visible()
+    assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="Add hypothesis").count() == 0, "+ Add hypothesis must live in dedicated bottom section, not top action bar"
+    first_check_header = detail_page.locator(".v2-detail-check-header").first.inner_text()
+    assert "Supports" not in first_check_header, f"Redundant Supports dot must be hidden on supporting evidence card header: {first_check_header!r}"
+    assert "Data check" not in first_check_header, f"Redundant Data check label must be hidden on primary data check header: {first_check_header!r}"
+    assert detail_page.locator(".v2-detail-section--hypotheses").is_visible()
     repro = detail_page.locator("details.v2-repro-details").first
     assert repro.is_visible()
     assert repro.get_attribute("open") is None, "Code & provenance must be collapsed by default"
     assert "Focused on:" in page.locator(".v2-ask-context-chip").inner_text()
-    detail_page.get_by_role("button", name="Back to findings").click()
+    # Expand to full page and return to split view, then close detail pane.
+    detail_page.get_by_role("button", name="Expand to full page").click()
+    assert page.locator(".v2-split-layout").count() == 0
+    detail_page.get_by_role("button", name="Return to split view").click()
+    assert page.locator(".v2-split-layout").is_visible()
+    detail_page.get_by_role("button", name="Close detail").click()
     detail_page.wait_for(state="detached")
     page.locator("#v2-claim-claim-1").wait_for()
 
-    # 8. Click live-bound value 42.5 in claim-1 -> opens Full-Page Detail View with param editor live!
+    # 8. Click live-bound value 42.5 in claim-1 -> opens Split Detail View with param editor live!
     claim1.locator("button.v2-live-val", has_text="42.5").first.click()
     detail_page.wait_for()
     scale_input = detail_page.locator("input[id$='-scale']").first
@@ -675,7 +715,7 @@ with sync_playwright() as p:
         "() => document.querySelector('.v2-detail-statement')?.textContent?.includes('85.0') === true",
         timeout=15000,
     )
-    detail_page.get_by_role("button", name="Back to findings").click()
+    detail_page.get_by_role("button", name="Close detail").click()
     detail_page.wait_for(state="detached")
     page.wait_for_function(
         "() => document.querySelector('#v2-claim-claim-1')?.textContent?.includes('85.0') === true",
@@ -697,11 +737,17 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Back to findings").click()
     page.locator("#v2-claim-claim-1").wait_for()
 
-    # 10. Toggle dark theme and capture 1280x800 dark screenshot.
+    # 10. Toggle dark theme and capture 1280x800 dark screenshot (both full list and split detail view!).
     page.get_by_role("button", name="Switch to dark mode").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
     page.wait_for_timeout(350)
     page.screenshot(path=os.path.join(screenshots_dir, "draft-dark-1280.png"), full_page=False)
+    page.locator("#v2-claim-claim-1 .v2-claim-prose").click()
+    page.locator(".v2-split-layout").wait_for()
+    page.wait_for_timeout(250)
+    page.screenshot(path=os.path.join(screenshots_dir, "draft-split-dark-1280.png"), full_page=False)
+    page.locator("section.v2-detail-page").get_by_role("button", name="Close detail").click()
+    page.locator("section.v2-detail-page").wait_for(state="detached")
 
     # 11. Resize to narrow 800x700 viewport, verify zero horizontal overflow, capture screenshot.
     page.set_viewport_size({"width": 800, "height": 700})
@@ -791,8 +837,60 @@ describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers"
       primaryStatus: "untested",
       supportingPassageCheckIds: ["chk-p1"],
     });
-    assert.equal(formatPlainOutcomeLabel(reported), "Reported");
+    assert.equal(formatPlainOutcomeLabel(reported), "Supported");
     assert.equal(resolvePlainOutcomeTone(reported), "reported");
+
+    const passageCheck: Check = {
+      id: "chk-p1",
+      kind: "passage",
+      title: "miRBind2 parameter count",
+      role: "primary",
+      verdict: "supports",
+      summary: "Paper reports 147,241 trainable parameters.",
+      declaredInputs: ["mirbind2.pdf"],
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      passage: {
+        sourceFile: "mirbind2.pdf",
+        sourceHash: "sha256:test-mirbind2",
+        page: 6,
+        quote: "miRBind2 uses 147,241 trainable parameters.",
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: "2026-12-20T00:00:00Z",
+    };
+    const reportedWithNeedsData = makeUnitEvaluatedClaim({
+      primaryStatus: "untested",
+      claim: {
+        needsData: "Wall-clock training time and FLOPs",
+        evidence: [{ checkId: "chk-p1", role: "primary" }],
+      },
+    });
+    assert.equal(resolvePlainOutcomeTone(reportedWithNeedsData, { "chk-p1": passageCheck }), "reported");
+    assert.equal(formatPlainOutcomeLabel(reportedWithNeedsData, { "chk-p1": passageCheck }), "Supported");
+    assert.equal(formatEvidenceSourceLabel(reportedWithNeedsData, { "chk-p1": passageCheck }), "1 paper");
+    assert.ok(
+      !formatClaimWhySentence(reportedWithNeedsData, { "chk-p1": passageCheck }).includes("Cannot be decided"),
+    );
+
+    assert.equal(
+      sanitizeProgressMessage("Writing work/v2-runs/direction-ffacd0ed/proposal.json", "direction"),
+      "Preparing direction options…",
+    );
+    assert.equal(
+      sanitizeProgressMessage("Running: pdftotext -f 3 -l 3 sources/mirbind2.pdf - | sed -n '1,35p'", "orchestrate"),
+      "Reading mirbind2.pdf…",
+    );
+    assert.equal(
+      sanitizeProgressMessage(
+        'Running: mkdir -p "/Users/nucleotaid/Library/Application Support/deep-dive/antigravity"',
+        "orchestrate",
+      ),
+      "Preparing workspace…",
+    );
+    assert.equal(
+      sanitizeProgressMessage("Running: python3 -c 'import pathlib, re'", "orchestrate"),
+      "Running Python analysis…",
+    );
 
     const notTested = makeUnitEvaluatedClaim({ primaryStatus: "untested" });
     assert.equal(formatPlainOutcomeLabel(notTested), "Untested");
@@ -1866,7 +1964,7 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
     });
     await writeFile(path.join(typedDir, "sources", "lab2_sites.csv"), LAB2_SITES_CSV, "utf8");
 
-    // 2. Blank-question project with awaiting direction brief (sets-question + focus).
+    // 2. Blank-question project with awaiting direction brief (Q1 sets-question only).
     const blankId = "dir-blank-study";
     const blankTitle = "TR9 Multi-Site Upload";
     const blankDir = path.join(boardsFolder, blankId);
@@ -1882,16 +1980,6 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
           options: [
             { id: "opt-q1", label: "Does TR9 treatment raise value compared to vehicle?", recommended: true },
             { id: "opt-q2", label: "Does baseline value differ across sites?" },
-          ],
-        },
-        {
-          id: "q-confound",
-          prompt: "Which robustness check should we prioritize?",
-          effect: "focus",
-          groundedIn: ["site"],
-          options: [
-            { id: "opt-f1", label: "Check leave-one-site-out sensitivity", recommended: true },
-            { id: "opt-f2", label: "Compare site means without pooling" },
           ],
         },
       ],

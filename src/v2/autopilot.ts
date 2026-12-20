@@ -1500,8 +1500,8 @@ export class V2AutopilotController extends EventEmitter {
         );
         if (signal.aborted) break;
 
-        const tabularSources = sources.filter((s) => s.kind === "csv" || s.kind === "tsv");
-        const isPapersOnly = tabularSources.length === 0;
+        const localDataSources = sources.filter((s) => s.kind !== "pdf");
+        const isPapersOnly = localDataSources.length === 0;
         const allowWebSearch = config.allowWebSearch ?? searchState.allowWebSearch;
         const webSearchCtx: WebSearchLoopContext = {
           allowWebSearch,

@@ -328,7 +328,7 @@ test("HTTP end-to-end: parallel workers land findings progressively, synthesize 
       return;
     }
 
-    // Stage 3: Wave synthesis
+    // Stage 3: Wave synthesis (produces answerSummary + automatic testable hypotheses)
     if (inst.includes("You are synthesizing the results of a completed parallel investigation wave")) {
       await writeFile(
         path.join(stagingDir, "proposal.json"),
@@ -336,6 +336,16 @@ test("HTTP end-to-end: parallel workers land findings progressively, synthesize 
           {
             answerSummary:
               "Treated samples consistently show higher values than vehicle across both overall and site-level checks.",
+            hypotheses: [
+              {
+                text: "Batch-specific preparation differences amplify the observed treatment effect in SiteA relative to SiteB.",
+                explainsClaimId: "claim-fast-1",
+              },
+              {
+                text: "The treatment effect plateaus over longer exposure times not captured in the baseline assay.",
+                needsData: "Time-course measurements at 24h and 48h",
+              },
+            ],
           },
           null,
           2,
@@ -489,8 +499,15 @@ test("HTTP end-to-end: parallel workers land findings progressively, synthesize 
       return undefined;
     });
 
-    const liveIds = finalState.evaluated.claims.map((c) => c.claim.id).sort();
-    assert.deepEqual(liveIds, ["claim-fast-1", "claim-site-1"]);
+    const liveIds = finalState.evaluated.claims.map((c) => c.claim.id);
+    assert.ok(liveIds.includes("claim-fast-1"));
+    assert.ok(liveIds.includes("claim-site-1"));
+    const synthesizedHyps = finalState.evaluated.claims.filter(
+      (c) => c.claim.relevanceRole === "alternative" || c.claim.explainsClaimId !== undefined,
+    );
+    assert.equal(synthesizedHyps.length, 2, `Expected 2 Stage 3 synthesized hypotheses, got ${synthesizedHyps.length}`);
+    assert.ok(synthesizedHyps.some((c) => c.claim.explainsClaimId === "claim-fast-1"));
+    assert.ok(synthesizedHyps.some((c) => c.claim.needsData?.includes("24h and 48h")));
     assert.ok(
       finalState.answerSummary?.includes("Treated samples consistently show higher values"),
       `Expected Stage 3 synthesized answerSummary, got: ${finalState.answerSummary}`,

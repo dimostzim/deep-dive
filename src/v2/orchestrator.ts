@@ -2,7 +2,7 @@ import { isValidId } from "./store.ts";
 
 export const MAX_PARALLEL_WORKSTREAMS = 4;
 export const MIN_PARALLEL_WORKSTREAMS = 2;
-export const MAX_CONCURRENT_WORKERS = 3;
+export const MAX_CONCURRENT_WORKERS = 4;
 
 export type V2WorkstreamKind = "data" | "papers" | "mixed";
 export type V2WorkstreamSpeed = "fast" | "medium";

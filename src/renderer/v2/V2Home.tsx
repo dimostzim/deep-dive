@@ -24,7 +24,7 @@ export interface V2HomeProps {
 }
 
 function summarizeProjectStatuses(statusCounts: V2ProjectSummary["statusCounts"]): Array<{
-  tone: string;
+  tone: "good" | "warn" | "danger" | "neutral";
   count: number;
   label: string;
 }> {
@@ -32,11 +32,11 @@ function summarizeProjectStatuses(statusCounts: V2ProjectSummary["statusCounts"]
   const fragile = statusCounts.fragile ?? 0;
   const ruledOut = statusCounts.contradicted ?? 0;
   const stale = statusCounts.stale ?? 0;
-  const items: Array<{ tone: string; count: number; label: string }> = [];
-  if (held > 0) items.push({ tone: "held", count: held, label: "supported" });
-  if (fragile > 0) items.push({ tone: "fragile", count: fragile, label: "fragile" });
-  if (ruledOut > 0) items.push({ tone: "ruled-out", count: ruledOut, label: "rejected" });
-  if (stale > 0) items.push({ tone: "stale", count: stale, label: "needs rerun" });
+  const items: Array<{ tone: "good" | "warn" | "danger" | "neutral"; count: number; label: string }> = [];
+  if (held > 0) items.push({ tone: "good", count: held, label: "supported" });
+  if (fragile > 0) items.push({ tone: "warn", count: fragile, label: "fragile" });
+  if (ruledOut > 0) items.push({ tone: "danger", count: ruledOut, label: "rejected" });
+  if (stale > 0) items.push({ tone: "warn", count: stale, label: "needs rerun" });
   return items;
 }
 
@@ -226,17 +226,12 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
 
   return (
     <div className="v2-home">
-      <div className="v2-home-intro">
-        <h1 className="v2-home-title">Projects</h1>
-        <p className="v2-home-subtitle">
-          Drop your papers and data tables to test hypotheses and build reproducible results backed by runnable Python checks.
-        </p>
-      </div>
-
       <form className="v2-create-card" onSubmit={(event) => void handleSubmit(event)}>
+        <h1 className="v2-home-section-heading">New project</h1>
+
         <div className="v2-create-grid">
           <label className="v2-field">
-            <span className="v2-field-label">Project title</span>
+            <span className="v2-field-label v2-field-label--home">Project title</span>
             <input
               type="text"
               className="v2-input"
@@ -248,13 +243,13 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
           </label>
 
           <label className="v2-field">
-            <span className="v2-field-label">Research question (optional — leave blank for suggested questions)</span>
+            <span className="v2-field-label v2-field-label--home">Research question (optional)</span>
             <input
               type="text"
               className="v2-input"
               value={question}
               onChange={(event) => setQuestion(event.target.value)}
-              placeholder="Leave blank to get suggested questions from your files"
+              placeholder="What do you want to find out? Leave blank to explore your files first"
             />
           </label>
         </div>
@@ -268,19 +263,14 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
           onDragLeave={() => setIsDragOver(false)}
           onDrop={handleDrop}
         >
-          <div className="v2-dropzone-head">
-            <div className="v2-dropzone-copy">
-              {isDragOver ? (
-                <FileUp size={18} strokeWidth={1.9} className="v2-accent-icon" aria-hidden="true" />
-              ) : (
-                <Upload size={18} strokeWidth={1.8} className="v2-muted-icon" aria-hidden="true" />
-              )}
-              <div>
-                <p className="v2-dropzone-title">Drop PDFs, CSV, or TSV files</p>
-                <p className="v2-dropzone-hint">Files are copied into the project folder and verified by hash.</p>
-              </div>
-            </div>
-            <button type="button" className="v2-btn v2-btn--secondary v2-btn--sm" onClick={handleChooseFiles}>
+          <div className="v2-dropzone-center">
+            {isDragOver ? (
+              <FileUp size={22} strokeWidth={1.8} className="v2-accent-icon" aria-hidden="true" />
+            ) : (
+              <Upload size={22} strokeWidth={1.7} className="v2-muted-icon" aria-hidden="true" />
+            )}
+            <p className="v2-dropzone-title">Drop papers and data files</p>
+            <button type="button" className="v2-btn v2-btn--ghost v2-btn--sm" onClick={handleChooseFiles}>
               Choose files
             </button>
           </div>
@@ -342,7 +332,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
 
       <section className="v2-projects-section" aria-label="Your projects">
         <div className="v2-section-header">
-          <h2 className="v2-section-title">Your projects</h2>
+          <h2 className="v2-home-section-heading">Your projects</h2>
           {projects !== undefined && <span className="v2-count-pill">{projects.length}</span>}
         </div>
 
@@ -355,8 +345,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
           </div>
         ) : projects.length === 0 ? (
           <div className="v2-empty-box v2-empty-box--compact">
-            <p className="v2-empty-title">No projects yet</p>
-            <p className="v2-empty-subtitle">Create your first project above to get started.</p>
+            <p className="v2-empty-subtitle">No projects yet.</p>
           </div>
         ) : (
           <div className="v2-projects-list">
@@ -397,10 +386,13 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                       </span>
                       {nonZeroStatuses.map((status) => (
                         <span
-                          key={status.tone}
-                          className={`v2-outcome-pill v2-outcome-pill--${status.tone} v2-outcome-pill--xs`}
+                          key={`${status.tone}-${status.label}`}
+                          className={`v2-status-dot-row v2-status-dot-row--${status.tone}`}
                         >
-                          {status.count} {status.label}
+                          <span className="v2-status-dot" aria-hidden="true" />
+                          <span className="v2-status-dot-label">
+                            {status.count} {status.label}
+                          </span>
                         </span>
                       ))}
                       <span className="v2-project-meta-time">{formatRelativeTime(project.updatedAt)}</span>

@@ -633,7 +633,7 @@ const PLAIN_OUTCOME_LABELS: Record<PlainOutcomeTone, string> = {
   retired: "Dismissed",
   "needs-data": "Needs data",
   "papers-disagree": "Papers disagree",
-  reported: "Reported",
+  reported: "Supported",
   stale: "Needs rerun",
   "not-tested": "Untested",
 };
@@ -796,13 +796,125 @@ export function resolvePlainOutcomeTone(
   if (evaluated.primaryStatus === "stale") {
     return "stale";
   }
-  if (getEffectiveNeedsData(evaluated, checks) !== undefined) {
-    return "needs-data";
-  }
   if (hasSupportingPassageEvidence(evaluated, checks)) {
     return "reported";
   }
+  if (getEffectiveNeedsData(evaluated, checks) !== undefined) {
+    return "needs-data";
+  }
   return "not-tested";
+}
+
+/**
+ * Summarizes the evidence backing a claim as a concise plain-English source suffix
+ * (e.g. "1 paper", "2 papers", "Data check", "2 checks") so status labels stay unambiguous.
+ */
+export function formatEvidenceSourceLabel(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+): string | undefined {
+  if (checks === undefined || evaluated.claim.evidence.length === 0) return undefined;
+  const seenCheckIds = new Set<string>();
+  const paperFiles = new Set<string>();
+  let dataCheckCount = 0;
+
+  for (const link of evaluated.claim.evidence) {
+    if (seenCheckIds.has(link.checkId) || !Object.hasOwn(checks, link.checkId)) continue;
+    seenCheckIds.add(link.checkId);
+    const check = checks[link.checkId];
+    if (check === undefined) continue;
+    if (check.kind === "passage") {
+      paperFiles.add((check.passage?.sourceFile ?? check.declaredInputs[0] ?? check.id).toLowerCase());
+    } else if (link.role !== "break-it" && link.role !== "context") {
+      dataCheckCount += 1;
+    }
+  }
+
+  const paperCount = paperFiles.size;
+  if (dataCheckCount > 0 && paperCount > 0) {
+    const dataPart = dataCheckCount === 1 ? "Data check" : `${dataCheckCount} checks`;
+    const paperPart = paperCount === 1 ? "1 paper" : `${paperCount} papers`;
+    return `${dataPart} · ${paperPart}`;
+  }
+  if (dataCheckCount > 0) {
+    return dataCheckCount === 1 ? "Data check" : `${dataCheckCount} checks`;
+  }
+  if (paperCount > 0) {
+    return paperCount === 1 ? "1 paper" : `${paperCount} papers`;
+  }
+  return undefined;
+}
+
+/**
+ * Turns raw agent progress strings (shell commands, staging paths, internal filenames)
+ * into clean, human-readable status lines safe for scientists to see.
+ */
+export function sanitizeProgressMessage(raw: string, runKind?: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (collapsed.length === 0) return "";
+
+  const lower = collapsed.toLowerCase();
+  const isProposalPath =
+    /(?:work\/v2-runs\/[^\s"'`]*\/)?proposal\.json\b/i.test(collapsed);
+  if (isProposalPath) {
+    if (runKind === "direction" || /direction-/i.test(collapsed)) {
+      return "Preparing direction options…";
+    }
+    if (runKind === "search" || /search-/i.test(collapsed)) {
+      return "Preparing source candidates…";
+    }
+    if (runKind === "orchestrate" && /plan/i.test(collapsed)) {
+      return "Planning parallel investigation…";
+    }
+    return "Preparing findings…";
+  }
+
+  if (/work\/v2-runs\/[^\s"'`]*\/scripts\/[^\s"'`]+\.py\b/i.test(collapsed)) {
+    if (/^(?:running:|python)/i.test(collapsed)) {
+      return "Running Python analysis…";
+    }
+    return "Writing analysis script…";
+  }
+
+  const sourceFileMatch = /(?:^|[\s"'/`])sources\/([^\s"'`]+?)(?=[\s"'`]|$)/i.exec(collapsed);
+  const sourceFileName = sourceFileMatch?.[1]?.split("/").pop();
+
+  if (
+    lower.startsWith("running:") ||
+    /^(?:pdftotext|pdfinfo|pdftoppm|python3?|awk|grep|rg|sed|mkdir|cp|mv|rm|ls|cat|head|tail|wc|find)\b/i.test(
+      collapsed,
+    )
+  ) {
+    if (/\b(?:pdftotext|pdfinfo|pdftoppm)\b/i.test(collapsed)) {
+      return sourceFileName ? `Reading ${sourceFileName}…` : "Reading PDF source…";
+    }
+    if (/\bpython3?\b/i.test(collapsed)) {
+      return sourceFileName ? `Analyzing ${sourceFileName}…` : "Running Python analysis…";
+    }
+    if (/\b(?:awk|grep|rg|sed|cat|head|tail|wc)\b/i.test(collapsed)) {
+      return sourceFileName ? `Searching ${sourceFileName}…` : "Searching source text…";
+    }
+    if (/\b(?:mkdir|cp|mv|rm|touch|chmod|ls|find)\b/i.test(collapsed)) {
+      return "Preparing workspace…";
+    }
+    return sourceFileName ? `Inspecting ${sourceFileName}…` : "Running analysis step…";
+  }
+
+  if (/^(?:reading|inspecting)\s+sources\//i.test(collapsed) && sourceFileName) {
+    return `Reading ${sourceFileName}`;
+  }
+  if (/\bdraft\.md\b/i.test(collapsed) && /^(?:reading|inspecting)/i.test(collapsed)) {
+    return "Reading current findings…";
+  }
+  if (/\/Library\/Application Support\/deep-dive\b|work\/v2-runs\//i.test(collapsed)) {
+    if (lower.startsWith("writing") || lower.startsWith("editing")) {
+      return runKind === "direction" ? "Preparing direction options…" : "Preparing findings…";
+    }
+    return "Working on analysis…";
+  }
+
+  if (collapsed.length <= 96) return collapsed;
+  return `${collapsed.slice(0, 93).trimEnd()}…`;
 }
 
 export function formatPlainOutcomeLabel(
@@ -1009,11 +1121,11 @@ export function formatClaimWhySentence(
       }
       return "Seen in one dataset; not yet repeated in independent data.";
     case "untested":
-      if (effectiveNeedsData !== undefined) {
-        return `Cannot be decided with these files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
-      }
       if (hasSupportingPassageEvidence(evaluated, checks)) {
         return "Reported in linked papers; not yet tested against raw data.";
+      }
+      if (effectiveNeedsData !== undefined) {
+        return `Cannot be decided with these files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
       }
       if (evaluated.claim.refinedFrom !== undefined) {
         return "Narrowed follow-up; needs independent data before it counts as supported.";
