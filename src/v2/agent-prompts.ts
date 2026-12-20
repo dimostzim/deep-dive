@@ -11,11 +11,94 @@ import type {
   DraftProject,
   EvaluatedClaim,
   EvaluatedProject,
+  PlannedTestRole,
   ProjectGuidanceItem,
   SearchAttemptRecord,
   TrackedChange,
   TrackedChangeKind,
 } from "./types.ts";
+
+export interface PdfPreviewSummary {
+  fileName: string;
+  pagesExtracted: number;
+  textPreview: string;
+  truncated?: boolean;
+  isScannedOrUnreadable?: boolean;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Keeps only project-level Focus guidance items (`claimId === undefined`) that do NOT mention
+ * any uploaded source filename or CSV/TSV column name, so web search receives user-level
+ * scientific steering without leaking private local filenames or schemas.
+ */
+export function scrubFocusNotesForWebSearch(
+  guidance: readonly ProjectGuidanceItem[] | undefined,
+  sources: readonly V2SourceInfo[] = [],
+  csvProfiles: readonly CsvProfile[] = [],
+): string[] {
+  if (!guidance || guidance.length === 0) return [];
+
+  const fileTokens: string[] = [];
+  const columnNames = new Set<string>();
+
+  for (const source of sources) {
+    const rawName = source.name.trim();
+    if (rawName.length > 0) {
+      fileTokens.push(rawName.toLowerCase());
+      const base = rawName.split("/").pop() ?? rawName;
+      if (base.length > 0 && base.toLowerCase() !== rawName.toLowerCase()) {
+        fileTokens.push(base.toLowerCase());
+      }
+      const dotIdx = base.lastIndexOf(".");
+      if (dotIdx > 0) {
+        const stem = base.slice(0, dotIdx);
+        if (stem.length >= 4 && /[_\-\d]/.test(stem)) {
+          fileTokens.push(stem.toLowerCase());
+        }
+      }
+    }
+    for (const col of source.columns ?? []) {
+      const trimmedCol = col.trim();
+      if (trimmedCol.length > 0) columnNames.add(trimmedCol);
+    }
+  }
+  for (const profile of csvProfiles) {
+    const rawName = profile.fileName.trim();
+    if (rawName.length > 0) {
+      fileTokens.push(rawName.toLowerCase());
+      const base = rawName.split("/").pop() ?? rawName;
+      if (base.length > 0) fileTokens.push(base.toLowerCase());
+    }
+    for (const col of profile.columns) {
+      const trimmedCol = col.name.trim();
+      if (trimmedCol.length > 0) columnNames.add(trimmedCol);
+    }
+  }
+
+  const uniqueFileTokens = Array.from(new Set(fileTokens));
+  const columnPatterns = Array.from(columnNames).map(
+    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "i"),
+  );
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of guidance) {
+    if (item.claimId !== undefined) continue;
+    const trimmed = item.text.trim();
+    if (trimmed.length === 0) continue;
+    const lower = trimmed.toLowerCase();
+    if (uniqueFileTokens.some((tok) => lower.includes(tok))) continue;
+    if (columnPatterns.some((re) => re.test(trimmed))) continue;
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 export interface AdversarialProviderSelection {
   agentProgram: string;
@@ -184,6 +267,7 @@ export function createDirectionPrompt(
   project: DraftProject,
   sources: readonly V2SourceInfo[],
   csvProfiles: readonly CsvProfile[],
+  pdfPreviews: readonly PdfPreviewSummary[] = [],
 ): string {
   const trimmedQuestion = project.question.trim();
   const isBlankQuestion = trimmedQuestion.length === 0;
@@ -203,6 +287,15 @@ export function createDirectionPrompt(
   if (csvProfiles.length > 0) {
     payload.csvProfiles = summarizeCsvProfilesForPrompt(csvProfiles);
   }
+  if (pdfPreviews.length > 0) {
+    payload.pdfPreviews = pdfPreviews.map((p) => ({
+      fileName: p.fileName,
+      pagesExtracted: p.pagesExtracted,
+      ...(p.textPreview.length > 0 ? { textPreview: p.textPreview } : {}),
+      ...(p.truncated ? { truncated: true } : {}),
+      ...(p.isScannedOrUnreadable ? { isScannedOrUnreadable: true } : {}),
+    }));
+  }
   if (guidance.length > 0) {
     payload.guidance = guidance.map((g) => ({
       id: g.id,
@@ -217,14 +310,14 @@ export function createDirectionPrompt(
         "2. Do NOT add question 2 or question 3 while the main research question is still unset—once the scientist picks an overarching direction, Deep Dive will optionally ask any needed follow-up focus questions tailored to it.",
       ]
     : [
-        '1. Return 0 to 3 questions. Every question MUST have `"effect": "focus"` sharpening a genuine ambiguity in the scientist\'s question (endpoint/metric choice, subgroup or assay scope, comparison baseline, or key confounder to check).',
-        '2. If the scientist\'s question is already clear and specific enough to investigate directly, return `"directionQuestions": []` so investigation starts immediately without extra prompts.',
+        '1. Return 0 to 2 questions (default `[]`). Every question MUST have `"effect": "focus"` resolving a genuine, mutually exclusive scientific judgment call that Deep Dive cannot simply test all options for (e.g., two incompatible target definitions, whether a known contaminated batch should be excluded, or a real goal tradeoff such as fast interpretable biological insight vs heavier deep-learning benchmark).',
+        '2. NEVER ask a false choice where all options can be tested together in the same run (for example, NEVER ask "feature A only vs feature B only vs both", "baseline A vs baseline B vs both", or "one subgroup vs all subgroups")—Deep Dive runs ablations and subgroup breakdowns automatically. When no genuine mutually exclusive ambiguity exists, return `"directionQuestions": []` so investigation starts immediately without extra prompts.',
         '3. NEVER use `"effect": "sets-question"` and NEVER rewrite or replace the scientist\'s typed question.',
       ];
 
   const questionTaskLine = isBlankQuestion
     ? '2. Set `directionQuestions` in `proposal.json` to EXACTLY 1 crisp multiple-choice question (`"effect": "sets-question"`) proposing 3 distinct, overarching research directions these files can investigate.'
-    : '2. Set `directionQuestions` in `proposal.json` to 0 to 3 crisp multiple-choice focus questions (`"effect": "focus"`) ONLY if an answer genuinely changes which analyses or comparisons run next; return `[]` if the question is already specific enough.';
+    : '2. Set `directionQuestions` in `proposal.json` to 0 to 2 crisp multiple-choice focus questions (`"effect": "focus"`) ONLY if a genuine mutually exclusive decision exists; return `[]` whenever all options can simply be compared in the analysis.';
 
   return [
     "You are conducting a fast, lightweight orientation and direction check before analysis begins.",
@@ -244,6 +337,11 @@ export function createDirectionPrompt(
     "- Keep each `prompt` at most 120 characters.",
     "- Provide 2 to 4 concrete `options` per question (`{ id, label, recommended? }`), each `label` at most 80 characters, with unique option IDs and EXACTLY ONE option marked `\"recommended\": true`.",
     "- Every question MUST include a non-empty `groundedIn` array listing exact filenames from `sources` or exact column names from `csvProfiles` for internal grounding verification (never shown as UI tags).",
+    ...(pdfPreviews.length > 0
+      ? [
+          "- Pre-extracted first-3-page text previews for PDF sources are already provided in `pdfPreviews` above — use them directly to orient quickly instead of reading every PDF sequentially (inspect a PDF file directly only if `isScannedOrUnreadable` is true or a key detail is missing).",
+        ]
+      : []),
     "- Do NOT ask about web search (the interface already shows a dedicated Allow web search toggle).",
     "- Leave `checks` and `changes` omitted or empty (`[]`), and do NOT use `{{...}}` placeholders.",
   ].join("\n");
@@ -778,22 +876,30 @@ export function createReadNewSourcesPrompt(
   evaluated: EvaluatedProject,
   newSourceNames: readonly string[],
   allSources: readonly V2SourceInfo[],
-  context: PromptContextOptions = {},
+  context: PromptContextOptions & { otherNewSourcesRunningInParallel?: readonly string[] } = {},
 ): string {
   const csvProfiles = context.csvProfiles ?? [];
   const newNamesSet = new Set(newSourceNames);
   const hasNewTabular = allSources.some((s) => newNamesSet.has(s.name) && (s.kind === "csv" || s.kind === "tsv"));
   const contextPayload = buildCompactProjectContextPayload(project, evaluated, allSources, context);
   contextPayload.newlyAddedSources = [...newSourceNames];
+  if (context.otherNewSourcesRunningInParallel && context.otherNewSourcesRunningInParallel.length > 0) {
+    contextPayload.otherNewSourcesRunningInParallel = [...context.otherNewSourcesRunningInParallel];
+  }
 
   return [
     "New source file(s) were just added to this project. Perform an incremental analysis focused on what these new file(s) add, confirm, refute, or unlock.",
+    ...(context.otherNewSourcesRunningInParallel && context.otherNewSourcesRunningInParallel.length > 0
+      ? [
+          "Other parallel workers are analyzing the files listed in `otherNewSourcesRunningInParallel` at the same time — focus strictly on `newlyAddedSources`.",
+        ]
+      : []),
     "",
     "Project context and newly added sources (JSON):",
     JSON.stringify(contextPayload, null, 2),
     "",
     "Tasks:",
-    "1. Prioritize testing open hypotheses — especially claims with `needsData`, competing hypotheses, or `untested`/`observed` claims — against `newlyAddedSources`.",
+    "1. Prioritize testing open hypotheses — especially claims with `needsData`, competing hypotheses, or `untested`/`observed` claims — against `newlyAddedSources`. Whenever `newlyAddedSources` corroborate, refine, or challenge an existing claim in `activeClaims`, attach your check directly to that existing claim ID via `targetLinks` / `targetClaimIds` rather than creating a duplicate Finding.",
     ...(hasNewTabular
       ? [
           "2. For newly added CSV/TSV files, write runnable Python checks (`declaredInputs` referencing the new table) with finite `metrics`, confidence `intervals`, `design` metadata where applicable, and figures (`out/figure.svg`). If a new table supplies measurements previously listed in `needsData`, link the check and propose a `reword-claim` with `proposedNeedsData: \"\"` to clear the resolved requirement.",
@@ -801,7 +907,7 @@ export function createReadNewSourcesPrompt(
       : [
           "2. For newly added PDF papers, extract verified verbatim `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`) and do NOT write Python scripts over hand-copied PDF numbers.",
         ]),
-    "3. Propose new concise 1-sentence findings (at most 3 numbers, with `proposedRelevanceRole` and `proposedRelevanceNote`) only where the new source(s) contribute distinct, question-relevant evidence not already captured.",
+    "3. Propose new concise 1-sentence findings (at most 3 numbers, with `proposedRelevanceRole` and `proposedRelevanceNote`) only where the new source(s) contribute distinct, question-relevant evidence not already captured by existing claims.",
     `4. Update \`answerSummary\` in \`proposal.json\` if the new source(s) change the answer: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "5. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
@@ -811,14 +917,24 @@ export interface SearchDiscoveryBrief {
   question: string;
   query?: string;
   kind: "papers" | "data" | "any";
+  /** True when discovering recommendations for scientist review (allows paywalled landmark papers and repo pages). */
+  recommendOnly?: boolean;
   targetClaim?: {
     id: string;
-    text: string;
+    text?: string;
     needsData?: string;
     primaryStatus?: string;
   };
-  focusNotes: string[];
-  existingSourceFileNames: string[];
+  /** Open `needsData` gaps and untested Next test descriptions (never unpublished finding results). */
+  dataGaps?: Array<{
+    claimId: string;
+    needsData?: string;
+    nextTest?: string;
+  }>;
+  /** Scrubbed project-level Focus rules (filename-free and column-name-free). */
+  focusNotes?: string[];
+  /** @deprecated Never sent to web search; kept optional for type compatibility with legacy callers. */
+  existingSourceFileNames?: string[];
   blockedUrls: string[];
   blockedDois: string[];
   priorAttempts: SearchAttemptRecord[];
@@ -829,11 +945,45 @@ export interface SearchDiscoveryBrief {
 /**
  * Builds the Turn A web-search discovery prompt (runs in a no-user-files workspace with `webAccess: true`).
  * Instructs the agent to return ONLY `{ "fetch": [...] }` in `proposal.json` (zero claims or checks).
+ * Strips any uploaded filenames, private scope notes, or unpublished findings from the serialized brief.
  */
 export function createSearchDiscoveryPrompt(
   brief: SearchDiscoveryBrief,
   stagingRelDir: string,
 ): string {
+  const cleanFocusNotes = (brief.focusNotes ?? [])
+    .map((n) => n.trim())
+    .filter((n) => n.length > 0);
+  const sanitizedBrief: Record<string, unknown> = {
+    question: brief.question.trim(),
+    ...(brief.query !== undefined && brief.query.trim().length > 0 ? { query: brief.query.trim() } : {}),
+    kind: brief.kind,
+    ...(brief.recommendOnly === true ? { recommendOnly: true } : {}),
+    ...(brief.targetClaim !== undefined
+      ? {
+          targetClaim: {
+            id: brief.targetClaim.id,
+            ...(brief.targetClaim.needsData !== undefined && brief.targetClaim.needsData.trim().length > 0
+              ? { needsData: brief.targetClaim.needsData.trim() }
+              : {}),
+            ...(brief.targetClaim.text !== undefined && brief.targetClaim.text.trim().length > 0
+              ? { text: brief.targetClaim.text.trim() }
+              : {}),
+            ...(brief.targetClaim.primaryStatus !== undefined
+              ? { primaryStatus: brief.targetClaim.primaryStatus }
+              : {}),
+          },
+        }
+      : {}),
+    ...(brief.dataGaps !== undefined && brief.dataGaps.length > 0 ? { dataGaps: brief.dataGaps } : {}),
+    ...(cleanFocusNotes.length > 0 ? { focusNotes: cleanFocusNotes } : {}),
+    blockedUrls: brief.blockedUrls,
+    blockedDois: brief.blockedDois,
+    priorAttempts: brief.priorAttempts,
+    maxPapers: brief.maxPapers,
+    maxTables: brief.maxTables,
+  };
+
   const schemaExample = {
     fetch: [
       {
@@ -842,35 +992,47 @@ export function createSearchDiscoveryPrompt(
         kind: "paper | table",
         title: "Exact title of the paper or public dataset",
         doi: "optional 10.xxxx/...",
-        forClaimId: "optional target claim id",
+        forClaimId: "optional target claim id from targetClaim or dataGaps",
         reason: "One-sentence explanation of how this source tests or challenges the question/hypothesis",
       },
     ],
   };
 
+  const isRecommendOnly = brief.recommendOnly === true;
   const paperNoun = brief.maxPapers === 1 ? "paper" : "papers";
   const tableNoun = brief.maxTables === 1 ? "table" : "tables";
-  const kindGuidance =
-    brief.kind === "papers"
+  const kindGuidance = isRecommendOnly
+    ? brief.kind === "papers"
+      ? `Target 3 to 6 typical (max 8, 0 allowed, never filler) high-signal scientific ${paperNoun} (kind: "paper") covering Needs data gaps, Hypotheses, and independent replication or contradicting benchmarks. Do not include datasets.`
+      : brief.kind === "data"
+        ? `Target 3 to 6 typical (max 8, 0 allowed, never filler) high-signal public datasets or benchmark ${tableNoun} (kind: "table") covering Needs data gaps, Hypotheses, and independent replication benchmarks. Do not include papers.`
+        : `Target 3 to 6 typical (max 8 total, 0 allowed, never filler) high-signal papers (kind: "paper") and/or public datasets (kind: "table") covering Needs data gaps, Hypotheses, and independent replication or contradicting benchmarks.`
+    : brief.kind === "papers"
       ? `Find up to ${brief.maxPapers} directly downloadable open-access ${paperNoun} (kind: "paper"). Do not include tables.`
       : brief.kind === "data"
         ? `Find up to ${brief.maxTables} directly downloadable public CSV or TSV data ${tableNoun} (kind: "table"). Do not include papers.`
         : `Find up to ${brief.maxPapers} directly downloadable open-access ${paperNoun} (kind: "paper") and/or up to ${brief.maxTables} directly downloadable public CSV or TSV data ${tableNoun} (kind: "table").`;
 
+  const formatRule = isRecommendOnly
+    ? "4. Still prefer direct open-access PDF links (or resolvable DOI / arXiv / PMC / bioRxiv links) for papers and raw `.csv` / `.tsv` links for tables, **but also allow** landmark paywalled papers and authoritative public dataset repository pages (GEO, Zenodo, Figshare, GitHub, supplementary `.xlsx` / `.gz` / `.zip` archives) whenever they are the canonical benchmark or source."
+    : "4. Prefer direct open-access PDF links (or resolvable DOI / arXiv / PMC / bioRxiv links) for papers, and direct raw `.csv` or `.tsv` links for tables. Avoid `.xlsx`, `.zip`, `.gz`, HTML-only landing pages, or paywalled articles.";
+
   return [
     "You are running Turn A (web source discovery) for a scientific research project.",
-    "For privacy, local user data files are NOT mounted in this workspace. Read `search-brief.json` and search the web for directly downloadable open-access papers and/or public tabular datasets.",
+    "For privacy, local user data files, filenames, private scope notes, and unpublished findings are NOT shared with this workspace. Read `search-brief.json` and search the web for relevant papers and/or public datasets.",
     "",
     "Search brief (also saved in `search-brief.json`):",
-    JSON.stringify(brief, null, 2),
+    JSON.stringify(sanitizedBrief, null, 2),
     "",
     "Discovery goals:",
     `1. ${kindGuidance}`,
-    "2. Target the explicit `query`, `targetClaim.needsData`, or project `question` directly.",
+    "2. Target the explicit `query`, `targetClaim` (`needsData` / `text`), `dataGaps`, `focusNotes`, or project `question` directly. When a candidate addresses a specific entry in `targetClaim` or `dataGaps`, set `forClaimId` to that claim's ID.",
     "3. Prioritize **contradicting evidence, null results, and independent replication datasets** first to counter confirmation bias.",
-    "4. Prefer direct open-access PDF links (or resolvable DOI / arXiv / PMC / bioRxiv links) for papers, and direct raw `.csv` or `.tsv` links for tables. Avoid `.xlsx`, `.zip`, `.gz`, HTML-only landing pages, or paywalled articles.",
+    formatRule,
     "5. Do NOT propose any URL or DOI listed in `blockedUrls` or `blockedDois`, and do not repeat dead-end searches already listed in `priorAttempts`.",
-    "6. If no suitable directly downloadable open-access source exists, return `{ \"fetch\": [] }` honestly.",
+    isRecommendOnly
+      ? "6. Quality over quantity: never pad with weak filler links; if no genuinely relevant sources exist, return `{ \"fetch\": [] }` honestly."
+      : "6. If no suitable directly downloadable open-access source exists, return `{ \"fetch\": [] }` honestly.",
     "",
     "Output rules (strictly enforced):",
     `- Write ONLY \`${stagingRelDir}/proposal.json\` matching the schema below.`,
@@ -950,7 +1112,7 @@ export function createSearchAnalysisPrompt(
 
 /**
  * Builds the fast Stage 1 Orchestrator planning prompt.
- * Produces 2–4 non-overlapping parallel workstreams in `proposal.json` without running Python or checks.
+ * Produces distinct non-overlapping parallel workstreams in `proposal.json` without running Python or checks.
  */
 export function createOrchestratorPlanPrompt(
   project: DraftProject,
@@ -993,7 +1155,7 @@ export function createOrchestratorPlanPrompt(
     JSON.stringify(payload, null, 2),
     "",
     "Task:",
-    "Split this investigation into 2 to 4 genuinely independent, non-overlapping worker tasks in `proposal.json` under `workstreams` so parallel workers can run simultaneously and land findings progressively.",
+    "Split this investigation into as many genuinely distinct, non-overlapping parallel worker tasks in `proposal.json` under `workstreams` as the sources and question warrant so parallel workers can run simultaneously and land findings progressively.",
     "",
     "Output format inside `proposal.json`:",
     JSON.stringify(
@@ -1013,7 +1175,7 @@ export function createOrchestratorPlanPrompt(
     ),
     "",
     "Rules:",
-    "- Produce 2 to 4 workstreams (never more than 4). Each worker owns a distinct angle—no two workers should run the same analysis or duplicate the same script.",
+    "- Plan as many distinct, non-overlapping workstreams as the task genuinely warrants (minimum 2). Each worker owns a distinct scientific angle—never split a single trivial check into filler or duplicate the same script across two workers.",
     "- At least ONE workstream MUST have `estimatedSpeed: \"fast\"` (for example, a quick dataset/split/balance audit or fast baseline check) so verified findings appear on screen quickly while deeper workers finish.",
     ...(hasDataSources
       ? [
@@ -1037,21 +1199,37 @@ export function createWorkerTaskPrompt(
   workstream: V2WorkstreamSpec,
   siblingWorkstreams: readonly V2WorkstreamSpec[],
   sourceFiles: readonly string[],
-  context: PromptContextOptions = {},
+  context: PromptContextOptions & {
+    targetClaimId?: string;
+    targetClaimText?: string;
+    targetTestRole?: PlannedTestRole;
+    isStressTest?: boolean;
+  } = {},
 ): string {
   const csvProfiles = context.csvProfiles ?? [];
   const guidance = context.guidance ?? [];
   const rejectedNotes = context.rejectedNotes ?? [];
   const isPapersOnlyWorker =
     workstream.kind === "papers" || (csvProfiles.length === 0 && !hasNonPdfSourceFiles(sourceFiles));
+  const targetClaimId = context.targetClaimId;
+  const targetTestRole: PlannedTestRole = context.targetTestRole ?? workstream.role ?? "primary";
 
   const payload: Record<string, unknown> = {
     question: project.question.trim(),
     scopeNotes: project.scopeNotes.trim(),
     assignedWorkstream: workstream,
+    ...(targetClaimId !== undefined
+      ? {
+          targetClaim: {
+            id: targetClaimId,
+            ...(context.targetClaimText !== undefined ? { text: context.targetClaimText } : {}),
+            role: targetTestRole,
+          },
+        }
+      : {}),
     siblingWorkstreamsRunningInParallel: siblingWorkstreams
       .filter((s) => s.id !== workstream.id)
-      .map((s) => ({ id: s.id, title: s.title, goal: s.goal, kind: s.kind })),
+      .map((s) => s.title),
     sourceFiles: [...sourceFiles],
   };
   if (!isPapersOnlyWorker && csvProfiles.length > 0) {
@@ -1068,9 +1246,25 @@ export function createWorkerTaskPrompt(
     payload.rejectedChangeNotes = rejectedNotes;
   }
 
+  const targetModeInstructions =
+    targetClaimId !== undefined
+      ? [
+          `TARGET MODE (strictly enforced): You are testing existing claim \`"${targetClaimId}"\` with assigned evidence role \`"${targetTestRole}"\`.`,
+          `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${targetTestRole}" }]\` (use \`"primary"\` for the main test, or \`"break-it"\` / \`"control"\` for subgroup, ablation, sensitivity, or control tests so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it).`,
+          `- Do NOT create duplicate \`add-claim\` cards restating \`"${targetClaimId}"\`, and do NOT propose \`reword-claim\` or \`retire-claim\` on \`"${targetClaimId}"\` (a final synthesis pass updates wording/summary once all parallel tests land).`,
+          `- Leave \`changes: []\` unless you uncover a genuinely separate side discovery, in which case emit AT MOST ONE \`add-claim\` linked via \`proposedExplainsClaimId: "${targetClaimId}"\`.`,
+          ...(context.isStressTest === true
+            ? [
+                "- Adversarial stress-test: try to falsify or expose hidden fragility in the target claim. If the claim genuinely withstands rigorous scrutiny, report verdict `\"supports\"` honestly.",
+              ]
+            : []),
+        ]
+      : [];
+
   return [
     `You are a focused parallel research worker assigned strictly to: "${workstream.title}".`,
     "Other sibling workers are running at the same time on separate workstreams—stay strictly within your assigned scope and do NOT duplicate sibling workstreams.",
+    ...targetModeInstructions,
     "",
     "Worker input (JSON):",
     JSON.stringify(payload, null, 2),
@@ -1080,12 +1274,24 @@ export function createWorkerTaskPrompt(
       ? [
           "1. Produce 1 to 2 verified `kind: \"passage\"` checks with exact verbatim quotes copied from the PDF text and accurate `page` numbers addressing your assigned workstream.",
           "2. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
-          "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) grounded in those verified passages. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no dense parenthetical stats or table citations; keep exact numbers in the quoted passage or check `metrics`). NEVER set `proposedNeedsData` on a finding already supported by a paper excerpt—if an unmeasured follow-up (e.g. runtime, FLOPs, or a missing dataset) is worth tracking, propose it as a separate untested hypothesis (`proposedExplainsClaimId`, no supporting links, with `proposedNeedsData`).",
+          ...(targetClaimId !== undefined
+            ? [
+                `3. Attach each verified passage check directly to \`"${targetClaimId}"\` via \`targetLinks\` with role \`"${targetTestRole}"\`. Do NOT create duplicate \`add-claim\` cards for the target claim.`,
+              ]
+            : [
+                "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) grounded in those verified passages. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no dense parenthetical stats or table citations; keep exact numbers in the quoted passage or check `metrics`). NEVER set `proposedNeedsData` on a finding already supported by a paper excerpt—if an unmeasured follow-up (e.g. runtime, FLOPs, or a missing dataset) is worth tracking, propose it as a separate untested hypothesis (`proposedExplainsClaimId`, no supporting links, with `proposedNeedsData`).",
+              ]),
         ]
       : [
-          "1. Produce 1 to 2 focused, reproducible Python `kind: \"data\"` checks (plus verified PDF `passage` checks only if directly needed for comparison) addressing ONLY your assigned workstream.",
+          `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "${targetClaimId !== undefined ? targetTestRole : "primary"}"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`,
           "2. RUNTIME BUDGET & CLEAN PLOTS: Keep each Python script fast and lean—it MUST finish in under 45 seconds on CPU. Do NOT train slow multi-minute neural networks or run huge grid searches on this first pass; use fast vectorized baselines, concise cross-validation/holdout runs, or lightweight models that complete reliably and emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips.",
-          "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) backed by your checks. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no parenthetical CI dumps or table citations) binding any headline number with a live value reference (`{{checkId:metric}}`) and putting full breakdowns in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a supported finding.",
+          ...(targetClaimId !== undefined
+            ? [
+                `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${targetTestRole}" }]\` rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` unless emitting at most 1 genuinely separate side discovery.`,
+              ]
+            : [
+                "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) backed by your checks. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no parenthetical CI dumps or table citations) binding any headline number with a live value reference (`{{checkId:metric}}`) and putting full breakdowns in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a supported finding.",
+              ]),
         ]),
     `- Use unique check IDs prefixed with your workstream slug (for example, \`chk-${workstream.id}-...\`) so they never collide with sibling workers.`,
     "- Write claim prose and titles in plain scientific English without raw snake_case column dumps.",
@@ -1095,12 +1301,14 @@ export function createWorkerTaskPrompt(
 
 /**
  * Builds the fast Stage 3 cross-worker synthesis prompt (no Python/checks) that writes one
- * unified plain-English `answerSummary` across all verified findings landed by the wave.
+ * unified plain-English `answerSummary`, overarching scientific hypotheses with editable `plannedTests`,
+ * and an optional `questionSuggestion` across all verified findings landed by the wave.
  */
 export function createWaveSynthesisPrompt(
   project: DraftProject,
   evaluated: EvaluatedProject,
   workerSummaries: ReadonlyArray<{ title: string; findingsAdded: number; checksAdded: number }>,
+  options: { targetClaim?: EvaluatedClaim; allowTargetReword?: boolean } = {},
 ): string {
   const liveClaims = evaluated.claims
     .filter((c) => c.claim.retiredAt === undefined)
@@ -1112,28 +1320,125 @@ export function createWaveSynthesisPrompt(
       evidenceCheckIds: c.claim.evidence.map((e) => e.checkId),
     }));
 
+  const dismissedSuggestions = project.dismissedQuestionSuggestions ?? [];
+  const synthPayload: Record<string, unknown> = {
+    question: project.question.trim(),
+    completedWorkers: workerSummaries,
+    liveFindings: liveClaims,
+    ...(dismissedSuggestions.length > 0 ? { dismissedQuestionSuggestions: dismissedSuggestions } : {}),
+    ...(options.targetClaim !== undefined
+      ? {
+          targetClaim: {
+            id: options.targetClaim.claim.id,
+            status: options.targetClaim.primaryStatus,
+            text: options.targetClaim.claim.text,
+            renderedText: options.targetClaim.renderedText,
+            evidenceCheckIds: options.targetClaim.claim.evidence.map((e) => e.checkId),
+          },
+        }
+      : {}),
+  };
+
   return [
     "You are synthesizing the results of a completed parallel investigation wave into a concise answer.",
     "Do NOT write Python scripts, do NOT run checks, do NOT propose `checks` or `changes`, and do NOT search the web.",
     "",
     "Landed project state (JSON):",
-    JSON.stringify(
-      {
-        question: project.question.trim(),
-        completedWorkers: workerSummaries,
-        liveFindings: liveClaims,
-      },
-      null,
-      2,
-    ),
+    JSON.stringify(synthPayload, null, 2),
     "",
     "Task:",
-    "Write `proposal.json` with `{ \"answerSummary\": \"...\", \"hypotheses\": [...] }`:",
+    `Write \`proposal.json\` with \`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "text": "...", "rationale": "..." }${options.targetClaim !== undefined && options.allowTargetReword !== false ? ', "refinedTargetClaimText"?: "..."' : ""} }\`:`,
     `1. Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above.`,
     "   - Do NOT invent facts not present in `liveFindings`, and do NOT include raw `{{...}}` placeholders, parenthetical metric dumps, confidence intervals, p-values, or raw column names—leave exact metrics and figures to the Findings below.",
-    "2. Set `hypotheses` to 2 to 4 crisp, testable hypotheses explaining the findings above or proposing the highest-value next mechanistic/follow-up tests (each item: `{ \"text\": \"1 plain sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\" }`).",
-    "   - Prefer testable hypotheses that the scientist can test against the current files with one click (`needsData` omitted), and include `needsData` ONLY when the current files genuinely lack the measurement needed.",
-    "   - Write each hypothesis `text` as ONE plain-language sentence with NO `{{...}}` placeholders, NO raw column names, and NO dense parenthetical stats.",
+    "2. Set `hypotheses` to 2 to 4 **overarching scientific or mechanistic hypotheses** to investigate next (NOT tiny routine metric tweaks or narrow parameter nudges). Each item: `{ \"text\": \"1 plain overarching scientific sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\", \"plannedTests\"?: [{ \"text\": \"Concrete test step\", \"role\": \"primary\" | \"control\" | \"break-it\" }] }`.",
+    "   - Whenever a hypothesis can be tested on the current files (`needsData` omitted), attach as many concrete `plannedTests` as genuinely needed: use `role: \"primary\"` for the main test and `role: \"break-it\"` or `role: \"control\"` for subgroup, ablation, sensitivity, or negative-control angles (so subgroup fragility downgrades a Finding to Fragile rather than falsely marking it Rejected).",
+    "   - Include `needsData` ONLY when the current files genuinely lack the measurement needed (omit `plannedTests` when `needsData` is set).",
+    "   - Write each `text` and `plannedTests[].text` in plain scientific English with NO `{{...}}` placeholders, NO raw column names, and NO dense parenthetical stats.",
+    "3. OPTIONAL `questionSuggestion`: emit `{ \"text\": \"...\", \"rationale\": \"1 concise sentence\" }` ONLY when the landed findings genuinely point to a sharper, more accurate, or shifted overarching research question. Omit `questionSuggestion` whenever the current `question` already fits well, and NEVER repeat anything in `dismissedQuestionSuggestions` or equivalent to the current `question`.",
+    ...(options.targetClaim !== undefined && options.allowTargetReword !== false
+      ? [
+          `4. OPTIONAL \`refinedTargetClaimText\`: if target claim \`"${options.targetClaim.claim.id}"\` was phrased as a rough hypothesis and should be tightened once into a crisp 1-sentence finding grounded in its landed checks, provide \`refinedTargetClaimText\`; otherwise omit it.`,
+        ]
+      : []),
     "- Leave `checks` and `changes` omitted or empty (`[]`).",
+  ].join("\n");
+}
+
+/**
+ * Builds a lightweight orchestrator planning prompt for any follow-up `Test` or `Ask` request.
+ * Lets the orchestrator spin up as many distinct parallel subagent workstreams as genuinely warranted,
+ * or return `{ "singleWorker": true }` when one focused worker is best.
+ */
+export function createTaskOrchestratorPlanPrompt(
+  userPrompt: string,
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  sources: readonly V2SourceInfo[],
+  context: PromptContextOptions & { targetClaim?: EvaluatedClaim; isHypothesis?: boolean } = {},
+): string {
+  const csvProfiles = context.csvProfiles ?? [];
+  const hasDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+  const contextPayload = buildCompactProjectContextPayload(
+    project,
+    evaluated,
+    sources,
+    context,
+    context.targetClaim,
+  );
+
+  return [
+    context.isHypothesis === true
+      ? "You are the Research Orchestrator deciding how to test a scientist's proposed hypothesis."
+      : "You are the Research Orchestrator deciding how to execute a scientist's test or follow-up request.",
+    "Do NOT write Python scripts, do NOT run statistical checks, and do NOT search the web.",
+    "Instead, either split this request into as many distinct, non-overlapping parallel worker subagents as genuinely warranted (when it naturally involves multiple ablations, baselines, subgroups, controls, or data + literature checks) OR mark `{ \"singleWorker\": true }` if a single focused worker is cleaner.",
+    "",
+    "Request to execute:",
+    userPrompt.trim(),
+    "",
+    "Project context (JSON):",
+    JSON.stringify(contextPayload, null, 2),
+    "",
+    "Rules:",
+    `- Return \`{ "workstreams": [ ... ] }\` (as many distinct, non-overlapping workstreams as the task genuinely warrants, minimum 2; each \`{ id, title, goal, kind: "data"|"papers"|"mixed", estimatedSpeed: "fast"|"medium"${context.targetClaim !== undefined ? ', role: "primary"|"control"|"break-it"' : ""} }\`) whenever parallel workers will produce stronger or faster results.`,
+    ...(context.targetClaim !== undefined
+      ? [
+          `- Because this tests existing claim \`"${context.targetClaim.claim.id}"\`, assign \`role: "primary"\` to the main test and \`role: "break-it"\` or \`role: "control"\` to subgroup, ablation, sensitivity, or control tests so all checks attach cleanly to \`"${context.targetClaim.claim.id}"\`.`,
+        ]
+      : []),
+    '- Or return `{ "singleWorker": true }` if this is a single self-contained check that does not benefit from splitting.',
+    ...(hasDataSources
+      ? ["- Keep each data workstream lean (< 45s on CPU) with clear, non-overlapping scope."]
+      : ['- Because there are no local data files, every workstream MUST have `kind: "papers"`.']),
+    "- Write every `title` (max 80 chars) and `goal` (max 320 chars) in plain scientific English without raw snake_case dumps or `{{...}}` placeholders.",
+    "- Leave `checks` and `changes` omitted or empty (`[]`).",
+  ].join("\n");
+}
+
+/**
+ * Builds a lightweight adversarial Stress-test orchestrator prompt that either splits a Break-It
+ * challenge into distinct parallel falsification workstreams (`break-it`/`control` roles),
+ * elects `{ "singleWorker": true }`, or accepts a direct single-turn `{ checks, changes }` proposal.
+ */
+export function createBreakItPlanPrompt(
+  evaluatedClaim: EvaluatedClaim,
+  checks: readonly Check[],
+  crossProviderNote: string,
+  context: PromptContextOptions = {},
+): string {
+  const baseBreakItContext = createBreakItPrompt(evaluatedClaim, checks, crossProviderNote, context);
+  const csvProfiles = context.csvProfiles ?? [];
+  const hasDataSources = csvProfiles.length > 0;
+  return [
+    "You are the Adversarial Stress-Test Orchestrator planning how to rigorously challenge a single scientific claim.",
+    "You may EITHER:",
+    `- Split the stress test into distinct, non-overlapping parallel falsification workstreams in \`proposal.json\` under \`workstreams\` (each \`{ id, title, goal, kind: ${hasDataSources ? '"data"|"papers"|"mixed"' : '"papers"'}, estimatedSpeed: "fast"|"medium", role: "break-it"|"control" }\`) covering independent failure modes (e.g., confounder/subgroup reversal, negative control, cutoff/leave-one-out sensitivity, alternative mechanism, or contradicting literature),`,
+    '- Return `{ "singleWorker": true }` if a single focused stress-test check is cleaner, OR',
+    "- Return a direct single-turn proposal (`{ \"checks\": [...], \"changes\": [...] }`) if one immediate check suffices.",
+    "",
+    "Do NOT duplicate work across workstreams. Every workstream targets ONLY this claim.",
+    "",
+    "Claim and adversarial brief:",
+    baseBreakItContext,
   ].join("\n");
 }

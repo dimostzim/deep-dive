@@ -1,8 +1,11 @@
 import { isValidId } from "./store.ts";
+import type { PlannedTestRole } from "./types.ts";
 
-export const MAX_PARALLEL_WORKSTREAMS = 4;
+export const MAX_PARALLEL_WORKSTREAMS = 10;
 export const MIN_PARALLEL_WORKSTREAMS = 2;
-export const MAX_CONCURRENT_WORKERS = 4;
+export const MAX_CONCURRENT_WORKERS = 8;
+
+const VALID_WORKSTREAM_ROLES: ReadonlySet<string> = new Set<PlannedTestRole>(["primary", "control", "break-it"]);
 
 export type V2WorkstreamKind = "data" | "papers" | "mixed";
 export type V2WorkstreamSpeed = "fast" | "medium";
@@ -13,10 +16,12 @@ export interface V2WorkstreamSpec {
   goal: string;
   kind: V2WorkstreamKind;
   estimatedSpeed: V2WorkstreamSpeed;
+  role?: PlannedTestRole;
 }
 
 export type OrchestratorPlanParseResult =
   | { kind: "plan"; workstreams: V2WorkstreamSpec[] }
+  | { kind: "single-worker" }
   | { kind: "direct-proposal" }
   | { kind: "fallback"; reason: string };
 
@@ -84,6 +89,10 @@ export function parseOrchestratorPlan(
     return { kind: "fallback", reason: "Orchestrator output was not a JSON object." };
   }
 
+  if (raw.singleWorker === true) {
+    return { kind: "single-worker" };
+  }
+
   const rawWorkstreams = raw.workstreams;
   if (!Array.isArray(rawWorkstreams)) {
     const hasChecks = Array.isArray(raw.checks) && raw.checks.length > 0;
@@ -115,8 +124,12 @@ export function parseOrchestratorPlan(
     const id = sanitizeWorkstreamId(entry.id, i, usedIds);
     const kind = normalizeWorkstreamKind(entry.kind, options.hasTabularSources);
     const estimatedSpeed = normalizeWorkstreamSpeed(entry.estimatedSpeed);
+    const role =
+      typeof entry.role === "string" && VALID_WORKSTREAM_ROLES.has(entry.role)
+        ? (entry.role as PlannedTestRole)
+        : undefined;
 
-    valid.push({ id, title, goal, kind, estimatedSpeed });
+    valid.push({ id, title, goal, kind, estimatedSpeed, ...(role !== undefined ? { role } : {}) });
   }
 
   if (valid.length < MIN_PARALLEL_WORKSTREAMS) {
@@ -140,22 +153,74 @@ export function parseOrchestratorPlan(
   return { kind: "plan", workstreams: valid };
 }
 
+const RATE_LIMIT_PATTERN =
+  /\b(?:429|rate[\s_-]*limit(?:ed|ing)?|too\s+many\s+requests|quota(?:\s+exceeded|\s+burst)?|overloaded|throttl(?:ed|ing)|capacity\s+exceeded)\b/i;
+
+export function isRateLimitError(error: unknown): boolean {
+  if (typeof error === "string") {
+    return RATE_LIMIT_PATTERN.test(error);
+  }
+  if (error instanceof Error) {
+    return RATE_LIMIT_PATTERN.test(error.message);
+  }
+  if (isPlainObject(error)) {
+    if (error.status === 429 || error.statusCode === 429) return true;
+    if (typeof error.message === "string" && RATE_LIMIT_PATTERN.test(error.message)) return true;
+    if (typeof error.error === "string" && RATE_LIMIT_PATTERN.test(error.error)) return true;
+  }
+  return false;
+}
+
 /**
  * Runs an async worker function across `items` with bounded concurrency, preserving
- * output order and skipping queued items once `signal` is aborted.
+ * output order, skipping queued items once `signal` is aborted, and dynamically
+ * throttling effective concurrency (halving down to floor 2) on rate-limit errors.
  */
 export async function runWithConcurrency<T, R>(
   items: readonly T[],
   maxConcurrency: number,
   worker: (item: T, index: number) => Promise<R>,
-  options?: { signal?: AbortSignal; onSkipped?: (item: T, index: number) => R },
+  options?: {
+    signal?: AbortSignal;
+    onSkipped?: (item: T, index: number) => R;
+    minConcurrency?: number;
+    isRateLimitResult?: (value: R) => boolean;
+  },
 ): Promise<Array<PromiseSettledResult<R>>> {
   const limit = Math.max(1, Math.min(maxConcurrency, items.length || 1));
+  const floor = Math.max(1, Math.min(limit, options?.minConcurrency ?? 2));
   const results = new Array<PromiseSettledResult<R>>(items.length);
+  let effectiveLimit = limit;
+  let activeCount = 0;
   let cursor = 0;
+  const waiters: Array<() => void> = [];
+
+  const notifyWaiters = (): void => {
+    while (waiters.length > 0) {
+      waiters.shift()!();
+    }
+  };
+
+  const throttleOnRateLimit = (): void => {
+    if (effectiveLimit > floor) {
+      effectiveLimit = Math.max(floor, Math.floor(effectiveLimit / 2));
+    }
+  };
+
+  const onAbort = () => {
+    notifyWaiters();
+  };
+  if (options?.signal && !options.signal.aborted) {
+    options.signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   async function loop(): Promise<void> {
     while (true) {
+      while (activeCount >= effectiveLimit && !options?.signal?.aborted && cursor < items.length) {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+      }
       const idx = cursor;
       cursor += 1;
       if (idx >= items.length) return;
@@ -168,16 +233,32 @@ export async function runWithConcurrency<T, R>(
         }
         continue;
       }
+      activeCount += 1;
       try {
         const value = await worker(item, idx);
+        if (options?.isRateLimitResult?.(value)) {
+          throttleOnRateLimit();
+        }
         results[idx] = { status: "fulfilled", value };
       } catch (reason) {
+        if (isRateLimitError(reason)) {
+          throttleOnRateLimit();
+        }
         results[idx] = { status: "rejected", reason };
+      } finally {
+        activeCount -= 1;
+        notifyWaiters();
       }
     }
   }
 
-  const runners = Array.from({ length: limit }, () => loop());
-  await Promise.all(runners);
-  return results;
+  try {
+    const runners = Array.from({ length: limit }, () => loop());
+    await Promise.all(runners);
+    return results;
+  } finally {
+    if (options?.signal) {
+      options.signal.removeEventListener("abort", onAbort);
+    }
+  }
 }

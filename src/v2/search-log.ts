@@ -7,18 +7,27 @@ import { realpathSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveSafeProjectPath } from "./store.ts";
-import type { SearchAttemptRecord } from "./types.ts";
+import type { RecommendedSourceRecord, SearchAttemptRecord } from "./types.ts";
 
 export const SEARCH_STATE_REL_PATH = "work/v2-search-state.json";
 export const MAX_SEARCH_ATTEMPTS = 50;
+export const MAX_RECOMMENDED_SOURCES = 25;
+const MAX_RECOMMENDATION_FOR_LABEL_LENGTH = 180;
 
 export interface ProjectSearchState {
   schemaVersion: 1;
   allowWebSearch: boolean;
+  lastAutoRecommendFingerprint?: string;
   blockedUrls: string[];
   blockedDois: string[];
   attempts: SearchAttemptRecord[];
+  recommendedSources: RecommendedSourceRecord[];
 }
+
+export type RecommendedSourceInput = Omit<RecommendedSourceRecord, "id" | "discoveredAt"> & {
+  id?: string;
+  discoveredAt?: string;
+};
 
 export type SearchAttemptInput = Omit<SearchAttemptRecord, "id" | "attemptedAt"> & {
   id?: string;
@@ -87,6 +96,7 @@ function defaultSearchState(): ProjectSearchState {
     blockedUrls: [],
     blockedDois: [],
     attempts: [],
+    recommendedSources: [],
   };
 }
 
@@ -140,6 +150,15 @@ function normalizeQueryText(query: string): string {
   return query.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+function cleanForLabel(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const compact = raw.replace(/\s+/g, " ").trim();
+  if (compact === "") return undefined;
+  return compact.length > MAX_RECOMMENDATION_FOR_LABEL_LENGTH
+    ? `${compact.slice(0, MAX_RECOMMENDATION_FOR_LABEL_LENGTH - 1).trimEnd()}…`
+    : compact;
+}
+
 function sanitizeSearchAttempt(raw: unknown): SearchAttemptRecord | undefined {
   if (!isPlainObject(raw)) return undefined;
   if (typeof raw.id !== "string" || raw.id.trim() === "") return undefined;
@@ -157,6 +176,55 @@ function sanitizeSearchAttempt(raw: unknown): SearchAttemptRecord | undefined {
     foundCount: Math.floor(raw.foundCount),
     keptCount: Math.floor(raw.keptCount),
     ...(typeof raw.note === "string" && raw.note.trim() !== "" ? { note: raw.note.trim() } : {}),
+  };
+}
+
+function sanitizeRecommendedSource(raw: unknown): RecommendedSourceRecord | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (typeof raw.id !== "string" || raw.id.trim() === "") return undefined;
+  const normalizedUrl = normalizeSourceUrl(typeof raw.url === "string" ? raw.url : undefined);
+  if (normalizedUrl === undefined) return undefined;
+  const kind = raw.kind === "table" ? "table" : raw.kind === "paper" ? "paper" : undefined;
+  if (kind === undefined) return undefined;
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  const reason = typeof raw.reason === "string" ? raw.reason.trim() : "";
+  if (title === "" || reason === "") return undefined;
+  const discoveredAt =
+    typeof raw.discoveredAt === "string" && raw.discoveredAt.trim() !== ""
+      ? raw.discoveredAt.trim()
+      : new Date().toISOString();
+  let host = typeof raw.host === "string" && raw.host.trim() !== "" ? raw.host.trim() : undefined;
+  if (host === undefined) {
+    try {
+      host = new URL(normalizedUrl).host.toLowerCase();
+    } catch {
+      // Ignore invalid host extraction.
+    }
+  }
+  const doi = normalizeDoi(typeof raw.doi === "string" ? raw.doi : undefined);
+  const accession =
+    typeof raw.accession === "string" && raw.accession.trim() !== "" ? raw.accession.trim() : undefined;
+  const targetClaimId =
+    typeof raw.targetClaimId === "string" && raw.targetClaimId.trim() !== ""
+      ? raw.targetClaimId.trim()
+      : undefined;
+  const forLabel = cleanForLabel(raw.forLabel);
+  const fetchNote =
+    typeof raw.fetchNote === "string" && raw.fetchNote.trim() !== "" ? raw.fetchNote.trim() : undefined;
+  return {
+    id: raw.id.trim(),
+    url: normalizedUrl,
+    kind,
+    title,
+    reason,
+    ...(host !== undefined ? { host } : {}),
+    ...(doi !== undefined ? { doi } : {}),
+    ...(accession !== undefined ? { accession } : {}),
+    ...(targetClaimId !== undefined ? { targetClaimId } : {}),
+    ...(forLabel !== undefined ? { forLabel } : {}),
+    ...(typeof raw.directFetchable === "boolean" ? { directFetchable: raw.directFetchable } : {}),
+    ...(fetchNote !== undefined ? { fetchNote } : {}),
+    discoveredAt,
   };
 }
 
@@ -192,12 +260,31 @@ function normalizeSearchState(raw: unknown): ProjectSearchState {
       if (sanitized !== undefined) attempts.push(sanitized);
     }
   }
+  const recommendedSources: RecommendedSourceRecord[] = [];
+  const seenRecUrls = new Set<string>();
+  if (Array.isArray(raw.recommendedSources)) {
+    for (const item of raw.recommendedSources) {
+      const sanitized = sanitizeRecommendedSource(item);
+      if (sanitized === undefined) continue;
+      if (seenUrls.has(sanitized.url)) continue;
+      if (sanitized.doi !== undefined && seenDois.has(sanitized.doi)) continue;
+      if (seenRecUrls.has(sanitized.url)) continue;
+      seenRecUrls.add(sanitized.url);
+      recommendedSources.push(sanitized);
+    }
+  }
+  const lastAutoRecommendFingerprint =
+    typeof raw.lastAutoRecommendFingerprint === "string" && raw.lastAutoRecommendFingerprint.trim() !== ""
+      ? raw.lastAutoRecommendFingerprint.trim()
+      : undefined;
   return {
     schemaVersion: 1,
     allowWebSearch,
+    ...(lastAutoRecommendFingerprint !== undefined ? { lastAutoRecommendFingerprint } : {}),
     blockedUrls,
     blockedDois,
     attempts: attempts.slice(-MAX_SEARCH_ATTEMPTS),
+    recommendedSources: recommendedSources.slice(-MAX_RECOMMENDED_SOURCES),
   };
 }
 
@@ -250,6 +337,24 @@ export async function setAllowWebSearch(projectDir: string, allow: boolean): Pro
       ...current,
       schemaVersion: 1,
       allowWebSearch: Boolean(allow),
+    };
+    await writeSearchStateAtomicUnlocked(projectDir, updated);
+    return updated;
+  });
+}
+
+export async function setLastAutoRecommendFingerprint(
+  projectDir: string,
+  fingerprint: string | undefined,
+): Promise<ProjectSearchState> {
+  return withSearchStateLock(projectDir, async () => {
+    const current = await readSearchStateUnlocked(projectDir);
+    const trimmed = typeof fingerprint === "string" && fingerprint.trim() !== "" ? fingerprint.trim() : undefined;
+    const { lastAutoRecommendFingerprint: _prev, ...rest } = current;
+    const updated: ProjectSearchState = {
+      ...rest,
+      schemaVersion: 1,
+      ...(trimmed !== undefined ? { lastAutoRecommendFingerprint: trimmed } : {}),
     };
     await writeSearchStateAtomicUnlocked(projectDir, updated);
     return updated;
@@ -396,5 +501,148 @@ export function hasAttemptedSearchGap(state: ProjectSearchState, key: SearchGapK
       return attempt.targetClaimId === targetClaimId;
     }
     return normalizeQueryText(attempt.query) === normalizedQuery;
+  });
+}
+
+export async function upsertRecommendedSources(
+  projectDir: string,
+  entries: readonly RecommendedSourceInput[],
+): Promise<ProjectSearchState> {
+  return withSearchStateLock(projectDir, async () => {
+    const current = await readSearchStateUnlocked(projectDir);
+    if (entries.length === 0) return current;
+    const now = new Date().toISOString();
+    const byUrl = new Map<string, RecommendedSourceRecord>();
+    for (const existing of current.recommendedSources) {
+      byUrl.set(existing.url, existing);
+    }
+    let changed = false;
+    for (const entry of entries) {
+      const normalizedUrl = normalizeSourceUrl(entry.url);
+      if (normalizedUrl === undefined) continue;
+      const doi = normalizeDoi(entry.doi) ?? extractDoiFromUrl(normalizedUrl);
+      if (isSourceBlocked(current, { url: normalizedUrl, doi })) continue;
+      const title = entry.title.trim();
+      const reason = entry.reason.trim();
+      if (title === "" || reason === "") continue;
+      let host = entry.host?.trim();
+      if (!host) {
+        try {
+          host = new URL(normalizedUrl).host.toLowerCase();
+        } catch {
+          host = undefined;
+        }
+      }
+      const existing = byUrl.get(normalizedUrl);
+      const nextRecord: RecommendedSourceRecord = {
+        id: existing?.id ?? (entry.id?.trim() || `rec-${randomBytes(4).toString("hex")}`),
+        url: normalizedUrl,
+        kind: entry.kind,
+        title,
+        reason,
+        ...(host !== undefined ? { host } : {}),
+        ...(doi !== undefined ? { doi } : {}),
+        ...(entry.accession !== undefined && entry.accession.trim() !== ""
+          ? { accession: entry.accession.trim() }
+          : {}),
+        ...(entry.targetClaimId !== undefined && entry.targetClaimId.trim() !== ""
+          ? { targetClaimId: entry.targetClaimId.trim() }
+          : existing?.targetClaimId !== undefined
+            ? { targetClaimId: existing.targetClaimId }
+            : {}),
+        ...(() => {
+          const nextForLabel = cleanForLabel(entry.forLabel) ?? existing?.forLabel;
+          return nextForLabel !== undefined ? { forLabel: nextForLabel } : {};
+        })(),
+        ...(entry.directFetchable !== undefined
+          ? { directFetchable: entry.directFetchable }
+          : existing?.directFetchable !== undefined
+            ? { directFetchable: existing.directFetchable }
+            : {}),
+        ...(entry.fetchNote !== undefined && entry.fetchNote.trim() !== ""
+          ? { fetchNote: entry.fetchNote.trim() }
+          : existing?.fetchNote !== undefined
+            ? { fetchNote: existing.fetchNote }
+            : {}),
+        discoveredAt: existing?.discoveredAt ?? entry.discoveredAt ?? now,
+      };
+      byUrl.set(normalizedUrl, nextRecord);
+      changed = true;
+    }
+    if (!changed) return current;
+    const updated: ProjectSearchState = {
+      ...current,
+      schemaVersion: 1,
+      recommendedSources: Array.from(byUrl.values()).slice(-MAX_RECOMMENDED_SOURCES),
+    };
+    await writeSearchStateAtomicUnlocked(projectDir, updated);
+    return updated;
+  });
+}
+
+export async function removeRecommendedSource(
+  projectDir: string,
+  recommendationId: string,
+): Promise<{ state: ProjectSearchState; removed?: RecommendedSourceRecord }> {
+  return withSearchStateLock(projectDir, async () => {
+    const current = await readSearchStateUnlocked(projectDir);
+    const target = current.recommendedSources.find((r) => r.id === recommendationId);
+    if (target === undefined) return { state: current };
+    const updated: ProjectSearchState = {
+      ...current,
+      schemaVersion: 1,
+      recommendedSources: current.recommendedSources.filter((r) => r.id !== recommendationId),
+    };
+    await writeSearchStateAtomicUnlocked(projectDir, updated);
+    return { state: updated, removed: target };
+  });
+}
+
+export async function dismissRecommendedSource(
+  projectDir: string,
+  recommendationId: string,
+): Promise<{ state: ProjectSearchState; dismissed?: RecommendedSourceRecord }> {
+  return withSearchStateLock(projectDir, async () => {
+    const current = await readSearchStateUnlocked(projectDir);
+    const target = current.recommendedSources.find((r) => r.id === recommendationId);
+    if (target === undefined) return { state: current };
+    const { urls, dois } = collectNormalizedBlockKeys({ url: target.url, doi: target.doi });
+    const blockedUrlSet = new Set(current.blockedUrls);
+    const blockedDoiSet = new Set(current.blockedDois);
+    for (const u of urls) blockedUrlSet.add(u);
+    for (const d of dois) blockedDoiSet.add(d);
+    const updated: ProjectSearchState = {
+      ...current,
+      schemaVersion: 1,
+      blockedUrls: Array.from(blockedUrlSet),
+      blockedDois: Array.from(blockedDoiSet),
+      recommendedSources: current.recommendedSources.filter((r) => r.id !== recommendationId),
+    };
+    await writeSearchStateAtomicUnlocked(projectDir, updated);
+    return { state: updated, dismissed: target };
+  });
+}
+
+export async function markRecommendedSourceUnfetchable(
+  projectDir: string,
+  recommendationId: string,
+  fetchNote: string,
+): Promise<ProjectSearchState> {
+  return withSearchStateLock(projectDir, async () => {
+    const current = await readSearchStateUnlocked(projectDir);
+    let changed = false;
+    const nextRecs = current.recommendedSources.map((rec) => {
+      if (rec.id !== recommendationId) return rec;
+      changed = true;
+      return { ...rec, directFetchable: false, fetchNote: fetchNote.trim() };
+    });
+    if (!changed) return current;
+    const updated: ProjectSearchState = {
+      ...current,
+      schemaVersion: 1,
+      recommendedSources: nextRecs,
+    };
+    await writeSearchStateAtomicUnlocked(projectDir, updated);
+    return updated;
   });
 }

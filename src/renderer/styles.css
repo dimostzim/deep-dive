@@ -24,20 +24,20 @@
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --background: #1f2228;
-  --surface: #262a31;
-  --card-bg: #272b32;
-  --surface-elevated: #2d313a;
-  --surface-hover: rgba(255, 255, 255, 0.065);
-  --surface-active: rgba(255, 255, 255, 0.11);
+  --background: #0e1014;
+  --surface: #14171d;
+  --card-bg: #15181f;
+  --surface-elevated: #1b1f27;
+  --surface-hover: rgba(255, 255, 255, 0.06);
+  --surface-active: rgba(255, 255, 255, 0.1);
   --surface-subtle: rgba(255, 255, 255, 0.035);
   --border: rgba(255, 255, 255, 0.085);
-  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(255, 255, 255, 0.055);
   --border-strong: rgba(255, 255, 255, 0.16);
   --input-border: rgba(255, 255, 255, 0.11);
   --text: #f0f2f5;
   --text-secondary: #cbd0d8;
-  --muted: #9ba1ae;
+  --muted: #939aa8;
   --accent: #346bf1;
   --accent-hover: #4678f5;
   --accent-text: #6cb0ff;
@@ -47,26 +47,26 @@
   --ring: rgba(68, 124, 255, 0.36);
   --error: #fb4b54;
   --error-text: #ff7a7d;
-  --error-soft: #3a2226;
+  --error-soft: #2e181c;
   --error-border: rgba(255, 108, 114, 0.36);
   --success-text: #5ee28d;
   --success-soft: rgba(74, 222, 128, 0.14);
   --warning-text: #f5b942;
-  --warning-soft: rgba(245, 185, 66, 0.16);
-  --control-highlight: inset 0 1px rgba(255, 255, 255, 0.07);
+  --warning-soft: rgba(245, 185, 66, 0.15);
+  --control-highlight: inset 0 1px rgba(255, 255, 255, 0.06);
   --banner: url("../../assets/branding/midnight.svg");
   --brand-color: #efffff;
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-card-hover: 0 8px 22px -12px rgba(0, 0, 0, 0.56);
-  --shadow-composer: inset 0 1px rgba(255, 255, 255, 0.06), 0 12px 28px -12px rgba(0, 0, 0, 0.6);
-  --shadow-popover: inset 0 1px rgba(255, 255, 255, 0.07), 0 18px 40px -14px rgba(0, 0, 0, 0.64);
-  --shadow-dialog: inset 0 1px rgba(255, 255, 255, 0.06), 0 24px 64px -18px rgba(0, 0, 0, 0.68);
-  --topbar-bg: color-mix(in srgb, #1f2228 86%, transparent);
-  --popover-bg: color-mix(in srgb, #2e323b 92%, transparent);
-  --actions-bg: color-mix(in srgb, #2b2f38 92%, transparent);
-  --backdrop: rgba(14, 16, 20, 0.62);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.22);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.36);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.42);
+  --shadow-card-hover: 0 8px 22px -12px rgba(0, 0, 0, 0.72);
+  --shadow-composer: inset 0 1px rgba(255, 255, 255, 0.05), 0 12px 28px -12px rgba(0, 0, 0, 0.78);
+  --shadow-popover: inset 0 1px rgba(255, 255, 255, 0.06), 0 18px 40px -14px rgba(0, 0, 0, 0.8);
+  --shadow-dialog: inset 0 1px rgba(255, 255, 255, 0.05), 0 24px 64px -18px rgba(0, 0, 0, 0.82);
+  --topbar-bg: color-mix(in srgb, #0e1014 88%, transparent);
+  --popover-bg: color-mix(in srgb, #181c24 96%, transparent);
+  --actions-bg: color-mix(in srgb, #171b23 95%, transparent);
+  --backdrop: rgba(6, 8, 11, 0.72);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.32);
 }
 
 :root[data-theme="light"] {

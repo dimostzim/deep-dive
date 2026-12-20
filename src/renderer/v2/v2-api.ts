@@ -17,6 +17,7 @@ import type {
   V2PinClaimRequest,
   V2ProjectStateResponse,
   V2ProjectSummary,
+  V2QuestionSuggestionRequest,
   V2QuickConfoundRequest,
   V2ReadNewSourcesRequest,
   V2RejectChangeRequest,
@@ -283,6 +284,47 @@ export const searchV2Sources = async (
   return { state: payload as V2ProjectStateResponse };
 };
 
+export const testAllV2NextTests = async (
+  id: string,
+  req?: { claimIds?: string[]; choice?: AgentProgramChoice },
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/test-all`,
+    {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const addV2Recommendation = async (
+  id: string,
+  recommendationId: string,
+  req?: { analyze?: boolean; choice?: AgentProgramChoice },
+): Promise<{ ok: boolean; relPath?: string; reason?: string; state: V2ProjectStateResponse }> => {
+  return requestV2Json<{ ok: boolean; relPath?: string; reason?: string; state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/recommendations/${encodeURIComponent(recommendationId)}/add`,
+    {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    },
+  );
+};
+
+export const dismissV2Recommendation = async (
+  id: string,
+  recommendationId: string,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/recommendations/${encodeURIComponent(recommendationId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
 export const updateV2SearchSettings = async (
   id: string,
   allowWebSearch: boolean,
@@ -332,17 +374,45 @@ export const resolveV2DirectionGrill = async (
   return unwrapProjectState(payload);
 };
 
-export const addV2Claim = (id: string, req: V2AddClaimRequest): Promise<V2ProjectStateResponse> =>
-  requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/claims`, {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
+export const resolveV2QuestionSuggestion = async (
+  projectId: string,
+  body: V2QuestionSuggestionRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/question-suggestion`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return unwrapProjectState(payload);
+};
 
-export const editV2Claim = (id: string, claimId: string, req: V2EditClaimRequest): Promise<V2ProjectStateResponse> =>
-  requestV2Json<V2ProjectStateResponse>(`${v2ProjectPath(id)}/claims/${encodeURIComponent(claimId)}`, {
-    method: "PATCH",
-    body: JSON.stringify(req),
-  });
+export const addV2Claim = async (id: string, req: V2AddClaimRequest): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/claims`,
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const editV2Claim = async (
+  id: string,
+  claimId: string,
+  req: V2EditClaimRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(id)}/claims/${encodeURIComponent(claimId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    },
+  );
+  return unwrapProjectState(payload);
+};
 
 export const confirmV2Claim = async (id: string, claimId: string): Promise<V2ProjectStateResponse> => {
   const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(

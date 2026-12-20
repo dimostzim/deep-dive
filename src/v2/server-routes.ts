@@ -1,7 +1,7 @@
 // HTTP & SSE route handler for Deep Dive v2 Living Results Draft projects.
 // Mounts under /api/v2/* behind src/server/server.ts's host, origin, Sec-Fetch-Site, and token/cookie auth checks.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
@@ -11,6 +11,7 @@ import { AgentProgramUnavailable, type AgentProgram } from "../agent-programs/ag
 import { isAgentProgramChoice } from "../server/board-store.ts";
 import { InvalidExportRequest, validateExportDestinationFolder } from "../server/export-pinned.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
+import { scrubFocusNotesForWebSearch } from "./agent-prompts.ts";
 import {
   inspectSourcesQuick,
   V2AgentRunner,
@@ -21,6 +22,7 @@ import {
 import type {
   V2ActiveRunReport,
   V2AddClaimRequest,
+  V2AddRecommendationRequest,
   V2AskRequest,
   V2AutopilotConfig,
   V2AutopilotScope,
@@ -39,6 +41,7 @@ import type {
   V2PinClaimRequest,
   V2ProjectStateResponse,
   V2ProjectSummary,
+  V2QuestionSuggestionRequest,
   V2QuickConfoundRequest,
   V2ReadNewSourcesRequest,
   V2RejectChangeRequest,
@@ -47,7 +50,9 @@ import type {
   V2SearchRequest,
   V2SearchSettingsRequest,
   V2SelectQuestionRequest,
+  V2SourceInfo,
   V2StartDirectionRequest,
+  V2TestAllRequest,
   V2UndoFullAutoResponse,
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
@@ -72,9 +77,11 @@ import {
 } from "./sandbox-runner.ts";
 import {
   addBlockedSourceUnlocked,
+  dismissRecommendedSource,
   readSearchState,
   removeBlockedSourceUnlocked,
   setAllowWebSearch,
+  setLastAutoRecommendFingerprint,
   withSearchStateLock,
 } from "./search-log.ts";
 import {
@@ -94,11 +101,13 @@ import {
   createProjectFolder,
   detectTabularDelimiter,
   isValidId,
+  normalizeQuestionSuggestionKey,
   ProjectNotFoundError,
   readCheckParams,
   readOnDiskCheckHashes,
   readProject,
   resolveSafeProjectPath,
+  sanitizePlannedTests,
   sha256File,
   updateProjectMeta,
   validateClaim,
@@ -122,6 +131,8 @@ import type {
   ClaimPrimaryStatus,
   DirectionAnswer,
   DraftProject,
+  EvaluatedProject,
+  PlannedTest,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
 } from "./types.ts";
@@ -205,6 +216,32 @@ export function detectAskWebSearchIntent(
 
 function detectHypothesisIntent(prompt: string): boolean {
   return HYPOTHESIS_INTENT.test(prompt.trim());
+}
+
+function normalizeAutoRecommendText(raw: string): string {
+  return raw.replace(/\{\{[^}]+\}\}/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function computeAutoRecommendFingerprint(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  sources: readonly V2SourceInfo[] = [],
+): string {
+  const question = normalizeAutoRecommendText(project.question);
+  const focus = scrubFocusNotesForWebSearch(project.guidance, sources)
+    .map((note) => normalizeAutoRecommendText(note))
+    .filter((note) => note !== "")
+    .sort();
+  const gapItems = new Set<string>();
+  for (const ev of evaluated.claims) {
+    if (ev.claim.retiredAt !== undefined) continue;
+    const needsData = ev.claim.needsData !== undefined ? normalizeAutoRecommendText(ev.claim.needsData) : "";
+    if (needsData !== "") {
+      gapItems.add(`needs:${needsData}`);
+    }
+  }
+  const payload = JSON.stringify({ question, focus, gaps: Array.from(gapItems).sort() });
+  return createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 24);
 }
 
 const FIGURE_CONTENT_TYPES: Record<string, string> = {
@@ -700,6 +737,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
   const deletingProjects = new Set<string>();
   const inFlightOpsByProject = new Map<string, Set<Promise<unknown>>>();
   const activeSseConnections = new Set<{ projectId: string; close(): void }>();
+  const autoRecommendRunIds = new Set<string>();
+  const autoRecommendLaunchingProjects = new Set<string>();
+  const autoRecommendPendingByProject = new Map<
+    string,
+    { projectDir: string; choice?: AgentProgramChoice }
+  >();
+  const AUTO_RECOMMEND_TRIGGER_RUN_KINDS = new Set(["intake", "ask", "orchestrate"]);
   let isClosed = false;
 
   const listMergedActiveRuns = (projectId: string): V2ActiveRunReport[] => {
@@ -722,7 +766,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
   function assertAndReserveOutermostRun(projectId: string, token: string): void {
     if (
       activeOutermostRunByProject.has(projectId) ||
-      listMergedActiveRuns(projectId).length > 0 ||
+      listMergedActiveRuns(projectId).some((r) => !autoRecommendRunIds.has(r.id)) ||
       autopilot.readStatus(projectId).isRunning
     ) {
       throw new V2HttpError(409, "Another analysis run is already in progress on this project.");
@@ -924,6 +968,107 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     }
   }
 
+  async function maybeStartAutoRecommendations(
+    projectId: string,
+    projectDir: string,
+    choice?: AgentProgramChoice,
+  ): Promise<void> {
+    if (isClosed || deletingProjects.has(projectId)) return;
+    if (
+      autoRecommendLaunchingProjects.has(projectId) ||
+      listMergedActiveRuns(projectId).some((r) => r.kind === "search")
+    ) {
+      autoRecommendPendingByProject.set(projectId, {
+        projectDir,
+        ...(choice !== undefined ? { choice } : {}),
+      });
+      return;
+    }
+
+    autoRecommendLaunchingProjects.add(projectId);
+    autoRecommendPendingByProject.delete(projectId);
+    let launchedRun = false;
+    try {
+      await trackProjectOp(projectId, async () => {
+        const searchState = await readSearchState(projectDir);
+        if (searchState.allowWebSearch !== true) return;
+        if (isClosed || deletingProjects.has(projectId)) return;
+        if (listMergedActiveRuns(projectId).some((r) => r.kind === "search")) {
+          autoRecommendPendingByProject.set(projectId, {
+            projectDir,
+            ...(choice !== undefined ? { choice } : {}),
+          });
+          return;
+        }
+
+        const [project, sources] = await Promise.all([readProject(projectDir), inspectSourcesQuick(projectDir)]);
+        const hashes = await readOnDiskCheckHashes(projectDir, project);
+        const evaluated = evaluateProject(project, hashes);
+        const hasQuestion = project.question.trim() !== "";
+        const hasNeedsData = evaluated.claims.some(
+          (c) =>
+            c.claim.retiredAt === undefined &&
+            c.claim.needsData !== undefined &&
+            c.claim.needsData.trim() !== "",
+        );
+        if (!hasQuestion && !hasNeedsData) return;
+
+        const fingerprint = computeAutoRecommendFingerprint(project, evaluated, sources);
+        if (fingerprint === searchState.lastAutoRecommendFingerprint) return;
+        if (isClosed || deletingProjects.has(projectId)) return;
+        if (listMergedActiveRuns(projectId).some((r) => r.kind === "search")) {
+          autoRecommendPendingByProject.set(projectId, {
+            projectDir,
+            ...(choice !== undefined ? { choice } : {}),
+          });
+          return;
+        }
+
+        const effectiveChoice = choice ?? (await resolveProjectChoice(projectId, projectDir));
+        const launched = await agentRunner.startSearchRun(projectId, projectDir, {
+          recommendOnly: true,
+          kind: "any",
+          ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+        });
+        launchedRun = true;
+        autoRecommendRunIds.add(launched.runId);
+        emitChanged(projectId);
+
+        void trackProjectOp(projectId, async () => {
+          try {
+            const outcome = await launched.done;
+            if (!outcome.stopped && outcome.error === undefined && !deletingProjects.has(projectId)) {
+              await setLastAutoRecommendFingerprint(projectDir, fingerprint);
+            }
+          } catch (err) {
+            console.warn(`Background auto-recommendations failed for project "${projectId}":`, err);
+          } finally {
+            autoRecommendRunIds.delete(launched.runId);
+            if (!deletingProjects.has(projectId)) {
+              emitChanged(projectId);
+            }
+            const pending = autoRecommendPendingByProject.get(projectId);
+            if (pending !== undefined && !isClosed && !deletingProjects.has(projectId)) {
+              autoRecommendPendingByProject.delete(projectId);
+              void maybeStartAutoRecommendations(projectId, pending.projectDir, pending.choice);
+            }
+          }
+        }).catch(() => {});
+      });
+    } catch (err) {
+      console.warn(`Failed to launch background auto-recommendations for project "${projectId}":`, err);
+    } finally {
+      autoRecommendLaunchingProjects.delete(projectId);
+      if (!launchedRun && !isClosed && !deletingProjects.has(projectId)) {
+        const pending = autoRecommendPendingByProject.get(projectId);
+        if (pending !== undefined && !listMergedActiveRuns(projectId).some((r) => r.kind === "search")) {
+          autoRecommendPendingByProject.delete(projectId);
+          void maybeStartAutoRecommendations(projectId, pending.projectDir, pending.choice);
+        }
+      }
+    }
+  }
+
   async function launchTrackedUserRun(
     projectId: string,
     projectDir: string,
@@ -931,7 +1076,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     launcher: (callbacks: {
       onWorkerIngested: (ingestion: IngestAgentProposalResult) => Promise<void>;
     }) => Promise<V2LaunchedRun>,
-    runOptions?: { reservedRunToken?: string },
+    runOptions?: { reservedRunToken?: string; suppressAutoRecommend?: boolean },
   ): Promise<V2LaunchedRun> {
     const runToken = runOptions?.reservedRunToken ?? `run-${randomBytes(4).toString("hex")}`;
     if (runOptions?.reservedRunToken === undefined) {
@@ -1035,6 +1180,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
     void trackProjectOp(projectId, async () => {
       let snapshotSettled = false;
+      let shouldAutoRecommend = false;
       const settleSnapshot = async (explicitFetchedFiles?: readonly string[]): Promise<void> => {
         if (snapshotSettled || snap === undefined || deletingProjects.has(projectId)) return;
         snapshotSettled = true;
@@ -1175,6 +1321,14 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           lastErrorByProject.set(projectId, outcome.error);
         } else if (!outcome.stopped) {
           lastErrorByProject.delete(projectId);
+          if (
+            runOptions?.suppressAutoRecommend !== true &&
+            AUTO_RECOMMEND_TRIGGER_RUN_KINDS.has(runKind) &&
+            !autopilot.readStatus(projectId).isRunning &&
+            !deletingProjects.has(projectId)
+          ) {
+            shouldAutoRecommend = true;
+          }
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1182,6 +1336,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         lastErrorByProject.set(projectId, message);
         await settleSnapshot(undefined).catch(() => {});
       } finally {
+        if (shouldAutoRecommend && !deletingProjects.has(projectId) && !isClosed) {
+          await maybeStartAutoRecommendations(projectId, projectDir);
+        }
         const currentMap = postProcessingRunsByProject.get(projectId);
         currentMap?.delete(launched.runId);
         if (currentMap && currentMap.size === 0) {
@@ -1418,10 +1575,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         ...(savedChoice !== undefined ? { agentProgramChoice: savedChoice } : {}),
         allowWebSearch: searchState.allowWebSearch,
         recentSearchAttempts: searchState.attempts.slice(-10),
+        recommendedSources: searchState.recommendedSources,
         ...(project.overviewSummary !== undefined ? { overviewSummary: project.overviewSummary } : {}),
         ...(project.suggestedQuestions !== undefined ? { suggestedQuestions: project.suggestedQuestions } : {}),
         ...(project.directionBrief !== undefined ? { directionBrief: project.directionBrief } : {}),
         ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+        ...(project.questionSuggestion !== undefined ? { questionSuggestion: project.questionSuggestion } : {}),
+        ...(project.previousQuestion !== undefined ? { previousQuestion: project.previousQuestion } : {}),
         ...(lastRunSummary !== undefined ? { lastRunSummary } : {}),
       };
     }
@@ -1519,6 +1679,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     if (rawSkipDirectionGrill !== undefined && typeof rawSkipDirectionGrill !== "boolean") {
       throw new V2HttpError(400, "skipDirectionGrill must be a boolean.");
     }
+    const rawAllowWebSearch = body.allowWebSearch;
+    if (rawAllowWebSearch !== undefined && typeof rawAllowWebSearch !== "boolean") {
+      throw new V2HttpError(400, "allowWebSearch must be a boolean.");
+    }
     const choice =
       body.choice !== undefined ? validateAgentProgramChoice(body.choice, options.agentPrograms) : undefined;
 
@@ -1530,6 +1694,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       ...(choice !== undefined ? { choice } : {}),
       ...(rawStartIntake !== undefined ? { startIntake: rawStartIntake } : {}),
       ...(rawSkipDirectionGrill !== undefined ? { skipDirectionGrill: rawSkipDirectionGrill } : {}),
+      ...(rawAllowWebSearch !== undefined ? { allowWebSearch: rawAllowWebSearch } : {}),
     };
 
     const { id, projectDir } = await allocateProjectFolder(req.title);
@@ -1542,6 +1707,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       });
       const copied = await copyValidatedSourcesIntoProject(projectDir, validatedSources);
       await writeDraftMarkdownFile(projectDir, project);
+      if (typeof rawAllowWebSearch === "boolean") {
+        await setAllowWebSearch(projectDir, rawAllowWebSearch);
+      }
       mutationRevisionByProject.set(id, 1);
       if (choice !== undefined) {
         choiceByProject.set(id, choice);
@@ -1556,6 +1724,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         } else {
           await launchDirectionGrillRun(id, projectDir, choice);
         }
+      } else if (copied.length === 0 && question.length > 0 && rawAllowWebSearch === true) {
+        await maybeStartAutoRecommendations(id, projectDir, choice);
       }
     } catch (err) {
       await rm(projectDir, { recursive: true, force: true }).catch(() => {});
@@ -1694,10 +1864,17 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
             "Cannot change the research question while a run is in progress. Stop the run first.",
           );
         }
-        const { answerSummary: _droppedAnswer, ...metaBase } = project;
+        const {
+          answerSummary: _droppedAnswer,
+          questionSuggestion: _droppedQuestionSuggestion,
+          ...metaBase
+        } = project;
         const updatedProject: DraftProject = {
           ...metaBase,
           ...(!questionChanged && project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+          ...(!questionChanged && project.questionSuggestion !== undefined
+            ? { questionSuggestion: project.questionSuggestion }
+            : {}),
           title,
           question,
           scopeNotes,
@@ -1811,6 +1988,18 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
       }
 
+      let plannedTests: PlannedTest[] | undefined;
+      if (req.plannedTests !== undefined) {
+        try {
+          const sanitized = sanitizePlannedTests(req.plannedTests, "plannedTests");
+          if (sanitized.length > 0) {
+            plannedTests = sanitized;
+          }
+        } catch (err) {
+          throw new V2HttpError(400, err instanceof Error ? err.message : "Invalid plannedTests.");
+        }
+      }
+
       const trimmedText = req.text.trim();
       await withProjectLock(projectDir, async () => {
         if (deletingProjects.has(projectId)) {
@@ -1824,6 +2013,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           text: trimmedText,
           evidence: [],
           ...(competingGroupId !== undefined ? { competingGroupId } : {}),
+          ...(plannedTests !== undefined ? { plannedTests } : {}),
           authoredBy: { actor: "scientist" },
           createdAt: now,
           updatedAt: now,
@@ -1865,10 +2055,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         throw new V2HttpError(400, "Editing a claim requires a JSON object.");
       }
       const req = body as Partial<V2EditClaimRequest>;
-      if (typeof req.text !== "string" || req.text.trim() === "") {
-        throw new V2HttpError(400, "Claim text must be a non-empty string.");
+      let trimmedText: string | undefined;
+      if (req.text !== undefined) {
+        if (typeof req.text !== "string" || req.text.trim() === "") {
+          throw new V2HttpError(400, "Claim text must be a non-empty string.");
+        }
+        trimmedText = req.text.trim();
       }
-      const trimmedText = req.text.trim();
 
       let parsedCompetingGroup: { provided: false } | { provided: true; value: string | undefined } = {
         provided: false,
@@ -1890,6 +2083,24 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
       }
 
+      let parsedPlannedTests: { provided: false } | { provided: true; value: PlannedTest[] | undefined } = {
+        provided: false,
+      };
+      if (req.plannedTests === null) {
+        parsedPlannedTests = { provided: true, value: undefined };
+      } else if (req.plannedTests !== undefined) {
+        try {
+          const sanitized = sanitizePlannedTests(req.plannedTests, "plannedTests");
+          parsedPlannedTests = { provided: true, value: sanitized.length > 0 ? sanitized : undefined };
+        } catch (err) {
+          throw new V2HttpError(400, err instanceof Error ? err.message : "Invalid plannedTests.");
+        }
+      }
+
+      if (trimmedText === undefined && !parsedCompetingGroup.provided && !parsedPlannedTests.provided) {
+        throw new V2HttpError(400, "Editing a claim requires text, competingGroupId, or plannedTests.");
+      }
+
       await withProjectLock(projectDir, async () => {
         if (deletingProjects.has(projectId)) {
           throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
@@ -1906,14 +2117,21 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         const nextCompetingGroupId = parsedCompetingGroup.provided
           ? parsedCompetingGroup.value
           : existing.competingGroupId;
+        const nextPlannedTests = parsedPlannedTests.provided ? parsedPlannedTests.value : existing.plannedTests;
 
         const now = new Date().toISOString();
         // Hand-editing a claim confirms it as scientist-owned so Full Auto will never overwrite or retire it.
-        const { competingGroupId: _droppedGroup, reviewState: _clearedReview, ...existingBase } = existing;
+        const {
+          competingGroupId: _droppedGroup,
+          plannedTests: _droppedPlannedTests,
+          reviewState: _clearedReview,
+          ...existingBase
+        } = existing;
         const editedClaim: Claim = {
           ...existingBase,
-          text: trimmedText,
+          text: trimmedText ?? existing.text,
           ...(nextCompetingGroupId !== undefined ? { competingGroupId: nextCompetingGroupId } : {}),
+          ...(nextPlannedTests !== undefined ? { plannedTests: nextPlannedTests } : {}),
           authoredBy: { actor: "scientist" },
           updatedAt: now,
         };
@@ -2481,6 +2699,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       });
 
       emitChanged(projectId, { bump: false });
+      if (claimId === undefined) {
+        await maybeStartAutoRecommendations(projectId, projectDir);
+      }
       const state = await buildProjectState(projectId, projectDir);
       sendJson(response, { state, guidanceItem }, 201);
     });
@@ -2496,15 +2717,18 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     }
     await trackProjectOp(projectId, async () => {
       const projectDir = await resolveProjectDir(projectId);
+      let wasProjectLevel = false;
       await withProjectLock(projectDir, async () => {
         if (deletingProjects.has(projectId)) {
           throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
         }
         const project = await readProject(projectDir);
         const currentGuidance = project.guidance ?? [];
-        if (!currentGuidance.some((g) => g.id === guidanceId)) {
+        const target = currentGuidance.find((g) => g.id === guidanceId);
+        if (!target) {
           throw new V2HttpError(404, `Guidance item "${guidanceId}" not found.`);
         }
+        wasProjectLevel = target.claimId === undefined;
         const remaining = currentGuidance.filter((g) => g.id !== guidanceId);
         const now = new Date().toISOString();
         const { guidance: _dropped, ...baseProject } = project;
@@ -2520,8 +2744,113 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       });
 
       emitChanged(projectId, { bump: false });
+      if (wasProjectLevel) {
+        await maybeStartAutoRecommendations(projectId, projectDir);
+      }
       const state = await buildProjectState(projectId, projectDir);
       sendJson(response, { state });
+    });
+  }
+
+  async function handleQuestionSuggestion(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Question suggestion action requires a JSON object.");
+      }
+      const req = body as Partial<V2QuestionSuggestionRequest>;
+      if (req.action !== "apply" && req.action !== "dismiss" && req.action !== "revert") {
+        throw new V2HttpError(400, 'action must be "apply", "dismiss", or "revert".');
+      }
+
+      const needsRunLock = req.action === "apply" || req.action === "revert";
+      const runToken = needsRunLock ? `qs-${randomBytes(4).toString("hex")}` : undefined;
+      if (runToken !== undefined) {
+        assertAndReserveOutermostRun(projectId, runToken);
+      }
+
+      try {
+        await withProjectLock(projectDir, async () => {
+          if (deletingProjects.has(projectId)) {
+            throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
+          }
+          const project = await readProject(projectDir);
+          const now = new Date().toISOString();
+          let updatedProject: DraftProject;
+
+          if (req.action === "apply") {
+            const suggestion = project.questionSuggestion;
+            if (!suggestion || suggestion.text.trim() === "") {
+              throw new V2HttpError(400, "No question suggestion is available to apply.");
+            }
+            updatedProject = updateProjectMeta(
+              project,
+              {
+                previousQuestion: project.question,
+                question: suggestion.text.trim(),
+                answerSummary: null,
+                questionSuggestion: null,
+              },
+              now,
+            );
+          } else if (req.action === "dismiss") {
+            const suggestion = project.questionSuggestion;
+            if (!suggestion || suggestion.text.trim() === "") {
+              throw new V2HttpError(400, "No question suggestion is available to dismiss.");
+            }
+            const dismissedKey = normalizeQuestionSuggestionKey(suggestion.text);
+            const existingDismissed = project.dismissedQuestionSuggestions ?? [];
+            const nextDismissed = Array.from(
+              new Set([...existingDismissed.map((entry) => normalizeQuestionSuggestionKey(entry)), dismissedKey]),
+            )
+              .filter((entry) => entry.length > 0)
+              .slice(-50);
+            updatedProject = updateProjectMeta(
+              project,
+              {
+                questionSuggestion: null,
+                dismissedQuestionSuggestions: nextDismissed,
+              },
+              now,
+            );
+          } else {
+            const previousQuestion = project.previousQuestion;
+            if (previousQuestion === undefined || previousQuestion.trim() === "") {
+              throw new V2HttpError(400, "No previous question is available to revert to.");
+            }
+            updatedProject = updateProjectMeta(
+              project,
+              {
+                question: previousQuestion.trim(),
+                previousQuestion: null,
+                answerSummary: null,
+                questionSuggestion: null,
+              },
+              now,
+            );
+          }
+
+          await writeProject(projectDir, updatedProject);
+          await invalidateUndoForScientistEdit(projectId, projectDir);
+          await writeDraftMarkdownFile(projectDir, updatedProject);
+          bumpProjectRevision(projectId);
+        });
+      } finally {
+        if (runToken !== undefined) {
+          releaseOutermostRun(projectId, runToken);
+        }
+      }
+
+      emitChanged(projectId, { bump: false });
+      if (req.action === "apply" || req.action === "revert") {
+        await maybeStartAutoRecommendations(projectId, projectDir);
+      }
+      sendJson(response, await buildProjectState(projectId, projectDir));
     });
   }
 
@@ -2534,7 +2863,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const undoToken = `undo-${randomBytes(4).toString("hex")}`;
       if (
         activeOutermostRunByProject.has(projectId) ||
-        listMergedActiveRuns(projectId).length > 0 ||
+        listMergedActiveRuns(projectId).some((r) => !autoRecommendRunIds.has(r.id)) ||
         autopilot.readStatus(projectId).isRunning
       ) {
         throw new V2HttpError(409, "Cannot undo while an analysis run or autopilot session is active.");
@@ -3060,6 +3389,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       if (req.kind !== undefined && req.kind !== "papers" && req.kind !== "data" && req.kind !== "any") {
         throw new V2HttpError(400, `Invalid search kind "${String(req.kind)}".`);
       }
+      if (req.recommendOnly !== undefined && typeof req.recommendOnly !== "boolean") {
+        throw new V2HttpError(400, "recommendOnly must be a boolean.");
+      }
       const choice =
         req.choice !== undefined
           ? validateAgentProgramChoice(req.choice, options.agentPrograms)
@@ -3071,6 +3403,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           ...(req.query !== undefined && req.query.trim() !== "" ? { query: req.query.trim() } : {}),
           ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
           ...(req.kind !== undefined ? { kind: req.kind } : {}),
+          ...(req.recommendOnly === true ? { recommendOnly: true } : {}),
           ...(choice !== undefined ? { choice } : {}),
         }),
       );
@@ -3348,9 +3681,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           : await resolveProjectChoice(projectId, projectDir);
 
       lastErrorByProject.delete(projectId);
-      const launched = await launchTrackedUserRun(projectId, projectDir, "read-new-sources", () =>
+      const launched = await launchTrackedUserRun(projectId, projectDir, "read-new-sources", ({ onWorkerIngested }) =>
         agentRunner.startReadNewSourcesRun(projectId, projectDir, req.sourceNames!, {
           ...(choice !== undefined ? { choice } : {}),
+          onWorkerIngested,
         }),
       );
       emitChanged(projectId);
@@ -3385,6 +3719,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
       if (req.isHypothesis !== undefined && typeof req.isHypothesis !== "boolean") {
         throw new V2HttpError(400, "isHypothesis must be a boolean.");
+      }
+      if (req.allowWebSearch !== undefined && typeof req.allowWebSearch !== "boolean") {
+        throw new V2HttpError(400, "allowWebSearch must be a boolean.");
       }
 
       const trimmedPrompt = req.prompt.trim();
@@ -3446,9 +3783,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
       lastErrorByProject.delete(projectId);
 
-      // Route explicit web-search prompts directly to the isolated two-turn search run.
+      // Route explicit web-search prompts directly to the isolated two-turn search run,
+      // unless the caller explicitly forced local-only (`allowWebSearch: false`).
       const searchIntent =
-        req.kind !== "literature" && req.isHypothesis !== true
+        req.allowWebSearch !== false && req.kind !== "literature" && req.isHypothesis !== true
           ? detectAskWebSearchIntent(trimmedPrompt)
           : ({ isSearch: false } as const);
       if (searchIntent.isSearch) {
@@ -3465,17 +3803,143 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         return;
       }
 
+      const webAccess = req.allowWebSearch === true;
       const isHypothesis = req.isHypothesis === true || detectHypothesisIntent(trimmedPrompt);
-      await launchTrackedUserRun(projectId, projectDir, req.kind ?? "ask", () =>
-        agentRunner.startAskRun(projectId, projectDir, trimmedPrompt, {
-          ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
-          ...(req.kind !== undefined ? { kind: req.kind } : {}),
-          ...(isHypothesis ? { isHypothesis: true } : {}),
+      await launchTrackedUserRun(
+        projectId,
+        projectDir,
+        req.kind ?? "ask",
+        ({ onWorkerIngested }) =>
+          req.kind === "literature"
+            ? agentRunner.startAskRun(projectId, projectDir, trimmedPrompt, {
+                ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+                kind: "literature",
+                ...(isHypothesis ? { isHypothesis: true } : {}),
+                ...(choice !== undefined ? { choice } : {}),
+                webAccess,
+              })
+            : agentRunner.startOrchestratedAskRun(projectId, projectDir, trimmedPrompt, {
+                ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+                ...(req.kind !== undefined ? { kind: req.kind } : {}),
+                ...(isHypothesis ? { isHypothesis: true } : {}),
+                ...(choice !== undefined ? { choice } : {}),
+                webAccess,
+                onWorkerIngested,
+              }),
+        req.allowWebSearch === false ? { suppressAutoRecommend: true } : undefined,
+      );
+      emitChanged(projectId);
+      sendJson(response, await buildProjectState(projectId, projectDir), 202);
+    });
+  }
+
+  async function handleTestAll(
+    projectId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readOptionalJsonBody(request);
+      if (!isPlainObject(body)) {
+        throw new V2HttpError(400, "Test-all request requires a JSON object.");
+      }
+      const req = body as Partial<V2TestAllRequest>;
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      const project = await readProject(projectDir);
+      const hashes = await readOnDiskCheckHashes(projectDir, project);
+      const evaluated = evaluateProject(project, hashes);
+
+      let targetIds: string[];
+      if (Array.isArray(req.claimIds) && req.claimIds.length > 0) {
+        targetIds = req.claimIds.filter((id): id is string => typeof id === "string" && isValidId(id));
+      } else {
+        targetIds = evaluated.claims
+          .filter(
+            (c) =>
+              c.claim.retiredAt === undefined &&
+              c.primaryStatus === "untested" &&
+              (c.supportingPassageCheckIds?.length ?? 0) === 0 &&
+              c.hasInconclusiveData !== true &&
+              (c.claim.needsData === undefined || c.claim.needsData.trim() === ""),
+          )
+          .map((c) => c.claim.id);
+      }
+      if (targetIds.length === 0) {
+        throw new V2HttpError(400, "No runnable next tests are waiting.");
+      }
+
+      lastErrorByProject.delete(projectId);
+      await launchTrackedUserRun(projectId, projectDir, "orchestrate", ({ onWorkerIngested }) =>
+        agentRunner.startParallelNextTestsRun(projectId, projectDir, targetIds, {
           ...(choice !== undefined ? { choice } : {}),
+          onWorkerIngested,
         }),
       );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
+    });
+  }
+
+  async function handleAddRecommendation(
+    projectId: string,
+    recommendationId: string,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      const body = await readOptionalJsonBody(request);
+      const req = isPlainObject(body) ? (body as Partial<V2AddRecommendationRequest>) : {};
+      const choice =
+        req.choice !== undefined
+          ? validateAgentProgramChoice(req.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
+
+      const result = await agentRunner.addRecommendedSourceToProject(
+        projectId,
+        projectDir,
+        recommendationId,
+        { ...(choice !== undefined ? { choice } : {}) },
+      );
+      if (!result.ok) {
+        emitChanged(projectId);
+        const state = await buildProjectState(projectId, projectDir);
+        sendJson(response, { ok: false, reason: result.reason, state }, 200);
+        return;
+      }
+
+      const project = await readProject(projectDir);
+      const hasExistingFindings = project.claims.some((c) => c.retiredAt === undefined);
+      if (req.analyze !== false && hasExistingFindings) {
+        lastErrorByProject.delete(projectId);
+        await launchTrackedUserRun(projectId, projectDir, "read-new-sources", ({ onWorkerIngested }) =>
+          agentRunner.startReadNewSourcesRun(projectId, projectDir, [result.relPath], {
+            ...(choice !== undefined ? { choice } : {}),
+            onWorkerIngested,
+          }),
+        );
+      }
+      emitChanged(projectId);
+      const state = await buildProjectState(projectId, projectDir);
+      sendJson(response, { ok: true, relPath: result.relPath, state }, 200);
+    });
+  }
+
+  async function handleDismissRecommendation(
+    projectId: string,
+    recommendationId: string,
+    response: ServerResponse,
+  ): Promise<void> {
+    await trackProjectOp(projectId, async () => {
+      const projectDir = await resolveProjectDir(projectId);
+      await dismissRecommendedSource(projectDir, recommendationId);
+      emitChanged(projectId);
+      sendJson(response, await buildProjectState(projectId, projectDir));
     });
   }
 
@@ -3540,8 +4004,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const choice =
         body.choice !== undefined ? validateAgentProgramChoice(body.choice, options.agentPrograms) : undefined;
       lastErrorByProject.delete(projectId);
-      await launchTrackedUserRun(projectId, projectDir, "break-it", () =>
-        agentRunner.startBreakItRun(projectId, projectDir, claimId, choice),
+      await launchTrackedUserRun(projectId, projectDir, "break-it", ({ onWorkerIngested }) =>
+        agentRunner.startBreakItRun(projectId, projectDir, claimId, choice, { onWorkerIngested }),
       );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
@@ -4082,6 +4546,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         return true;
       }
 
+      if (parts.length === 5 && section === "question-suggestion" && method === "POST") {
+        await handleQuestionSuggestion(projectId, request, response);
+        return true;
+      }
+
       if (parts.length === 5 && section === "undo-full-auto" && method === "POST") {
         await handleUndoFullAuto(projectId, response);
         return true;
@@ -4127,6 +4596,32 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
       if (parts.length === 5 && section === "ask" && method === "POST") {
         await handleAskProject(projectId, request, response);
+        return true;
+      }
+
+      if (parts.length === 5 && section === "test-all" && method === "POST") {
+        await handleTestAll(projectId, request, response);
+        return true;
+      }
+
+      if (
+        parts.length === 7 &&
+        section === "recommendations" &&
+        parts[5] !== undefined &&
+        parts[6] === "add" &&
+        method === "POST"
+      ) {
+        await handleAddRecommendation(projectId, decodeURIComponent(parts[5]), request, response);
+        return true;
+      }
+
+      if (
+        parts.length === 6 &&
+        section === "recommendations" &&
+        parts[5] !== undefined &&
+        method === "DELETE"
+      ) {
+        await handleDismissRecommendation(projectId, decodeURIComponent(parts[5]), response);
         return true;
       }
 

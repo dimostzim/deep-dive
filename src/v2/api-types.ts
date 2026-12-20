@@ -15,8 +15,12 @@ import type {
   EvaluatedProject,
   FetchedSourceRecord,
   PersistedBriefing,
+  PlannedTest,
+  PlannedTestRole,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
+  QuestionSuggestion,
+  RecommendedSourceRecord,
   SearchAttemptRecord,
 } from "./types.ts";
 
@@ -28,7 +32,11 @@ export type {
   DirectionQuestionEffect,
   FetchedSourceRecord,
   PersistedBriefing,
+  PlannedTest,
+  PlannedTestRole,
   ProjectDirectionBrief,
+  QuestionSuggestion,
+  RecommendedSourceRecord,
   SearchAttemptRecord,
 };
 
@@ -139,8 +147,11 @@ export interface V2ProjectStateResponse {
   suggestedQuestions?: string[];
   directionBrief?: ProjectDirectionBrief;
   answerSummary?: string;
+  questionSuggestion?: QuestionSuggestion;
+  previousQuestion?: string;
   lastRunSummary?: string;
   recentSearchAttempts?: SearchAttemptRecord[];
+  recommendedSources?: RecommendedSourceRecord[];
 }
 
 export interface V2CreateProjectRequest {
@@ -153,6 +164,8 @@ export interface V2CreateProjectRequest {
   startIntake?: boolean;
   /** If true, bypasses the file-grounded direction grill and launches direct intake immediately. */
   skipDirectionGrill?: boolean;
+  /** Persists initial web search permission for this project (Home UI defaults this to true). */
+  allowWebSearch?: boolean;
 }
 
 export interface V2UpdateMetaRequest {
@@ -166,11 +179,17 @@ export interface V2UpdateMetaRequest {
 export interface V2AddClaimRequest {
   text: string;
   competingGroupId?: string;
+  plannedTests?: Array<{ id?: string; text: string; role?: PlannedTestRole }>;
 }
 
 export interface V2EditClaimRequest {
-  text: string;
+  text?: string;
   competingGroupId?: string | null;
+  plannedTests?: Array<{ id?: string; text: string; role?: PlannedTestRole }> | null;
+}
+
+export interface V2QuestionSuggestionRequest {
+  action: "apply" | "dismiss" | "revert";
 }
 
 export interface V2UpdateParamsRequest {
@@ -198,6 +217,8 @@ export interface V2AskRequest {
   choice?: AgentProgramChoice;
   saveAsFocus?: boolean;
   isHypothesis?: boolean;
+  /** Explicit per-prompt web search setting from the bottom composer's Web toggle. */
+  allowWebSearch?: boolean;
 }
 
 export type V2DeterministicBreakItKind =
@@ -292,6 +313,18 @@ export interface V2SearchRequest {
   query?: string;
   claimId?: string;
   kind?: "papers" | "data" | "any";
+  choice?: AgentProgramChoice;
+  /** When true, only discovers & persists Online recommendations without auto-downloading files. */
+  recommendOnly?: boolean;
+}
+
+export interface V2TestAllRequest {
+  claimIds?: string[];
+  choice?: AgentProgramChoice;
+}
+
+export interface V2AddRecommendationRequest {
+  analyze?: boolean;
   choice?: AgentProgramChoice;
 }
 

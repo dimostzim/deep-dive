@@ -1,6 +1,7 @@
 import {
   Check as CheckIcon,
   Compass,
+  ExternalLink,
   Globe,
   HelpCircle,
   Loader2,
@@ -8,7 +9,7 @@ import {
   Pin,
   Play,
   Plus,
-  Search,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Square,
@@ -18,6 +19,7 @@ import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode 
 import type {
   V2ActiveRunReport,
   V2FigureItem,
+  V2QuestionSuggestionRequest,
   V2ResolveDirectionRequest,
   V2SourceInfo,
 } from "../../v2/api-types.ts";
@@ -37,7 +39,6 @@ import {
   resolveTextWithLiveValues,
   sanitizeProgressMessage,
   stripClaimProsePrefix,
-  truncatePlainText,
   type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
 import type {
@@ -49,6 +50,8 @@ import type {
   EvaluatedClaim,
   EvaluatedProject,
   ProjectDirectionBrief,
+  QuestionSuggestion,
+  RecommendedSourceRecord,
   TrackedChange,
 } from "../../v2/types.ts";
 
@@ -62,16 +65,22 @@ export interface DraftDocumentProps {
   directionBrief?: ProjectDirectionBrief;
   allowWebSearch: boolean;
   answerSummary?: string;
+  questionSuggestion?: QuestionSuggestion;
+  previousQuestion?: string;
+  recommendedSources?: RecommendedSourceRecord[];
   selectedClaimId?: string;
-  detailPane?: ReactNode;
   onUpdateMeta: (patch: { title?: string; question?: string; scopeNotes?: string }) => Promise<void>;
   onSelectQuestion: (question: string) => Promise<void>;
+  onResolveQuestionSuggestion?: (action: V2QuestionSuggestionRequest["action"]) => Promise<void>;
   onToggleAllowWebSearch: (allowWebSearch: boolean) => Promise<void>;
   onStartDirectionGrill: () => Promise<void>;
   onResolveDirectionGrill: (req: Omit<V2ResolveDirectionRequest, "choice">) => Promise<void>;
   onAddSources: () => void;
   onOpenSourcesForData?: (claimId?: string) => void;
   onSearchPapers: () => Promise<void>;
+  onRecommendSources?: () => Promise<void>;
+  onAddRecommendation?: (recId: string, analyze: boolean) => Promise<void>;
+  onDismissRecommendation?: (recId: string) => Promise<void>;
   onStartIntake: () => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
@@ -82,6 +91,7 @@ export interface DraftDocumentProps {
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
+  onTestAllNextTests?: () => Promise<void>;
   onSearchForClaim: (claimId: string, kind?: "papers" | "data" | "any") => Promise<void>;
   onOpenFigureLightbox?: (checkId: string) => void;
   onStopRuns?: () => void;
@@ -262,6 +272,7 @@ type StatusDotTone = "good" | "warn" | "danger" | "neutral" | "accent";
 function toStatusDotTone(tone: PlainOutcomeTone): StatusDotTone {
   switch (tone) {
     case "held":
+    case "reported":
       return "good";
     case "fragile":
     case "needs-data":
@@ -270,9 +281,8 @@ function toStatusDotTone(tone: PlainOutcomeTone): StatusDotTone {
       return "warn";
     case "ruled-out":
       return "danger";
-    case "reported":
-      return "accent";
     case "not-tested":
+    case "inconclusive":
     case "retired":
       return "neutral";
   }
@@ -310,46 +320,46 @@ function PinnedIndicator() {
   );
 }
 
-interface HypothesisGroup {
-  key: string;
-  headingId?: string;
-  heading: string;
-  explainsClaimId?: string;
-  claims: EvaluatedClaim[];
-}
-
 interface PartitionedClaims {
   mainFindings: EvaluatedClaim[];
   backgroundFindings: EvaluatedClaim[];
   hypothesisClaims: EvaluatedClaim[];
-  hypothesisGroups: HypothesisGroup[];
-  hypothesesByFindingId: Map<string, EvaluatedClaim[]>;
   retiredOtherClaims: EvaluatedClaim[];
 }
 
-function hasNonEmptyExplainsParent(item: EvaluatedClaim): boolean {
-  const parentId = item.claim.explainsClaimId?.trim();
-  return parentId !== undefined && parentId !== "" && parentId !== item.claim.id;
+export function isUntestedHypothesisTone(tone: PlainOutcomeTone): boolean {
+  return tone === "not-tested" || tone === "needs-data";
 }
 
-function hasCompetingGroup(item: EvaluatedClaim): boolean {
-  const groupId = item.claim.competingGroupId?.trim();
-  return groupId !== undefined && groupId !== "";
-}
-
-function isHypothesisClaim(item: EvaluatedClaim): boolean {
-  if (hasNonEmptyExplainsParent(item)) return true;
-  if (hasCompetingGroup(item)) return true;
-  if (item.claim.relevanceRole === "alternative") return true;
-  if (
-    item.claim.retiredAt === undefined &&
-    item.claim.authoredBy.actor === "scientist" &&
-    item.claim.evidence.length === 0 &&
-    item.claim.relevanceRole !== "background"
-  ) {
-    return true;
+export function countCompletedTests(
+  evaluatedClaim: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+): number {
+  const seen = new Set<string>();
+  let count = 0;
+  for (const link of evaluatedClaim.claim.evidence) {
+    if (seen.has(link.checkId) || !Object.hasOwn(checks, link.checkId)) continue;
+    seen.add(link.checkId);
+    const check = checks[link.checkId];
+    if (check === undefined) continue;
+    if (check.kind === "passage" || check.result !== undefined || check.lastRun !== undefined) {
+      count += 1;
+    }
   }
-  return false;
+  return count;
+}
+
+export function formatFindingTestSummary(
+  evaluatedClaim: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+): string | undefined {
+  const completedCount = countCompletedTests(evaluatedClaim, checks);
+  if (completedCount <= 1) return undefined;
+  const k = evaluatedClaim.predicates.K;
+  if (k >= 1 && k < completedCount) {
+    return `${completedCount} tests · ${k} independent`;
+  }
+  return `${completedCount} tests`;
 }
 
 function partitionDocumentClaims(
@@ -357,29 +367,21 @@ function partitionDocumentClaims(
   checks: Readonly<Record<string, Check>>,
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
 ): PartitionedClaims {
-  const byId = new Map<string, EvaluatedClaim>();
-  for (const item of allClaims) {
-    byId.set(item.claim.id, item);
-  }
-
   const mainFindingsRaw: EvaluatedClaim[] = [];
   const backgroundFindings: EvaluatedClaim[] = [];
   const hypothesisClaims: EvaluatedClaim[] = [];
   const retiredOtherClaims: EvaluatedClaim[] = [];
 
   for (const item of allClaims) {
-    const isHyp = isHypothesisClaim(item);
     if (item.claim.retiredAt !== undefined) {
-      const retiredKind = classifyRetiredKind(item.claim, item.predicates);
-      if (retiredKind === "contradicted" && isHyp) {
-        hypothesisClaims.push(item);
-      } else {
-        retiredOtherClaims.push(item);
-      }
+      retiredOtherClaims.push(item);
       continue;
     }
 
-    if (isHyp) {
+    const tone = resolvePlainOutcomeTone(item, checks, checkFreshness);
+    // Promotion rule: an item with any completed check or cited paper is a Finding;
+    // an item without completed evidence is an untested Hypothesis.
+    if (isUntestedHypothesisTone(tone)) {
       hypothesisClaims.push(item);
     } else if (item.claim.relevanceRole === "background") {
       backgroundFindings.push(item);
@@ -392,150 +394,12 @@ function partitionDocumentClaims(
     (a, b) => getRelevanceRank(a.claim.relevanceRole) - getRelevanceRank(b.claim.relevanceRole),
   );
 
-  // Group hypotheses: first by parent finding (explainsClaimId), then competingGroupId (>=2), then General.
-  const hypothesesByFindingId = new Map<string, EvaluatedClaim[]>();
-  const unparentedHypotheses: EvaluatedClaim[] = [];
-
-  for (const item of hypothesisClaims) {
-    const parentId = item.claim.explainsClaimId?.trim();
-    if (parentId !== undefined && parentId !== "" && parentId !== item.claim.id && byId.has(parentId)) {
-      const existing = hypothesesByFindingId.get(parentId);
-      if (existing !== undefined) {
-        existing.push(item);
-      } else {
-        hypothesesByFindingId.set(parentId, [item]);
-      }
-    } else {
-      unparentedHypotheses.push(item);
-    }
-  }
-
-  const hypothesisGroups: HypothesisGroup[] = [];
-  const emittedParentIds = new Set<string>();
-
-  function pushParentGroup(parentId: string) {
-    if (emittedParentIds.has(parentId)) return;
-    const members = hypothesesByFindingId.get(parentId);
-    if (members === undefined || members.length === 0) return;
-    emittedParentIds.add(parentId);
-    const parent = byId.get(parentId);
-    const parentSnippet =
-      parent !== undefined
-        ? truncatePlainText(formatClaimProsePlain(parent, checks, checkFreshness), 96)
-        : parentId;
-    hypothesisGroups.push({
-      key: `explains-${parentId}`,
-      headingId: `v2-hyp-group-${parentId}`,
-      heading: `Explains: ${parentSnippet}`,
-      explainsClaimId: parentId,
-      claims: members,
-    });
-  }
-
-  for (const finding of mainFindings) {
-    pushParentGroup(finding.claim.id);
-  }
-  for (const finding of backgroundFindings) {
-    pushParentGroup(finding.claim.id);
-  }
-  for (const parentId of hypothesesByFindingId.keys()) {
-    pushParentGroup(parentId);
-  }
-
-  const competingMap = new Map<string, EvaluatedClaim[]>();
-  const generalHypotheses: EvaluatedClaim[] = [];
-
-  for (const item of unparentedHypotheses) {
-    const groupId = item.claim.competingGroupId?.trim();
-    if (groupId !== undefined && groupId !== "") {
-      const list = competingMap.get(groupId);
-      if (list !== undefined) {
-        list.push(item);
-      } else {
-        competingMap.set(groupId, [item]);
-      }
-    } else {
-      generalHypotheses.push(item);
-    }
-  }
-
-  for (const [groupId, members] of competingMap.entries()) {
-    if (members.length >= 2) {
-      hypothesisGroups.push({
-        key: `competing-${groupId}`,
-        headingId: `v2-hyp-competing-${groupId}`,
-        heading: "Competing hypotheses",
-        claims: members,
-      });
-    } else {
-      generalHypotheses.push(...members);
-    }
-  }
-
-  if (generalHypotheses.length > 0) {
-    hypothesisGroups.push({
-      key: "general",
-      heading: "General hypotheses",
-      claims: generalHypotheses,
-    });
-  }
-
   return {
     mainFindings,
     backgroundFindings,
     hypothesisClaims,
-    hypothesisGroups,
-    hypothesesByFindingId,
     retiredOtherClaims,
   };
-}
-
-function formatLinkedHypothesesSummary(
-  hypotheses: readonly EvaluatedClaim[],
-  checks: Readonly<Record<string, Check>>,
-  checkFreshness: Readonly<Record<string, CheckFreshness>>,
-): string {
-  const total = hypotheses.length;
-  const counts = new Map<string, number>();
-  const order = [
-    "supported",
-    "rejected",
-    "fragile",
-    "needs data",
-    "untested",
-    "papers disagree",
-    "needs rerun",
-  ] as const;
-
-  for (const hyp of hypotheses) {
-    const tone = resolvePlainOutcomeTone(hyp, checks, checkFreshness);
-    const bucket =
-      tone === "held" || tone === "reported"
-        ? "supported"
-        : tone === "ruled-out"
-          ? "rejected"
-          : tone === "fragile"
-            ? "fragile"
-            : tone === "needs-data"
-              ? "needs data"
-              : tone === "papers-disagree"
-                ? "papers disagree"
-                : tone === "stale"
-                  ? "needs rerun"
-                  : "untested";
-    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
-  }
-
-  const parts: string[] = [];
-  for (const key of order) {
-    const n = counts.get(key) ?? 0;
-    if (n > 0) {
-      parts.push(`${n} ${key}`);
-    }
-  }
-
-  const prefix = `${total} ${total === 1 ? "hypothesis" : "hypotheses"}`;
-  return parts.length > 0 ? `${prefix} · ${parts.join(", ")} →` : `${prefix} →`;
 }
 
 function findPrimaryFigure(
@@ -555,46 +419,6 @@ function findPrimaryFigure(
   return undefined;
 }
 
-function formatHypothesisPrediction(evaluatedClaim: EvaluatedClaim): string | undefined {
-  const preds: string[] = [];
-  for (const link of evaluatedClaim.claim.evidence) {
-    if (link.predicts === undefined) continue;
-    const { metric, low, high } = link.predicts;
-    if (low !== null && high !== null) {
-      preds.push(`${metric} between ${low} and ${high}`);
-    } else if (low !== null) {
-      preds.push(`${metric} ≥ ${low}`);
-    } else if (high !== null) {
-      preds.push(`${metric} ≤ ${high}`);
-    }
-  }
-  if (preds.length > 0) return `Predicts: ${preds.join("; ")}`;
-  if (evaluatedClaim.claim.mechanismColumn !== undefined && evaluatedClaim.claim.mechanismColumn.trim() !== "") {
-    return `Mechanism: ${evaluatedClaim.claim.mechanismColumn.trim()}`;
-  }
-  return undefined;
-}
-
-function formatHypothesisObservedSummary(
-  evaluatedClaim: EvaluatedClaim,
-  checks: Record<string, Check>,
-  checkFreshness: Readonly<Record<string, CheckFreshness>>,
-): string | undefined {
-  const tone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
-  if (tone === "needs-data") {
-    return undefined;
-  }
-  const robustness = formatRobustnessSummary(evaluatedClaim, checks, checkFreshness);
-  if (robustness !== undefined && robustness.tone !== "ok") {
-    return robustness.label;
-  }
-  if (evaluatedClaim.claim.retiredAt !== undefined || evaluatedClaim.primaryStatus !== "untested") {
-    const why = formatClaimWhySentence(evaluatedClaim, checks, checkFreshness).trim();
-    if (why !== "") return why;
-  }
-  return undefined;
-}
-
 function claimHasDataCheck(evaluatedClaim: EvaluatedClaim, checks: Record<string, Check>): boolean {
   return evaluatedClaim.claim.evidence.some((link) => {
     const check = checks[link.checkId];
@@ -609,6 +433,11 @@ interface ClaimRowActionsProps {
   isPinned: boolean;
   isBusy: boolean;
   isPinBusy: boolean;
+  needsDataAction?: {
+    label: string;
+    onClick: () => void;
+    isBusy?: boolean;
+  };
   onChallenge: () => Promise<void>;
   onTest: () => Promise<void>;
   onPinToggle: () => Promise<void>;
@@ -623,6 +452,7 @@ function ClaimRowActions({
   isPinned,
   isBusy,
   isPinBusy,
+  needsDataAction,
   onChallenge,
   onTest,
   onPinToggle,
@@ -633,15 +463,29 @@ function ClaimRowActions({
     !isHypothesis && hasDataCheck && (outcomeTone === "held" || outcomeTone === "fragile");
   return (
     <div className="v2-row-actions" onClick={(event) => event.stopPropagation()}>
+      {isHypothesis && outcomeTone === "needs-data" && needsDataAction !== undefined && (
+        <button
+          type="button"
+          className="v2-row-action-btn v2-row-action-btn--primary-inline"
+          disabled={needsDataAction.isBusy === true || isBusy}
+          onClick={needsDataAction.onClick}
+        >
+          {(needsDataAction.isBusy === true || isBusy) && (
+            <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+          )}
+          {needsDataAction.label}
+        </button>
+      )}
+
       {isHypothesis && outcomeTone === "not-tested" && (
         <button
           type="button"
-          className="v2-row-action-btn"
+          className="v2-row-action-btn v2-row-action-btn--primary-inline"
           disabled={isBusy}
           onClick={() => void onTest()}
         >
           {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
-          Test
+          Run
         </button>
       )}
 
@@ -656,10 +500,9 @@ function ClaimRowActions({
             {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
             Stress-test
           </button>
-          <div className="v2-hover-explain v2-hover-explain--right" role="tooltip">
-            <div className="v2-hover-explain-title">Stress-test</div>
+          <div className="v2-hover-explain v2-hover-explain--right v2-hover-explain--compact" role="tooltip">
             <p className="v2-hover-explain-body">
-              Runs new checks designed to break this finding—testing subgroups, confounders, or controls.
+              Checks whether this finding holds under subgroups, confounders, or controls.
             </p>
           </div>
         </div>
@@ -777,7 +620,7 @@ function AddHypothesisForm({
         onClick={() => void submit(true)}
       >
         {submittingMode === "test" && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
-        Add &amp; test
+        Add &amp; run
       </button>
       <button type="button" className="v2-btn v2-btn--ghost v2-btn--xs" disabled={isBusy} onClick={onClose}>
         Cancel
@@ -883,7 +726,8 @@ interface HypothesisRowProps {
   figureByCheckId: ReadonlyMap<string, V2FigureItem>;
   pendingUpdates: TrackedChange[];
   selectedClaimId?: string;
-  isSplitView?: boolean;
+  allowWebSearch: boolean;
+  isRunningThisRow: boolean;
   isBusy: boolean;
   isPinBusy: boolean;
   resolvingChangeIds: ReadonlySet<string>;
@@ -891,6 +735,7 @@ interface HypothesisRowProps {
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onOpenFigureLightbox?: (checkId: string) => void;
   onOpenSourcesForData?: (claimId?: string) => void;
+  onFindDataOnline?: () => Promise<void>;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
@@ -907,7 +752,8 @@ function HypothesisRow({
   figureByCheckId,
   pendingUpdates,
   selectedClaimId,
-  isSplitView,
+  allowWebSearch,
+  isRunningThisRow,
   isBusy,
   isPinBusy,
   resolvingChangeIds,
@@ -915,6 +761,7 @@ function HypothesisRow({
   onInspectLiveValue,
   onOpenFigureLightbox,
   onOpenSourcesForData,
+  onFindDataOnline,
   onChallengeClaim,
   onTestClaim,
   onPinClaim,
@@ -936,16 +783,26 @@ function HypothesisRow({
   const isPinned = !isRetired && evaluatedClaim.claim.reviewState !== "unreviewed";
   const isSelected = selectedClaimId === claimId;
   const tone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
-  const label = formatPlainOutcomeLabel(evaluatedClaim, checks, checkFreshness);
-  const evidenceSource = formatEvidenceSourceLabel(evaluatedClaim, checks);
   const effectiveNeedsData = tone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
   const primaryFig = findPrimaryFigure(evaluatedClaim, figureByCheckId);
-  const prediction = useMemo(() => formatHypothesisPrediction(evaluatedClaim), [evaluatedClaim]);
-  const observedSummary = useMemo(
-    () => formatHypothesisObservedSummary(evaluatedClaim, checks, checkFreshness),
-    [evaluatedClaim, checks, checkFreshness],
-  );
+  const plannedTestCount = evaluatedClaim.claim.plannedTests?.length ?? 0;
+
+  const needsDataAction =
+    effectiveNeedsData !== undefined
+      ? allowWebSearch && onFindDataOnline !== undefined
+        ? {
+            label: "Find data online",
+            onClick: () => void onFindDataOnline(),
+            isBusy: isBusy || isRunningThisRow,
+          }
+        : onOpenSourcesForData !== undefined
+          ? {
+              label: "Add file",
+              onClick: () => onOpenSourcesForData(claimId),
+            }
+          : undefined
+      : undefined;
 
   async function commitEdit(event: FormEvent) {
     event.preventDefault();
@@ -982,42 +839,31 @@ function HypothesisRow({
   return (
     <article
       id={`v2-claim-${claimId}`}
-      className={isSelected ? "v2-finding-card v2-finding-card--selected" : "v2-finding-card"}
+      className={
+        isSelected
+          ? "v2-finding-card v2-next-test-card v2-finding-card--selected"
+          : "v2-finding-card v2-next-test-card"
+      }
       onClick={() => {
         if (!isEditing && !isDismissOpen) {
           onInspectClaim(claimId);
         }
       }}
     >
-      <div className="v2-finding-head">
-        <div className="v2-finding-badges">
-          <StatusDot tone={tone} label={label} suffix={evidenceSource} />
-          {isPinned && <PinnedIndicator />}
+      {(effectiveNeedsData !== undefined || isPinned || isRunningThisRow) && (
+        <div className="v2-finding-head v2-next-test-head">
+          <div className="v2-finding-badges">
+            {effectiveNeedsData !== undefined && <StatusDot tone="needs-data" label="Needs data" />}
+            {isPinned && <PinnedIndicator />}
+            {isRunningThisRow && (
+              <span className="v2-next-test-running" role="status">
+                <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                <span>Running…</span>
+              </span>
+            )}
+          </div>
         </div>
-
-        {!isRetired && (
-          <ClaimRowActions
-            outcomeTone={tone}
-            isHypothesis={true}
-            hasDataCheck={hasDataCheck}
-            isPinned={isPinned}
-            isBusy={isBusy}
-            isPinBusy={isPinBusy}
-            onChallenge={() => onChallengeClaim(claimId)}
-            onTest={() => onTestClaim(claimId)}
-            onPinToggle={() => onPinClaim(claimId, !isPinned)}
-            onStartEdit={() => {
-              setEditDraft(evaluatedClaim.claim.text);
-              setEditError(undefined);
-              setIsEditing(true);
-            }}
-            onStartDismiss={() => {
-              setDismissReason("");
-              setIsDismissOpen(true);
-            }}
-          />
-        )}
-      </div>
+      )}
 
       {isEditing ? (
         <form
@@ -1055,39 +901,50 @@ function HypothesisRow({
           {editError !== undefined && <p className="v2-inline-error">{editError}</p>}
         </form>
       ) : (
-        <p className="v2-claim-prose">
+        <p className="v2-claim-prose v2-next-test-prose">
           {renderClaimProse(evaluatedClaim, checks, checkFreshness, onInspectLiveValue)}
         </p>
       )}
 
-      {(prediction !== undefined || observedSummary !== undefined) && (
-        <p className="v2-relevance-note">
-          {[prediction, observedSummary].filter((part): part is string => part !== undefined).join(" · ")}
+      {plannedTestCount > 0 && !isEditing && (
+        <p className="v2-hypothesis-planned-count">
+          {plannedTestCount} {plannedTestCount === 1 ? "test" : "tests"} planned
         </p>
       )}
 
       {effectiveNeedsData !== undefined && (
-        <div className="v2-needs-data-callout" role="note" onClick={(event) => event.stopPropagation()}>
-          <HelpCircle size={13} strokeWidth={2.1} aria-hidden="true" />
-          <span className="v2-needs-data-text">
-            <strong>Needs data:</strong> {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
-          </span>
-          {onOpenSourcesForData !== undefined && (
-            <button
-              type="button"
-              className="v2-needs-data-link"
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenSourcesForData(claimId);
-              }}
-            >
-              Add data
-            </button>
-          )}
+        <p className="v2-next-test-gap">
+          {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
+        </p>
+      )}
+
+      {!isRetired && !isEditing && (
+        <div className="v2-next-test-actions">
+          <ClaimRowActions
+            outcomeTone={tone}
+            isHypothesis={true}
+            hasDataCheck={hasDataCheck}
+            isPinned={isPinned}
+            isBusy={isBusy || isRunningThisRow}
+            isPinBusy={isPinBusy}
+            needsDataAction={needsDataAction}
+            onChallenge={() => onChallengeClaim(claimId)}
+            onTest={() => onTestClaim(claimId)}
+            onPinToggle={() => onPinClaim(claimId, !isPinned)}
+            onStartEdit={() => {
+              setEditDraft(evaluatedClaim.claim.text);
+              setEditError(undefined);
+              setIsEditing(true);
+            }}
+            onStartDismiss={() => {
+              setDismissReason("");
+              setIsDismissOpen(true);
+            }}
+          />
         </div>
       )}
 
-      {!isSplitView && primaryFig?.figureUrl !== undefined && (() => {
+      {primaryFig?.figureUrl !== undefined && (() => {
         const figTitle = resolveTextWithLiveValues(primaryFig.checkTitle, checks, { checkFreshness });
         return (
           <button
@@ -1153,10 +1010,8 @@ interface FindingCardProps {
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
   figureByCheckId: ReadonlyMap<string, V2FigureItem>;
-  linkedHypotheses: EvaluatedClaim[];
   pendingUpdates: TrackedChange[];
   selectedClaimId?: string;
-  isSplitView?: boolean;
   busyClaimIds: ReadonlySet<string>;
   pinBusyClaimIds: ReadonlySet<string>;
   resolvingChangeIds: ReadonlySet<string>;
@@ -1178,10 +1033,8 @@ function FindingCard({
   checks,
   checkFreshness,
   figureByCheckId,
-  linkedHypotheses,
   pendingUpdates,
   selectedClaimId,
-  isSplitView,
   busyClaimIds,
   pinBusyClaimIds,
   resolvingChangeIds,
@@ -1213,6 +1066,8 @@ function FindingCard({
   const outcomeTone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
   const outcomeLabel = formatPlainOutcomeLabel(evaluatedClaim, checks, checkFreshness);
   const evidenceSource = formatEvidenceSourceLabel(evaluatedClaim, checks);
+  const testSummary = formatFindingTestSummary(evaluatedClaim, checks);
+  const statusSuffix = testSummary ?? evidenceSource;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
   const effectiveNeedsData =
     outcomeTone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
@@ -1224,13 +1079,6 @@ function FindingCard({
   const plainStaleReasons = useMemo(
     () => formatStaleReasonsPlain(evaluatedClaim.staleReasons, checks),
     [evaluatedClaim.staleReasons, checks],
-  );
-  const linkedHypSummary = useMemo(
-    () =>
-      linkedHypotheses.length > 0
-        ? formatLinkedHypothesesSummary(linkedHypotheses, checks, checkFreshness)
-        : undefined,
-    [linkedHypotheses, checks, checkFreshness],
   );
 
   async function saveEdit(event: FormEvent) {
@@ -1277,7 +1125,7 @@ function FindingCard({
     >
       <div className="v2-finding-head">
         <div className="v2-finding-badges">
-          <StatusDot tone={outcomeTone} label={outcomeLabel} suffix={evidenceSource} />
+          <StatusDot tone={outcomeTone} label={outcomeLabel} suffix={statusSuffix} />
           {isPinned && <PinnedIndicator />}
         </div>
 
@@ -1365,7 +1213,7 @@ function FindingCard({
         </div>
       )}
 
-      {!isSplitView && primaryFigure !== undefined && primaryFigure.figureUrl !== undefined && (() => {
+      {primaryFigure !== undefined && primaryFigure.figureUrl !== undefined && (() => {
         const figTitle = resolveTextWithLiveValues(primaryFigure.checkTitle, checks, { checkFreshness });
         return (
           <figure className="v2-claim-figure" onClick={(event) => event.stopPropagation()}>
@@ -1446,21 +1294,6 @@ function FindingCard({
           onReject={onRejectChange}
         />
       ))}
-
-      {linkedHypSummary !== undefined && (
-        <button
-          type="button"
-          className="v2-finding-hyp-link"
-          onClick={(event) => {
-            event.stopPropagation();
-            document
-              .getElementById(`v2-hyp-group-${claimId}`)
-              ?.scrollIntoView({ behavior: "smooth", block: "start" });
-          }}
-        >
-          {linkedHypSummary}
-        </button>
-      )}
     </article>
   );
 }
@@ -1485,7 +1318,6 @@ interface DirectionGrillCardProps {
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
   allowWebSearch: boolean;
-  onToggleAllowWebSearch: (allowWebSearch: boolean) => Promise<void>;
   onResolveDirectionGrill: (req: Omit<V2ResolveDirectionRequest, "choice">) => Promise<void>;
 }
 
@@ -1496,63 +1328,42 @@ function DirectionGrillCard({
   checks,
   checkFreshness,
   allowWebSearch,
-  onToggleAllowWebSearch,
   onResolveDirectionGrill,
 }: DirectionGrillCardProps) {
   const [selectedByQuestion, setSelectedByQuestion] = useState<Record<string, string>>(() =>
     buildInitialDirectionSelections(directionBrief.questions),
   );
   const [otherTextByQuestion, setOtherTextByQuestion] = useState<Record<string, string>>({});
-  const [resolvingAction, setResolvingAction] = useState<"apply" | "skip">();
+  const [isApplying, setIsApplying] = useState(false);
   const [pickingOptionId, setPickingOptionId] = useState<string>();
-  const [optimisticWebSearch, setOptimisticWebSearch] = useState<boolean>();
-  const [isTogglingWeb, setIsTogglingWeb] = useState(false);
   const [localError, setLocalError] = useState<string>();
-
-  const effectiveAllowWebSearch = optimisticWebSearch ?? allowWebSearch;
 
   // Reset radio selections and custom inputs whenever a new direction brief is generated or project changes.
   useEffect(() => {
     setSelectedByQuestion(buildInitialDirectionSelections(directionBrief.questions));
     setOtherTextByQuestion({});
     setPickingOptionId(undefined);
-    setOptimisticWebSearch(undefined);
     setLocalError(undefined);
   }, [projectId, directionBrief.createdAt]);
 
   const resolveInline = (raw: string): string =>
     resolveTextWithLiveValues(raw, checks, { checkFreshness });
 
-  async function handleToggleWeb(next: boolean) {
-    if (isTogglingWeb || resolvingAction !== undefined) return;
-    setOptimisticWebSearch(next);
-    setIsTogglingWeb(true);
-    setLocalError(undefined);
-    try {
-      await onToggleAllowWebSearch(next);
-    } catch (err) {
-      setLocalError((err as Error).message);
-    } finally {
-      setOptimisticWebSearch(undefined);
-      setIsTogglingWeb(false);
-    }
-  }
-
   async function handlePickQuestionCard(questionId: string, optionId: string) {
-    if (resolvingAction !== undefined) return;
-    setResolvingAction("apply");
+    if (isApplying) return;
+    setIsApplying(true);
     setPickingOptionId(optionId);
     setLocalError(undefined);
     try {
       await onResolveDirectionGrill({
         action: "apply",
         answers: { [questionId]: { optionId } },
-        allowWebSearch: effectiveAllowWebSearch,
+        allowWebSearch,
       });
     } catch (err) {
       setLocalError((err as Error).message);
     } finally {
-      setResolvingAction(undefined);
+      setIsApplying(false);
       setPickingOptionId(undefined);
     }
   }
@@ -1560,25 +1371,25 @@ function DirectionGrillCard({
   async function handleSubmitCustomDirectionQuestion(questionId: string, event: FormEvent) {
     event.preventDefault();
     const trimmed = (otherTextByQuestion[questionId] ?? "").trim();
-    if (trimmed === "" || resolvingAction !== undefined) return;
-    setResolvingAction("apply");
+    if (trimmed === "" || isApplying) return;
+    setIsApplying(true);
     setLocalError(undefined);
     try {
       await onResolveDirectionGrill({
         action: "apply",
         answers: { [questionId]: { otherText: trimmed } },
-        allowWebSearch: effectiveAllowWebSearch,
+        allowWebSearch,
       });
     } catch (err) {
       setLocalError((err as Error).message);
     } finally {
-      setResolvingAction(undefined);
+      setIsApplying(false);
     }
   }
 
   async function handleApply() {
-    if (resolvingAction !== undefined) return;
-    setResolvingAction("apply");
+    if (isApplying) return;
+    setIsApplying(true);
     setLocalError(undefined);
     try {
       const answers: Record<string, DirectionAnswer> = {};
@@ -1594,20 +1405,9 @@ function DirectionGrillCard({
           }
         }
       }
-      await onResolveDirectionGrill({ action: "apply", answers, allowWebSearch: effectiveAllowWebSearch });
+      await onResolveDirectionGrill({ action: "apply", answers, allowWebSearch });
     } finally {
-      setResolvingAction(undefined);
-    }
-  }
-
-  async function handleSkip() {
-    if (resolvingAction !== undefined) return;
-    setResolvingAction("skip");
-    setLocalError(undefined);
-    try {
-      await onResolveDirectionGrill({ action: "skip", allowWebSearch: effectiveAllowWebSearch });
-    } finally {
-      setResolvingAction(undefined);
+      setIsApplying(false);
     }
   }
 
@@ -1619,7 +1419,7 @@ function DirectionGrillCard({
     });
   }
 
-  const isBusy = resolvingAction !== undefined;
+  const isBusy = isApplying;
   const isQuestionSelectionOnly =
     directionBrief.questions.length === 1 &&
     directionBrief.questions[0]!.effect === "sets-question";
@@ -1686,7 +1486,7 @@ function DirectionGrillCard({
               className="v2-btn v2-btn--primary v2-btn--sm"
               disabled={isBusy || customDraft.trim() === ""}
             >
-              {resolvingAction === "apply" && pickingOptionId === undefined && (
+              {isApplying && pickingOptionId === undefined && (
                 <Loader2 size={12} className="v2-spin" aria-hidden="true" />
               )}
               Continue
@@ -1695,33 +1495,6 @@ function DirectionGrillCard({
         </div>
 
         {localError !== undefined && <p className="v2-inline-error">{localError}</p>}
-
-        <div className="v2-direction-footer">
-          <label className="v2-direction-web-toggle">
-            <input
-              type="checkbox"
-              checked={effectiveAllowWebSearch}
-              disabled={isTogglingWeb || isBusy}
-              onChange={(event) => void handleToggleWeb(event.target.checked)}
-            />
-            <Globe size={13} strokeWidth={2} className="v2-muted-icon" aria-hidden="true" />
-            <span>Allow web search — search online if data is missing</span>
-          </label>
-
-          <div className="v2-direction-actions">
-            <button
-              type="button"
-              className="v2-btn v2-btn--secondary"
-              disabled={isBusy}
-              onClick={() => void handleSkip()}
-            >
-              {resolvingAction === "skip" && (
-                <Loader2 size={13} className="v2-spin" aria-hidden="true" />
-              )}
-              Skip &amp; run now
-            </button>
-          </div>
-        </div>
       </section>
     );
   }
@@ -1838,37 +1611,15 @@ function DirectionGrillCard({
 
       {localError !== undefined && <p className="v2-inline-error">{localError}</p>}
 
-      <div className="v2-direction-footer">
-        <label className="v2-direction-web-toggle">
-          <input
-            type="checkbox"
-            checked={effectiveAllowWebSearch}
-            disabled={isTogglingWeb || isBusy}
-            onChange={(event) => void handleToggleWeb(event.target.checked)}
-          />
-          <Globe size={13} strokeWidth={2} className="v2-muted-icon" aria-hidden="true" />
-          <span>Allow web search — search online if data is missing</span>
-        </label>
-
+      <div className="v2-direction-footer v2-direction-footer--end">
         <div className="v2-direction-actions">
-          <button
-            type="button"
-            className="v2-btn v2-btn--secondary"
-            disabled={isBusy}
-            onClick={() => void handleSkip()}
-          >
-            {resolvingAction === "skip" && (
-              <Loader2 size={13} className="v2-spin" aria-hidden="true" />
-            )}
-            Skip &amp; run now
-          </button>
           <button
             type="button"
             className="v2-btn v2-btn--primary"
             disabled={isBusy}
             onClick={() => void handleApply()}
           >
-            {resolvingAction === "apply" ? (
+            {isApplying ? (
               <Loader2 size={13} className="v2-spin" aria-hidden="true" />
             ) : (
               <Play size={13} strokeWidth={2.2} aria-hidden="true" />
@@ -1878,6 +1629,116 @@ function DirectionGrillCard({
         </div>
       </div>
     </section>
+  );
+}
+
+const HYPOTHESES_PREVIEW_LIMIT = 5;
+const RECOMMENDATIONS_PREVIEW_LIMIT = 5;
+
+type NarrowWorkspaceTab = "findings" | "hypotheses" | "recommended";
+
+function isSafeHttpUrl(url: string | undefined): url is string {
+  if (url === undefined) return false;
+  return /^https?:\/\//i.test(url.trim());
+}
+
+interface RecommendationListProps {
+  recommendations: readonly RecommendedSourceRecord[];
+  busyRecIds: ReadonlySet<string>;
+  onAddRecommendation?: (recId: string, analyze: boolean) => Promise<void>;
+  onDismissRecommendation?: (recId: string) => Promise<void>;
+  onMarkRecBusy: (recId: string, busy: boolean) => void;
+}
+
+function RecommendationList({
+  recommendations,
+  busyRecIds,
+  onAddRecommendation,
+  onDismissRecommendation,
+  onMarkRecBusy,
+}: RecommendationListProps) {
+  function runAdd(recId: string, analyze: boolean) {
+    if (onAddRecommendation === undefined) return;
+    onMarkRecBusy(recId, true);
+    void onAddRecommendation(recId, analyze)
+      .catch(() => {})
+      .finally(() => onMarkRecBusy(recId, false));
+  }
+
+  return (
+    <ul className="v2-rec-list">
+      {recommendations.map((rec) => {
+        const isRecBusy = busyRecIds.has(rec.id);
+        const canDirectAdd = rec.directFetchable !== false && onAddRecommendation !== undefined;
+        const safeUrl = isSafeHttpUrl(rec.url) ? rec.url : undefined;
+        const forLabel = rec.forLabel?.trim();
+        return (
+          <li key={rec.id} className="v2-rec-row">
+            <div className="v2-rec-main">
+              <div className="v2-rec-head">
+                <span className="v2-rec-title">{rec.title}</span>
+              </div>
+              <div className="v2-rec-meta">
+                {rec.host !== undefined && <span className="v2-source-host-badge">{rec.host}</span>}
+                {rec.accession !== undefined && (
+                  <span className="v2-source-host-badge">{rec.accession}</span>
+                )}
+                <span className="v2-rec-kind">{rec.kind === "table" ? "Dataset" : "Paper"}</span>
+              </div>
+              {forLabel !== undefined && forLabel !== "" && (
+                <p className="v2-rec-for-label">For: {forLabel}</p>
+              )}
+              {rec.reason.trim() !== "" && <p className="v2-rec-reason">{rec.reason}</p>}
+              {rec.fetchNote !== undefined && <p className="v2-rec-note">{rec.fetchNote}</p>}
+            </div>
+            <div className="v2-rec-actions">
+              {canDirectAdd && (
+                <>
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--secondary v2-btn--xs"
+                    disabled={isRecBusy}
+                    onClick={() => runAdd(rec.id, false)}
+                  >
+                    {isRecBusy ? <Loader2 size={11} className="v2-spin" aria-hidden="true" /> : <Plus size={11} aria-hidden="true" />}
+                    Add
+                  </button>
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--secondary v2-btn--xs"
+                    disabled={isRecBusy}
+                    onClick={() => runAdd(rec.id, true)}
+                  >
+                    Add &amp; analyze
+                  </button>
+                </>
+              )}
+              {safeUrl !== undefined && (
+                <a
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                >
+                  <ExternalLink size={11} aria-hidden="true" />
+                  Open
+                </a>
+              )}
+              {onDismissRecommendation !== undefined && (
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                  disabled={isRecBusy}
+                  onClick={() => void onDismissRecommendation(rec.id)}
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -1891,17 +1752,21 @@ export function DraftDocument({
   directionBrief,
   allowWebSearch,
   answerSummary,
+  questionSuggestion,
+  previousQuestion,
+  recommendedSources = [],
   selectedClaimId,
-  detailPane,
   onUpdateMeta,
   onSelectQuestion,
+  onResolveQuestionSuggestion,
   onToggleAllowWebSearch,
   onStartDirectionGrill,
   onResolveDirectionGrill,
   onAddSources,
   onOpenSourcesForData,
-  onSearchPapers,
-  onStartIntake,
+  onRecommendSources,
+  onAddRecommendation,
+  onDismissRecommendation,
   onEditClaim,
   onPinClaim,
   onDismissClaim,
@@ -1911,6 +1776,7 @@ export function DraftDocument({
   onInspectLiveValue,
   onChallengeClaim,
   onTestClaim,
+  onTestAllNextTests,
   onSearchForClaim,
   onOpenFigureLightbox,
   onStopRuns,
@@ -1924,15 +1790,19 @@ export function DraftDocument({
   const [savingMeta, setSavingMeta] = useState(false);
   const [metaError, setMetaError] = useState<string>();
 
-  const isSplitView = detailPane !== undefined;
   const [resolvingChangeIds, setResolvingChangeIds] = useState<ReadonlySet<string>>(() => new Set());
   const [busyClaimIds, setBusyClaimIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pinBusyClaimIds, setPinBusyClaimIds] = useState<ReadonlySet<string>>(() => new Set());
   const [isStartingDirection, setIsStartingDirection] = useState(false);
-  const [isSkippingDirectionProgress, setIsSkippingDirectionProgress] = useState(false);
-  const [isSearchingPapers, setIsSearchingPapers] = useState(false);
+  const [isRefreshingRecs, setIsRefreshingRecs] = useState(false);
+  const [isTogglingWeb, setIsTogglingWeb] = useState(false);
+  const [isTestingAll, setIsTestingAll] = useState(false);
+  const [busyRecIds, setBusyRecIds] = useState<ReadonlySet<string>>(() => new Set());
   const [isAddingTopHypothesis, setIsAddingTopHypothesis] = useState(false);
-  const [addingForGroupKey, setAddingForGroupKey] = useState<string>();
+  const [showAllHypotheses, setShowAllHypotheses] = useState(false);
+  const [showAllRecommendations, setShowAllRecommendations] = useState(false);
+  const [isResolvingQuestionSuggestion, setIsResolvingQuestionSuggestion] = useState(false);
+  const [narrowTab, setNarrowTab] = useState<NarrowWorkspaceTab>("findings");
 
   const figureByCheckId = useMemo(() => {
     const map = new Map<string, V2FigureItem>();
@@ -1956,8 +1826,6 @@ export function DraftDocument({
     mainFindings,
     backgroundFindings,
     hypothesisClaims,
-    hypothesisGroups,
-    hypothesesByFindingId,
     retiredOtherClaims,
   } = useMemo(
     () => partitionDocumentClaims(evaluated.claims, project.checks, evaluated.checkFreshness),
@@ -2004,6 +1872,30 @@ export function DraftDocument({
       }),
     [project.question, project.checks, evaluated.checkFreshness],
   );
+
+  const resolvedQuestionSuggestionText = useMemo(() => {
+    const raw = questionSuggestion?.text?.trim();
+    if (raw === undefined || raw === "") return undefined;
+    return resolveTextWithLiveValues(raw, project.checks, {
+      checkFreshness: evaluated.checkFreshness,
+    }).trim();
+  }, [questionSuggestion?.text, project.checks, evaluated.checkFreshness]);
+
+  const resolvedQuestionSuggestionRationale = useMemo(() => {
+    const raw = questionSuggestion?.rationale?.trim();
+    if (raw === undefined || raw === "") return undefined;
+    return resolveTextWithLiveValues(raw, project.checks, {
+      checkFreshness: evaluated.checkFreshness,
+    }).trim();
+  }, [questionSuggestion?.rationale, project.checks, evaluated.checkFreshness]);
+
+  const resolvedPreviousQuestion = useMemo(() => {
+    const raw = previousQuestion?.trim();
+    if (raw === undefined || raw === "") return undefined;
+    return resolveTextWithLiveValues(raw, project.checks, {
+      checkFreshness: evaluated.checkFreshness,
+    }).trim();
+  }, [previousQuestion, project.checks, evaluated.checkFreshness]);
 
   const clickableSuggestedQuestions = useMemo(
     () =>
@@ -2078,6 +1970,19 @@ export function DraftDocument({
     }
   }
 
+  async function handleQuestionSuggestionAction(action: V2QuestionSuggestionRequest["action"]) {
+    if (onResolveQuestionSuggestion === undefined || isResolvingQuestionSuggestion) return;
+    setIsResolvingQuestionSuggestion(true);
+    setMetaError(undefined);
+    try {
+      await onResolveQuestionSuggestion(action);
+    } catch (err) {
+      setMetaError((err as Error).message);
+    } finally {
+      setIsResolvingQuestionSuggestion(false);
+    }
+  }
+
   async function handleChooseSuggestedQuestion(question: string) {
     const trimmed = question.trim();
     if (trimmed === "" || selectingQuestion !== undefined) return;
@@ -2145,12 +2050,47 @@ export function DraftDocument({
     }
   }
 
+  const isSearchRunActive = useMemo(
+    () => activeRuns.some((run) => run.kind === "search"),
+    [activeRuns],
+  );
+
+  const runningClaimIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of activeRuns) {
+      if (run.claimId !== undefined) ids.add(run.claimId);
+    }
+    return ids;
+  }, [activeRuns]);
+
   const hasAnyContent =
     mainFindings.length > 0 ||
     hypothesisClaims.length > 0 ||
     backgroundFindings.length > 0 ||
     retiredOtherClaims.length > 0 ||
     legacyAddClaimChanges.length > 0;
+
+  function markRecBusy(recId: string, busy: boolean) {
+    setBusyRecIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(recId);
+      else next.delete(recId);
+      return next;
+    });
+  }
+
+  async function handleEnableWebSearch() {
+    if (isTogglingWeb) return;
+    setIsTogglingWeb(true);
+    setMetaError(undefined);
+    try {
+      await onToggleAllowWebSearch(true);
+    } catch (err) {
+      setMetaError((err as Error).message);
+    } finally {
+      setIsTogglingWeb(false);
+    }
+  }
 
   function renderRetiredCard(retired: EvaluatedClaim) {
     const retiredTone = resolvePlainOutcomeTone(
@@ -2206,15 +2146,7 @@ export function DraftDocument({
   }
 
   return (
-    <div
-      className={
-        isSplitView
-          ? "v2-draft-page v2-draft-page--board v2-draft-page--split"
-          : hasAnyContent
-            ? "v2-draft-page v2-draft-page--board"
-            : "v2-draft-page"
-      }
-    >
+    <div className={hasAnyContent ? "v2-draft-page v2-draft-page--with-rail" : "v2-draft-page"}>
       <header className="v2-doc-header">
         {showBlankQuestionPicker ? (
           <section className="v2-suggested-questions-block" aria-label="Choose a question">
@@ -2269,7 +2201,22 @@ export function DraftDocument({
           </section>
         ) : (showDirectionCard || showDirectionProgress) && project.question.trim() === "" ? null : (
           <div className="v2-doc-question-block">
-            <span className="v2-doc-kicker">Question</span>
+            <div className="v2-doc-question-kicker-row">
+              <span className="v2-doc-kicker">Question</span>
+              {resolvedQuestionSuggestionText === undefined &&
+                resolvedPreviousQuestion !== undefined &&
+                onResolveQuestionSuggestion !== undefined && (
+                  <button
+                    type="button"
+                    className="v2-question-revert-btn"
+                    disabled={isRunning || isResolvingQuestionSuggestion}
+                    title={`Revert to: ${resolvedPreviousQuestion}`}
+                    onClick={() => void handleQuestionSuggestionAction("revert")}
+                  >
+                    Revert question
+                  </button>
+                )}
+            </div>
             {editingQuestion && !isRunning ? (
               <form
                 className="v2-inline-edit-form"
@@ -2328,6 +2275,38 @@ export function DraftDocument({
                 <Pencil size={14} strokeWidth={1.9} className="v2-edit-hint-icon" aria-hidden="true" />
               </button>
             )}
+            {resolvedQuestionSuggestionText !== undefined &&
+              !editingQuestion &&
+              directionRun === undefined &&
+              onResolveQuestionSuggestion !== undefined && (
+                <div className="v2-question-suggestion-line" role="note">
+                  <span
+                    className="v2-question-suggestion-text"
+                    title={resolvedQuestionSuggestionRationale}
+                  >
+                    <span className="v2-question-suggestion-label">Suggested:</span>{" "}
+                    {resolvedQuestionSuggestionText}
+                  </span>
+                  <span className="v2-question-suggestion-actions">
+                    <button
+                      type="button"
+                      className="v2-question-suggestion-action v2-question-suggestion-action--apply"
+                      disabled={isRunning || isResolvingQuestionSuggestion}
+                      onClick={() => void handleQuestionSuggestionAction("apply")}
+                    >
+                      Apply
+                    </button>
+                    <button
+                      type="button"
+                      className="v2-question-suggestion-action"
+                      disabled={isResolvingQuestionSuggestion}
+                      onClick={() => void handleQuestionSuggestionAction("dismiss")}
+                    >
+                      Dismiss
+                    </button>
+                  </span>
+                </div>
+              )}
           </div>
         )}
 
@@ -2349,26 +2328,8 @@ export function DraftDocument({
               <h2 className="v2-intake-title">Scanning your files to align direction…</h2>
               <p className="v2-intake-subtitle">{resolvedDirectionProgressSubtitle}</p>
             </div>
-            <div className="v2-progress-row-actions">
-              {project.question.trim() !== "" && (
-                <button
-                  type="button"
-                  className="v2-btn v2-btn--secondary v2-btn--sm"
-                  disabled={isSkippingDirectionProgress}
-                  onClick={() => {
-                    setIsSkippingDirectionProgress(true);
-                    void onResolveDirectionGrill({ action: "skip" }).finally(() =>
-                      setIsSkippingDirectionProgress(false),
-                    );
-                  }}
-                >
-                  {isSkippingDirectionProgress && (
-                    <Loader2 size={12} className="v2-spin" aria-hidden="true" />
-                  )}
-                  Skip &amp; run now
-                </button>
-              )}
-              {onStopRuns !== undefined && (
+            {onStopRuns !== undefined && (
+              <div className="v2-progress-row-actions">
                 <button
                   type="button"
                   className="v2-btn v2-btn--ghost v2-btn--xs v2-status-stop-btn"
@@ -2377,8 +2338,8 @@ export function DraftDocument({
                   <Square size={10} fill="currentColor" aria-hidden="true" />
                   Stop
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -2391,14 +2352,56 @@ export function DraftDocument({
           checks={project.checks}
           checkFreshness={evaluated.checkFreshness}
           allowWebSearch={allowWebSearch}
-          onToggleAllowWebSearch={onToggleAllowWebSearch}
           onResolveDirectionGrill={onResolveDirectionGrill}
         />
       )}
 
       {!hasAnyContent && !showBlankQuestionPicker && !showDirectionProgress && !showDirectionCard && (
         <section className="v2-draft-empty" aria-label="Getting started">
-          {activeRuns.length > 0 ? (
+          {sources.length === 0 && isSearchRunActive ? (
+            <div className="v2-empty-box v2-empty-box--searching">
+              <div className="v2-intake-progress-card">
+                <Loader2 size={16} className="v2-spin v2-accent-icon" aria-hidden="true" />
+                <div className="v2-direction-progress-copy">
+                  <h2 className="v2-intake-title">Searching for related papers &amp; data…</h2>
+                  <p className="v2-intake-subtitle">
+                    Looking online using only your question — drop your own files anytime.
+                  </p>
+                </div>
+                <div className="v2-progress-row-actions">
+                  <button type="button" className="v2-btn v2-btn--secondary v2-btn--xs" onClick={onAddSources}>
+                    <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
+                    Add from my files
+                  </button>
+                  {onStopRuns !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-btn v2-btn--ghost v2-btn--xs v2-status-stop-btn"
+                      onClick={onStopRuns}
+                    >
+                      <Square size={10} fill="currentColor" aria-hidden="true" />
+                      Stop
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {recommendedSources.length > 0 && (
+                <div className="v2-recommendations-block v2-recommendations-block--pre">
+                  <h3 className="v2-doc-kicker">
+                    Recommended papers &amp; data ({recommendedSources.length})
+                  </h3>
+                  <RecommendationList
+                    recommendations={recommendedSources}
+                    busyRecIds={busyRecIds}
+                    onAddRecommendation={onAddRecommendation}
+                    onDismissRecommendation={onDismissRecommendation}
+                    onMarkRecBusy={markRecBusy}
+                  />
+                </div>
+              )}
+            </div>
+          ) : activeRuns.length > 0 ? (
             hasParallelWorkers ? null : (
               <div className="v2-intake-progress-card">
                 <Loader2 size={16} className="v2-spin v2-accent-icon" aria-hidden="true" />
@@ -2440,8 +2443,10 @@ export function DraftDocument({
               <h2 className="v2-empty-title">Your project is ready</h2>
               <p className="v2-empty-subtitle">
                 {sources.length > 0
-                  ? "Analyze your files to extract findings and testable hypotheses, or ask a question below."
-                  : "Drop papers and data files anywhere here, search for papers online, or ask a question below."}
+                  ? "Run local analysis on your files to extract findings and test your question."
+                  : allowWebSearch
+                    ? "Drop papers and data files anywhere here, or add from recommended sources below."
+                    : "Drop papers and data files anywhere here, or turn on Web search to find related papers and datasets."}
               </p>
               <div className="v2-empty-actions">
                 {sources.length > 0 ? (
@@ -2464,33 +2469,57 @@ export function DraftDocument({
                       <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
                       Add from my files
                     </button>
-                    <button
-                      type="button"
-                      className="v2-btn v2-btn--secondary"
-                      disabled={isSearchingPapers}
-                      onClick={() => {
-                        setIsSearchingPapers(true);
-                        void onSearchPapers().finally(() => setIsSearchingPapers(false));
-                      }}
-                    >
-                      {isSearchingPapers ? (
-                        <Loader2 size={14} className="v2-spin" aria-hidden="true" />
-                      ) : (
-                        <Search size={14} strokeWidth={2} aria-hidden="true" />
-                      )}
-                      Search online
-                    </button>
+                    {!allowWebSearch && (
+                      <button
+                        type="button"
+                        className="v2-btn v2-btn--secondary"
+                        disabled={isTogglingWeb}
+                        onClick={() => void handleEnableWebSearch()}
+                      >
+                        {isTogglingWeb ? (
+                          <Loader2 size={14} className="v2-spin" aria-hidden="true" />
+                        ) : (
+                          <Globe size={14} strokeWidth={2} aria-hidden="true" />
+                        )}
+                        Turn on Web search
+                      </button>
+                    )}
                   </>
                 )}
               </div>
+
+              {recommendedSources.length > 0 && (
+                <div className="v2-recommendations-block v2-recommendations-block--pre">
+                  <h3 className="v2-doc-kicker">
+                    Recommended papers &amp; data ({recommendedSources.length})
+                  </h3>
+                  <RecommendationList
+                    recommendations={recommendedSources}
+                    busyRecIds={busyRecIds}
+                    onAddRecommendation={onAddRecommendation}
+                    onDismissRecommendation={onDismissRecommendation}
+                    onMarkRecBusy={markRecBusy}
+                  />
+                </div>
+              )}
             </div>
           )}
         </section>
       )}
 
       {hasAnyContent && (() => {
+        const runnableHypotheses = hypothesisClaims.filter(
+          (item) => resolvePlainOutcomeTone(item, project.checks, evaluated.checkFreshness) === "not-tested",
+        );
+        const visibleHypotheses = showAllHypotheses
+          ? hypothesisClaims
+          : hypothesisClaims.slice(0, HYPOTHESES_PREVIEW_LIMIT);
+        const visibleRecommendations = showAllRecommendations
+          ? recommendedSources
+          : recommendedSources.slice(0, RECOMMENDATIONS_PREVIEW_LIMIT);
+
         const findingsColumn = (
-          <>
+          <div className="v2-findings-main-col">
             {mainFindings.length > 0 && (
               <section className="v2-findings-section v2-findings-stream" aria-label="Findings">
                 <div className="v2-section-heading-row">
@@ -2503,10 +2532,8 @@ export function DraftDocument({
                     checks={project.checks}
                     checkFreshness={evaluated.checkFreshness}
                     figureByCheckId={figureByCheckId}
-                    linkedHypotheses={hypothesesByFindingId.get(claim.claim.id) ?? []}
                     pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
                     selectedClaimId={selectedClaimId}
-                    isSplitView={isSplitView}
                     busyClaimIds={busyClaimIds}
                     pinBusyClaimIds={pinBusyClaimIds}
                     resolvingChangeIds={resolvingChangeIds}
@@ -2539,10 +2566,8 @@ export function DraftDocument({
                       checks={project.checks}
                       checkFreshness={evaluated.checkFreshness}
                       figureByCheckId={figureByCheckId}
-                      linkedHypotheses={hypothesesByFindingId.get(claim.claim.id) ?? []}
                       pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
                       selectedClaimId={selectedClaimId}
-                      isSplitView={isSplitView}
                       busyClaimIds={busyClaimIds}
                       pinBusyClaimIds={pinBusyClaimIds}
                       resolvingChangeIds={resolvingChangeIds}
@@ -2639,66 +2664,63 @@ export function DraftDocument({
                 </div>
               </section>
             )}
-          </>
+          </div>
         );
 
-        const hypothesesColumn = (
-          <section className="v2-hypotheses-top-section" aria-label="Hypotheses">
+        const hypothesesSection = (
+          <section className="v2-rail-section v2-hypotheses-rail-section" aria-label="Hypotheses">
             <div className="v2-section-heading-row">
-              <h2 className="v2-section-title">Hypotheses</h2>
-              <button
-                type="button"
-                className="v2-row-action-btn"
-                onClick={() => setIsAddingTopHypothesis((open) => !open)}
-              >
-                + Add hypothesis
-              </button>
+              <div className="v2-section-title-row">
+                <h2 className="v2-section-title">Hypotheses</h2>
+                {hypothesisClaims.length > 0 && (
+                  <span className="v2-count-pill">{hypothesisClaims.length}</span>
+                )}
+              </div>
+              <div className="v2-section-heading-actions">
+                {runnableHypotheses.length >= 2 && onTestAllNextTests !== undefined && !isRunning && (
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--secondary v2-btn--xs"
+                    disabled={isTestingAll}
+                    onClick={() => {
+                      setIsTestingAll(true);
+                      void onTestAllNextTests().finally(() => setIsTestingAll(false));
+                    }}
+                  >
+                    {isTestingAll ? (
+                      <Loader2 size={12} className="v2-spin" aria-hidden="true" />
+                    ) : (
+                      <Play size={11} strokeWidth={2.2} aria-hidden="true" />
+                    )}
+                    Run all ({runnableHypotheses.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="v2-row-action-btn"
+                  onClick={() => setIsAddingTopHypothesis((open) => !open)}
+                >
+                  + Add hypothesis
+                </button>
+              </div>
             </div>
 
             {isAddingTopHypothesis && (
               <AddHypothesisForm
-                placeholder="Propose a hypothesis to test…"
+                placeholder="Propose a hypothesis…"
                 onAddHypothesis={onAddHypothesis}
                 onClose={() => setIsAddingTopHypothesis(false)}
               />
             )}
 
-            {hypothesisGroups.length === 0 && !isAddingTopHypothesis && (
-              <p className="v2-section-hint">
-                No hypotheses yet. Add a proposed explanation to test against your data.
-              </p>
-            )}
-
-            {hypothesisGroups.map((group) => (
-              <div key={group.key} className="v2-hypothesis-group">
-                <div className="v2-section-heading-row">
-                  <h3 id={group.headingId} className="v2-hypothesis-group-title">
-                    {group.heading}
-                  </h3>
-                  {group.explainsClaimId !== undefined && (
-                    <button
-                      type="button"
-                      className="v2-row-action-btn"
-                      onClick={() =>
-                        setAddingForGroupKey((prev) => (prev === group.key ? undefined : group.key))
-                      }
-                    >
-                      + Add hypothesis
-                    </button>
-                  )}
-                </div>
-
-                {addingForGroupKey === group.key && group.explainsClaimId !== undefined && (
-                  <AddHypothesisForm
-                    placeholder="What else could explain this finding?"
-                    explainsClaimId={group.explainsClaimId}
-                    onAddHypothesis={onAddHypothesis}
-                    onClose={() => setAddingForGroupKey(undefined)}
-                  />
-                )}
-
-                <div className="v2-findings-stream">
-                  {group.claims.map((hyp) => (
+            {hypothesisClaims.length === 0 ? (
+              !isAddingTopHypothesis && (
+                <p className="v2-rail-empty-note">No open hypotheses.</p>
+              )
+            ) : (
+              <>
+                <div className="v2-findings-stream v2-rail-list">
+                  {visibleHypotheses.map((hyp) => (
                     <HypothesisRow
                       key={hyp.claim.id}
                       evaluatedClaim={hyp}
@@ -2707,7 +2729,8 @@ export function DraftDocument({
                       figureByCheckId={figureByCheckId}
                       pendingUpdates={pendingByClaimId.get(hyp.claim.id) ?? []}
                       selectedClaimId={selectedClaimId}
-                      isSplitView={isSplitView}
+                      allowWebSearch={allowWebSearch}
+                      isRunningThisRow={runningClaimIds.has(hyp.claim.id)}
                       isBusy={busyClaimIds.has(hyp.claim.id)}
                       isPinBusy={pinBusyClaimIds.has(hyp.claim.id)}
                       resolvingChangeIds={resolvingChangeIds}
@@ -2715,6 +2738,9 @@ export function DraftDocument({
                       onInspectLiveValue={onInspectLiveValue}
                       onOpenFigureLightbox={onOpenFigureLightbox}
                       onOpenSourcesForData={onOpenSourcesForData}
+                      onFindDataOnline={() =>
+                        runBusyClaimAction(hyp.claim.id, () => onSearchForClaim(hyp.claim.id, "data"))
+                      }
                       onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
                       onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
                       onPinClaim={handlePin}
@@ -2725,28 +2751,154 @@ export function DraftDocument({
                     />
                   ))}
                 </div>
-              </div>
-            ))}
+
+                {hypothesisClaims.length > HYPOTHESES_PREVIEW_LIMIT && (
+                  <button
+                    type="button"
+                    className="v2-row-action-btn v2-rail-show-all-btn"
+                    onClick={() => setShowAllHypotheses((expanded) => !expanded)}
+                  >
+                    {showAllHypotheses ? "Show fewer" : `Show all (${hypothesisClaims.length})`}
+                  </button>
+                )}
+              </>
+            )}
           </section>
         );
 
-        if (detailPane !== undefined) {
-          return (
-            <div className="v2-split-layout">
-              <div className="v2-split-master">
-                {findingsColumn}
-                {hypothesesColumn}
+        const recommendationsSection = (
+          <section className="v2-rail-section v2-recommendations-section" aria-label="Recommended papers & data">
+            <div className="v2-section-heading-row">
+              <div className="v2-section-title-row">
+                <h2 className="v2-section-title">Recommended papers &amp; data</h2>
+                {recommendedSources.length > 0 && (
+                  <span className="v2-count-pill">{recommendedSources.length}</span>
+                )}
               </div>
-              <div className="v2-split-detail">{detailPane}</div>
+              {allowWebSearch && onRecommendSources !== undefined && (
+                <button
+                  type="button"
+                  className="v2-icon-btn v2-icon-btn--sm"
+                  disabled={isRefreshingRecs || isSearchRunActive}
+                  aria-label="Refresh recommendations"
+                  title="Refresh recommendations (uses only your question and open gaps)"
+                  onClick={() => {
+                    setIsRefreshingRecs(true);
+                    void onRecommendSources()
+                      .catch(() => {})
+                      .finally(() => setIsRefreshingRecs(false));
+                  }}
+                >
+                  <RefreshCw
+                    size={13}
+                    strokeWidth={2}
+                    className={isRefreshingRecs || isSearchRunActive ? "v2-spin" : undefined}
+                    aria-hidden="true"
+                  />
+                </button>
+              )}
             </div>
-          );
-        }
+
+            {isSearchRunActive && (
+              <div className="v2-rail-progress-note" role="status">
+                <Loader2 size={12} className="v2-spin v2-accent-icon" aria-hidden="true" />
+                <span>Searching for related papers &amp; data…</span>
+              </div>
+            )}
+
+            {recommendedSources.length > 0 ? (
+              <>
+                <RecommendationList
+                  recommendations={visibleRecommendations}
+                  busyRecIds={busyRecIds}
+                  onAddRecommendation={onAddRecommendation}
+                  onDismissRecommendation={onDismissRecommendation}
+                  onMarkRecBusy={markRecBusy}
+                />
+                {recommendedSources.length > RECOMMENDATIONS_PREVIEW_LIMIT && (
+                  <button
+                    type="button"
+                    className="v2-row-action-btn v2-rail-show-all-btn"
+                    onClick={() => setShowAllRecommendations((expanded) => !expanded)}
+                  >
+                    {showAllRecommendations
+                      ? "Show fewer"
+                      : `Show all (${recommendedSources.length})`}
+                  </button>
+                )}
+              </>
+            ) : !allowWebSearch ? (
+              <p className="v2-rail-empty-note">
+                Web search is off.{" "}
+                <button
+                  type="button"
+                  className="v2-inline-link-btn"
+                  disabled={isTogglingWeb}
+                  onClick={() => void handleEnableWebSearch()}
+                >
+                  Turn on
+                </button>
+              </p>
+            ) : isRunning && !isSearchRunActive ? (
+              <p className="v2-rail-empty-note">Updates automatically when this run finishes</p>
+            ) : !isSearchRunActive ? (
+              <p className="v2-rail-empty-note">No recommendations yet.</p>
+            ) : null}
+          </section>
+        );
 
         return (
-          <div className="v2-two-col-board">
-            <div className="v2-board-col-findings">{findingsColumn}</div>
-            <div className="v2-board-col-hypotheses">{hypothesesColumn}</div>
-          </div>
+          <>
+            <div className="v2-narrow-rail-tabs" role="tablist" aria-label="Workspace sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={narrowTab === "findings"}
+                className={
+                  narrowTab === "findings"
+                    ? "v2-narrow-tab-btn v2-narrow-tab-btn--active"
+                    : "v2-narrow-tab-btn"
+                }
+                onClick={() => setNarrowTab("findings")}
+              >
+                Findings ({mainFindings.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={narrowTab === "hypotheses"}
+                className={
+                  narrowTab === "hypotheses"
+                    ? "v2-narrow-tab-btn v2-narrow-tab-btn--active"
+                    : "v2-narrow-tab-btn"
+                }
+                onClick={() => setNarrowTab("hypotheses")}
+              >
+                Hypotheses ({hypothesisClaims.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={narrowTab === "recommended"}
+                className={
+                  narrowTab === "recommended"
+                    ? "v2-narrow-tab-btn v2-narrow-tab-btn--active"
+                    : "v2-narrow-tab-btn"
+                }
+                onClick={() => setNarrowTab("recommended")}
+              >
+                Recommended ({recommendedSources.length})
+              </button>
+            </div>
+
+            <div className="v2-findings-rail-layout" data-narrow-tab={narrowTab}>
+              {findingsColumn}
+              <aside className="v2-workspace-rail" aria-label="Hypotheses and recommendations">
+                {hypothesesSection}
+                {recommendationsSection}
+              </aside>
+            </div>
+          </>
         );
       })()}
     </div>

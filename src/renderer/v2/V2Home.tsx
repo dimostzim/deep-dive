@@ -2,6 +2,7 @@ import {
   ChevronRight,
   FileText,
   FileUp,
+  Globe,
   Loader2,
   Sparkles,
   Trash2,
@@ -66,6 +67,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
   const [title, setTitle] = useState("");
   const [question, setQuestion] = useState("");
   const [sourcePaths, setSourcePaths] = useState<string[]>([]);
+  const [allowWebSearch, setAllowWebSearch] = useState(true);
   const [isDragOver, setIsDragOver] = useState(false);
   const [formError, setFormError] = useState<string>();
   const [isCreating, setIsCreating] = useState(false);
@@ -129,11 +131,14 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
   const isChoiceReady =
     selectedChoice !== undefined && setup.reports !== undefined && selectedChoiceProblem === undefined;
 
+  const needsReadyModel =
+    sourcePaths.length > 0 || (question.trim() !== "" && allowWebSearch);
+
   const canCreate =
     !isCreating &&
     !setup.isSetupActive &&
     title.trim() !== "" &&
-    (sourcePaths.length === 0 || isChoiceReady);
+    (!needsReadyModel || isChoiceReady);
 
   function addPaths(paths: string[], refusal: string | undefined) {
     if (paths.length > 0) {
@@ -184,6 +189,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
         ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
         ...(selectedChoice !== undefined ? { choice: selectedChoice } : {}),
         startIntake: sourcePaths.length > 0,
+        allowWebSearch,
       });
       if (!isMountedRef.current) return;
       onOpenProject({
@@ -309,8 +315,22 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
               }}
               problemLead="Cannot start investigation"
             />
-            {sourcePaths.length > 0 && !isChoiceReady && (
-              <span className="v2-create-hint">Select a ready model to analyze attached sources.</span>
+            <button
+              type="button"
+              className={allowWebSearch ? "v2-web-pill v2-web-pill--on" : "v2-web-pill"}
+              aria-pressed={allowWebSearch}
+              title={allowWebSearch ? "Web search on" : "Web search off"}
+              onClick={() => setAllowWebSearch((on) => !on)}
+            >
+              <Globe size={13} strokeWidth={2} aria-hidden="true" />
+              <span>Web</span>
+            </button>
+            {needsReadyModel && !isChoiceReady && (
+              <span className="v2-create-hint">
+                {sourcePaths.length > 0
+                  ? "Select a ready model to analyze attached sources."
+                  : "Select a ready model to find related papers and data online."}
+              </span>
             )}
           </div>
 

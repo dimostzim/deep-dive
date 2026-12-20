@@ -624,6 +624,7 @@ export type PlainOutcomeTone =
   | "papers-disagree"
   | "reported"
   | "stale"
+  | "inconclusive"
   | "not-tested";
 
 const PLAIN_OUTCOME_LABELS: Record<PlainOutcomeTone, string> = {
@@ -635,6 +636,7 @@ const PLAIN_OUTCOME_LABELS: Record<PlainOutcomeTone, string> = {
   "papers-disagree": "Papers disagree",
   reported: "Supported",
   stale: "Needs rerun",
+  inconclusive: "Inconclusive",
   "not-tested": "Untested",
 };
 
@@ -802,6 +804,9 @@ export function resolvePlainOutcomeTone(
   if (getEffectiveNeedsData(evaluated, checks) !== undefined) {
     return "needs-data";
   }
+  if (evaluated.hasInconclusiveData === true) {
+    return "inconclusive";
+  }
   return "not-tested";
 }
 
@@ -817,6 +822,7 @@ export function formatEvidenceSourceLabel(
   const seenCheckIds = new Set<string>();
   const paperFiles = new Set<string>();
   let dataCheckCount = 0;
+  let contextDataCheckCount = 0;
 
   for (const link of evaluated.claim.evidence) {
     if (seenCheckIds.has(link.checkId) || !Object.hasOwn(checks, link.checkId)) continue;
@@ -825,9 +831,14 @@ export function formatEvidenceSourceLabel(
     if (check === undefined) continue;
     if (check.kind === "passage") {
       paperFiles.add((check.passage?.sourceFile ?? check.declaredInputs[0] ?? check.id).toLowerCase());
-    } else if (link.role !== "break-it" && link.role !== "context") {
+    } else if (link.role === "context") {
+      contextDataCheckCount += 1;
+    } else if (link.role !== "break-it") {
       dataCheckCount += 1;
     }
+  }
+  if (dataCheckCount === 0 && contextDataCheckCount > 0) {
+    dataCheckCount = contextDataCheckCount;
   }
 
   const paperCount = paperFiles.size;
@@ -1127,10 +1138,13 @@ export function formatClaimWhySentence(
       if (effectiveNeedsData !== undefined) {
         return `Cannot be decided with these files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
       }
+      if (evaluated.hasInconclusiveData === true) {
+        return "Checked against your data; result was inconclusive.";
+      }
       if (evaluated.claim.refinedFrom !== undefined) {
         return "Narrowed follow-up; needs independent data before it counts as supported.";
       }
-      return "Proposed hypothesis; not yet tested against the data.";
+      return "Proposed test; not yet run against the data.";
   }
 }
 

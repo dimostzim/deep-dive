@@ -320,12 +320,9 @@ with sync_playwright() as p:
     q1_other.fill("Analyze SiteA and SiteB separately from SiteC")
     assert q1_radios.nth(0).get_attribute("aria-checked") == "false"
 
-    # Toggle fixed "Allow web search" checkbox in card footer.
-    web_checkbox = card.get_by_label("Allow web search")
-    assert web_checkbox.is_visible()
-    assert web_checkbox.is_checked() is False
-    web_checkbox.check()
-    page.wait_for_function("() => document.querySelector('.v2-direction-web-toggle input')?.checked === true", timeout=5000)
+    # Direction card must NOT show a misleading Allow web search checkbox or Skip & run now button.
+    assert card.get_by_label("Allow web search").count() == 0
+    assert card.get_by_role("button", name="Skip & run now").count() == 0
 
     # Submit via Start investigation -> calls POST /direction/resolve, applies Focus chips, transitions cleanly.
     resolve_requests = []
@@ -365,29 +362,28 @@ with sync_playwright() as p:
     page.locator(".v2-doc-question", has_text="Does baseline value differ across sites?").wait_for(timeout=10000)
     assert_clean_ui(page, "blank-direction-post-apply")
 
-    # 3. Open empty project with sources (no brief yet) -> verify single Continue analysis button.
+    # 3. Open empty project with sources (no brief yet) -> verify Continue analysis + NO vague Find papers & datasets online + NO duplicate bottom prompt bar.
     page.get_by_role("button", name="Back to projects").click()
     page.get_by_role("heading", name="New project", exact=True).wait_for()
     page.locator(".v2-project-row-main", has_text=reopen_title).click()
     empty_box = page.locator(".v2-empty-box")
     empty_box.wait_for()
     assert empty_box.get_by_role("button", name="Continue analysis").is_visible()
+    assert empty_box.get_by_role("button", name="Find papers & datasets online").count() == 0
     assert empty_box.get_by_role("button", name="Analyze files").count() == 0
     assert empty_box.get_by_role("button", name="Align direction").count() == 0
-    # Click Continue analysis -> starts direction run -> shows ONE borderless progress row (no duplicate top bar, no premature Hypotheses, question locked read-only, Send disabled).
+    assert page.locator(".v2-ask-bar-wrap").count() == 0, "Bottom steering bar must stay hidden on empty project"
+    # Click Continue analysis -> starts direction run -> shows ONE borderless progress row (no Skip & run now, no duplicate top bar, no premature Next tests, question locked read-only).
     empty_box.get_by_role("button", name="Continue analysis").click()
     progress_card = page.locator(".v2-direction-progress-card")
     progress_card.wait_for(timeout=10000)
     assert "Scanning your files to align direction…" in progress_card.inner_text()
-    assert progress_card.get_by_role("button", name="Skip & run now").is_visible()
+    assert progress_card.get_by_role("button", name="Skip & run now").count() == 0
     assert progress_card.get_by_role("button", name="Stop").is_visible()
     assert page.locator(".v2-doc-question-btn").count() == 0, "Question must be read-only while a run is active"
     assert page.locator(".v2-doc-question-readonly").is_visible()
-    page.locator(".v2-ask-input").fill("Test prompt while running")
-    assert page.locator(".v2-ask-send").is_disabled(), "Send button must be disabled while a run is active"
-    page.locator(".v2-ask-input").fill("")
     assert page.locator(".v2-status-bar--running").count() == 0, "Top running status bar must be suppressed while inline empty-project progress row is shown"
-    assert page.locator(".v2-hypotheses-top-section").count() == 0, "Hypotheses section must stay hidden while scanning files"
+    assert page.locator(".v2-hypotheses-top-section").count() == 0, "Next tests section must stay hidden while scanning files"
     assert_clean_ui(page, "direction-progress-card")
     page.get_by_role("button", name="Switch to dark mode").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
@@ -436,6 +432,11 @@ with sync_playwright() as p:
     assert "Research question (optional)" in home_text
     assert "leave blank for suggested questions" not in home_text.lower()
     assert "Drop papers and data files" in home_text
+    assert "never uploads" not in home_text.lower()
+    home_web_pill = page.locator(".v2-create-card .v2-web-pill")
+    assert home_web_pill.is_visible()
+    assert home_web_pill.get_attribute("aria-pressed") == "true"
+    assert home_web_pill.get_attribute("title") == "Web search on"
     page.screenshot(path=os.path.join(screenshots_dir, "home-light-1280.png"), full_page=False)
     assert "Scope & preferences" not in home_text, "Redundant Scope field must be removed from home form"
     assert "{{" not in home_text, f"Raw {{ leaked into Home project list: {home_text!r}"
@@ -491,9 +492,23 @@ with sync_playwright() as p:
         "tr9-mechanism",
         "not-separable",
         "Candidate hypothesis.",
+        "Next tests",
         "{{",
     ]:
         assert forbidden not in combined_text, f"Forbidden vocabulary/jargon {forbidden!r} leaked into UI"
+
+    overflow_1280 = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow_1280 <= 2, f"Unexpected horizontal overflow at 1280px width: {overflow_1280}px"
+
+    # 2b-ii. Quiet Suggested question refinement line renders directly under Question (tested interactively after Answer & screenshot).
+    suggestion_line = page.locator(".v2-question-suggestion-line")
+    suggestion_line.wait_for()
+    assert "Suggested:" in suggestion_line.inner_text()
+    assert "driven by Site C" in suggestion_line.inner_text()
+    suggestion_title = suggestion_line.locator(".v2-question-suggestion-text").get_attribute("title") or ""
+    assert "Site C" in suggestion_title, f"Expected rationale tooltip on suggestion line: {suggestion_title!r}"
+    assert suggestion_line.get_by_role("button", name="Apply", exact=True).is_visible()
+    assert suggestion_line.get_by_role("button", name="Dismiss", exact=True).is_visible()
 
     # 2c. Answer callout renders resolved live values (no raw {{...}}) and [needs rerun] for stale checks.
     answer_text = page.locator(".v2-answer-card").inner_text()
@@ -501,15 +516,21 @@ with sync_playwright() as p:
     assert "[needs rerun]" in answer_text, f"Expected [needs rerun] for stale check in Answer block: {answer_text!r}"
     assert "99.9" not in answer_text, f"Stale metric number leaked into Answer block: {answer_text!r}"
 
-    # 2d. Side-by-side Findings | Hypotheses board at 1280px + directly visible actions (no '...' overflow menu).
-    assert page.locator(".v2-two-col-board").is_visible(), "Expected side-by-side Findings | Hypotheses board at 1280px"
+    # 2d. Main Findings column + Sticky Right Rail (Next tests + Recommended papers & data) + directly visible actions.
+    assert page.locator(".v2-findings-rail-layout").is_visible(), "Expected Findings + sticky right rail layout at 1280px"
+    assert page.locator(".v2-workspace-rail").is_visible(), "Expected sticky right rail at 1280px"
+    assert page.locator(".v2-two-col-board").count() == 0, "Old 2-column board must not render"
+    assert page.locator(".v2-split-layout").count() == 0, "Old 40/60 split layout must not render"
     claim1 = page.locator("#v2-claim-claim-1")
     claim1_text = claim1.inner_text()
     assert "Supported" in claim1_text
+    assert claim1.locator(".v2-status-dot-row--good").is_visible(), "Supported status must always render green (--good)"
+    assert claim1.locator(".v2-status-dot-row--accent").count() == 0, "Supported status must never render blue (--accent)"
     assert "Data check" in claim1_text
     assert "Pinned" in claim1_text
     assert "42.5" in claim1_text
     assert "Suggested update to your pinned finding:" in claim1_text
+    assert claim1.locator(".v2-finding-hyp-link").count() == 0, "Hypothesis count footer under Finding cards must be removed"
     assert claim1.get_by_role("button", name="More actions").count() == 0, "Overflow '...' menu must be removed in favor of visible actions"
     assert claim1.get_by_role("button", name="Stress-test").is_visible()
     assert claim1.get_by_role("button", name="Unpin").is_visible()
@@ -519,6 +540,14 @@ with sync_playwright() as p:
     assert claim1.get_by_role("button", name="Use this").is_visible()
     assert claim1.locator(".v2-relevance-note").count() == 0, "Meta relevanceNote subtext must be removed from main findings"
 
+    # Stress-test hover tooltip has clean single sentence (no repeated title, no em-dash).
+    claim1.get_by_role("button", name="Stress-test").hover()
+    stress_tip = claim1.locator(".v2-hover-explain").first
+    stress_tip.wait_for(state="visible", timeout=5000)
+    stress_tip_text = stress_tip.inner_text().strip()
+    assert stress_tip_text == "Checks whether this finding holds under subgroups, confounders, or controls.", f"Unexpected Stress-test tooltip: {stress_tip_text!r}"
+    assert "—" not in stress_tip_text
+
     # Click Keep mine to reject the suggested edit to the pinned finding.
     claim1.get_by_role("button", name="Keep mine").click()
     claim1.locator(".v2-inline-update-banner").wait_for(state="detached", timeout=10000)
@@ -526,20 +555,27 @@ with sync_playwright() as p:
     claim2 = page.locator("#v2-claim-claim-2")
     claim2_text = claim2.inner_text()
     assert "Fragile" in claim2_text
+    assert "2 tests · 1 independent" in claim2_text, f"Expected multi-test independence count on Finding card: {claim2_text!r}"
     assert "Unreviewed" not in claim2_text
     assert "Pinned" not in claim2_text
     assert "Robustness: 0/1 passed" in claim2_text
     assert "SiteC" in claim2_text
 
-    # 2e. Top-level Hypotheses section with + Add hypothesis, Needs data (Add data -> unified Sources), and Untested (Test).
-    hyp_section = page.locator(".v2-hypotheses-top-section")
+    # 2e. Sticky Right Rail: Hypotheses on top + Recommended papers & data below (no vague Find papers & datasets online button).
+    rail = page.locator(".v2-workspace-rail")
+    hyp_section = rail.locator(".v2-hypotheses-rail-section")
     assert hyp_section.is_visible()
+    assert hyp_section.get_by_role("heading", name="Hypotheses").is_visible()
+    assert hyp_section.get_by_role("button", name="Run all (2)").is_visible()
     assert hyp_section.get_by_role("button", name="Add hypothesis").first.is_visible()
-    needs_row = page.locator("#v2-claim-claim-needs")
-    assert "Needs data" in needs_row.inner_text()
+    assert "Explains:" not in hyp_section.inner_text(), "Truncated Explains: overtext headers must be removed"
+    needs_row = rail.locator("#v2-claim-claim-needs")
+    assert needs_row.locator(".v2-status-dot-label", has_text="Needs data").count() == 1, "needsData row must show exactly ONE Needs data badge"
     assert "24h and 48h time-course" in needs_row.inner_text()
     assert needs_row.get_by_role("button", name="Find data").count() == 0, "Duplicated Find data dropdown must be removed"
-    needs_row.get_by_role("button", name="Add data").click()
+    # Seeded project starts with allowWebSearch=False -> shows Add file, and Recommended shows Web search is off + Turn on.
+    assert needs_row.get_by_role("button", name="Add file").is_visible()
+    needs_row.get_by_role("button", name="Add file").click()
     sources_from_needs = page.locator(".v2-sources-panel")
     sources_from_needs.wait_for()
     assert sources_from_needs.get_by_role("button", name="Add from my files").is_visible()
@@ -547,13 +583,59 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Close Sources panel").click()
     sources_from_needs.wait_for(state="detached")
 
-    untested_row = page.locator("#v2-claim-claim-untested")
-    assert "Untested" in untested_row.inner_text()
-    assert untested_row.get_by_role("button", name="Test").is_visible()
+    untested_row = rail.locator("#v2-claim-claim-untested")
+    assert "Untested" not in untested_row.inner_text(), "Hypothesis rows must not print redundant Untested status dot"
+    assert "2 tests planned" in untested_row.inner_text(), f"Expected planned-test count on Hypothesis card: {untested_row.inner_text()!r}"
+    assert untested_row.get_by_role("button", name="Run", exact=True).is_visible()
+    assert untested_row.get_by_role("button", name="Test", exact=True).count() == 0
     assert untested_row.get_by_role("button", name="Pin").is_visible()
     assert untested_row.get_by_role("button", name="Edit").is_visible()
     assert untested_row.get_by_role("button", name="Dismiss").is_visible()
     assert untested_row.get_by_role("button", name="More actions").count() == 0
+
+    # Clicking a Hypothesis opens full-page detail with editable Planned tests (add + remove via PATCH) and Run N tests.
+    patch_claim_urls = []
+    def on_patch_claim(req):
+        if "/claims/claim-untested" in req.url and req.method == "PATCH":
+            patch_claim_urls.append(req.url)
+    page.on("request", on_patch_claim)
+
+    untested_row.locator(".v2-claim-prose").click()
+    hyp_detail = page.locator("section.v2-detail-page[aria-label='Evidence inspector']")
+    hyp_detail.wait_for()
+    assert hyp_detail.locator(".v2-detail-nav-counter").inner_text().strip() == "2 of 3"
+    planned_block = hyp_detail.locator(".v2-planned-tests-block")
+    planned_block.wait_for()
+    assert "Planned tests (2)" in planned_block.inner_text()
+    assert "Control" in planned_block.inner_text()
+    assert planned_block.get_by_role("button", name="Run 2 tests").is_visible()
+    planned_block.get_by_label("Add planned test").fill("Check fluorescence drift across plate columns")
+    planned_block.get_by_role("button", name="Add test").click()
+    planned_block.get_by_text("Check fluorescence drift across plate columns").wait_for(timeout=10000)
+    assert planned_block.get_by_role("button", name="Run 3 tests").is_visible()
+    planned_block.get_by_role("button", name="Remove planned test: Check fluorescence drift across plate columns").click()
+    planned_block.get_by_text("Check fluorescence drift across plate columns").wait_for(state="detached", timeout=10000)
+    assert planned_block.get_by_role("button", name="Run 2 tests").is_visible()
+    assert len(patch_claim_urls) >= 2, f"Expected PATCH /claims/claim-untested for add and remove, saw {patch_claim_urls}"
+    hyp_detail.get_by_role("button", name="Findings").click()
+    hyp_detail.wait_for(state="detached")
+    page.locator("#v2-claim-claim-untested").wait_for()
+
+    rec_section = rail.locator(".v2-recommendations-section")
+    assert rec_section.is_visible()
+    assert "Recommended papers & data" in rec_section.inner_text()
+    assert "Web search is off." in rec_section.inner_text()
+    assert rec_section.get_by_role("button", name="Turn on").is_visible()
+    assert page.get_by_role("button", name="Find papers & datasets online").count() == 0, "Vague standalone Find papers & datasets online button must be removed"
+
+    # Toggle bottom composer Web pill ON -> syncs project setting, swaps Add file -> Find data online, shows refresh icon!
+    composer_web_pill = page.locator(".v2-ask-bar .v2-web-pill")
+    assert composer_web_pill.is_visible()
+    assert composer_web_pill.get_attribute("aria-pressed") == "false"
+    composer_web_pill.click()
+    page.wait_for_function("() => document.querySelector('.v2-ask-bar .v2-web-pill')?.getAttribute('aria-pressed') === 'true'", timeout=10000)
+    assert needs_row.get_by_role("button", name="Find data online").is_visible()
+    assert rec_section.get_by_role("button", name="Refresh recommendations").is_visible()
 
     # 2f. Background & context (1) and Rejected & dismissed (2) are collapsed by default.
     bg_section = page.locator("details.v2-background-section")
@@ -583,6 +665,16 @@ with sync_playwright() as p:
     )
     page.locator(".v2-workspace-main").evaluate("el => { el.scrollTop = 0; }")
     page.screenshot(path=os.path.join(screenshots_dir, "draft-light-1280.png"), full_page=False)
+
+    # 2g-ii. Apply Suggested question refinement -> Revert question cleanly restores original question.
+    suggestion_line.get_by_role("button", name="Apply", exact=True).click()
+    suggestion_line.wait_for(state="detached", timeout=10000)
+    page.locator(".v2-doc-question", has_text="driven by Site C").wait_for(timeout=10000)
+    revert_btn = page.get_by_role("button", name="Revert question", exact=True)
+    revert_btn.wait_for(timeout=10000)
+    revert_btn.click()
+    revert_btn.wait_for(state="detached", timeout=10000)
+    page.locator(".v2-doc-question", has_text="+42.5%").wait_for(timeout=10000)
 
     # 2h. Clicking Finding 1's inline figure opens Lightbox at 1 / N with clean header (no summary caption paragraph).
     claim1.locator(".v2-claim-figure img").first.click()
@@ -634,6 +726,7 @@ with sync_playwright() as p:
 
     # 5. Clean bottom steering bar (no Always toggle) + Top-bar Focus popover adds & deletes a rule.
     ask_bar = page.locator(".v2-ask-bar")
+    assert ask_bar.get_by_placeholder("Ask a follow-up question, propose a hypothesis, or steer the next run…").is_visible()
     assert ask_bar.get_by_role("button", name="Find literature").count() == 0, "No Ask/Literature tabs in bottom bar"
     assert ask_bar.get_by_role("button", name="Add manual finding").count() == 0, "No Add manual finding button"
     assert ask_bar.get_by_role("button", name="Always").count() == 0, "Always toggle must be removed from bottom bar"
@@ -662,20 +755,23 @@ with sync_playwright() as p:
     for preset in ["5 min", "15 min", "30 min", "60 min"]:
         assert full_auto_dialog.get_by_role("button", name=preset, exact=True).is_visible()
     assert full_auto_dialog.get_by_label("Allow web search").is_visible()
+    assert full_auto_dialog.get_by_label("Allow web search").is_checked(), "Full Auto web search checkbox must stay synced with composer Web toggle"
     assert full_auto_dialog.get_by_role("button", name="Start Full Auto").is_visible()
     page.get_by_role("button", name="Close Full Auto menu").click()
     full_auto_dialog.wait_for(state="detached")
 
-    # 7. Click claim-1 -> opens Master-Detail Split View below full-width Question + Answer, with visible actions and clean evidence headers!
+    # 7. Click claim-1 -> opens Full-Page Detail View (NO 40/60 split!) with <- Findings and 1 of 2 navigation!
     claim1.locator(".v2-claim-prose").click()
-    assert page.locator(".v2-split-layout").is_visible(), "Expected master-detail split layout at 1280px"
-    assert page.locator(".v2-split-master #v2-claim-claim-2").is_visible(), "Sibling findings must stay visible in split view"
-    # Question + Answer stay full-width above the split (outside .v2-split-master).
-    assert page.locator(".v2-split-master .v2-doc-header").count() == 0, "Question must remain full-width above split layout"
-    assert page.locator(".v2-split-master .v2-answer-card").count() == 0, "Answer must remain full-width above split layout"
-    assert page.locator(".v2-answer-card").is_visible()
     detail_page = page.locator("section.v2-detail-page[aria-label='Evidence inspector']")
     detail_page.wait_for()
+    assert page.locator(".v2-split-layout").count() == 0, "40/60 split layout must be deleted"
+    assert page.locator("#v2-claim-claim-1").count() == 0, "Full-page detail view must not duplicate finding card"
+    assert detail_page.get_by_role("button", name="Findings").is_visible()
+    assert detail_page.get_by_role("button", name="Expand to full page").count() == 0
+    assert detail_page.get_by_role("button", name="Return to split view").count() == 0
+    assert detail_page.locator(".v2-detail-nav-counter").inner_text().strip() == "1 of 2"
+    assert detail_page.get_by_role("button", name="Previous").is_disabled()
+    assert detail_page.get_by_role("button", name="Next").is_enabled()
     assert "Your file" not in detail_page.inner_text(), "Redundant 'Your file' badge must be removed"
     assert "Key numbers" not in detail_page.inner_text(), "Raw snake_case Key numbers table must be tucked inside Code & provenance"
     assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="More actions").count() == 0
@@ -691,16 +787,19 @@ with sync_playwright() as p:
     assert repro.is_visible()
     assert repro.get_attribute("open") is None, "Code & provenance must be collapsed by default"
     assert "Focused on:" in page.locator(".v2-ask-context-chip").inner_text()
-    # Expand to full page and return to split view, then close detail pane.
-    detail_page.get_by_role("button", name="Expand to full page").click()
-    assert page.locator(".v2-split-layout").count() == 0
-    detail_page.get_by_role("button", name="Return to split view").click()
-    assert page.locator(".v2-split-layout").is_visible()
-    detail_page.get_by_role("button", name="Close detail").click()
+    # Navigate Next -> 2 of 2 (promoted Finding claim-2 with explainsClaimId + 2 tests), verify Stress-test & Tests (2), then Previous -> 1 of 2, then close with <- Findings.
+    detail_page.get_by_role("button", name="Next").click()
+    assert detail_page.locator(".v2-detail-nav-counter").inner_text().strip() == "2 of 2"
+    assert detail_page.locator(".v2-detail-header .v2-row-actions").get_by_role("button", name="Stress-test").is_visible(), "Promoted Finding with explainsClaimId must still show Stress-test"
+    assert "2 tests · 1 independent" in detail_page.locator(".v2-detail-header").inner_text()
+    assert "Tests (2)" in detail_page.locator(".v2-detail-section--evidence").inner_text()
+    detail_page.get_by_role("button", name="Previous").click()
+    assert detail_page.locator(".v2-detail-nav-counter").inner_text().strip() == "1 of 2"
+    detail_page.get_by_role("button", name="Findings").click()
     detail_page.wait_for(state="detached")
     page.locator("#v2-claim-claim-1").wait_for()
 
-    # 8. Click live-bound value 42.5 in claim-1 -> opens Split Detail View with param editor live!
+    # 8. Click live-bound value 42.5 in claim-1 -> opens Full-Page Detail View with param editor live!
     claim1.locator("button.v2-live-val", has_text="42.5").first.click()
     detail_page.wait_for()
     scale_input = detail_page.locator("input[id$='-scale']").first
@@ -715,7 +814,7 @@ with sync_playwright() as p:
         "() => document.querySelector('.v2-detail-statement')?.textContent?.includes('85.0') === true",
         timeout=15000,
     )
-    detail_page.get_by_role("button", name="Close detail").click()
+    detail_page.get_by_role("button", name="Findings").click()
     detail_page.wait_for(state="detached")
     page.wait_for_function(
         "() => document.querySelector('#v2-claim-claim-1')?.textContent?.includes('85.0') === true",
@@ -737,21 +836,32 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Back to findings").click()
     page.locator("#v2-claim-claim-1").wait_for()
 
-    # 10. Toggle dark theme and capture 1280x800 dark screenshot (both full list and split detail view!).
+    # 10. Toggle dark theme and capture 1280x800 dark screenshots (both Findings+Rail and full-page detail view!).
     page.get_by_role("button", name="Switch to dark mode").click()
     page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
     page.wait_for_timeout(350)
     page.screenshot(path=os.path.join(screenshots_dir, "draft-dark-1280.png"), full_page=False)
     page.locator("#v2-claim-claim-1 .v2-claim-prose").click()
-    page.locator(".v2-split-layout").wait_for()
+    page.locator("section.v2-detail-page").wait_for()
     page.wait_for_timeout(250)
-    page.screenshot(path=os.path.join(screenshots_dir, "draft-split-dark-1280.png"), full_page=False)
-    page.locator("section.v2-detail-page").get_by_role("button", name="Close detail").click()
+    page.screenshot(path=os.path.join(screenshots_dir, "draft-detail-dark-1280.png"), full_page=False)
+    page.locator("section.v2-detail-page").get_by_role("button", name="Findings").click()
     page.locator("section.v2-detail-page").wait_for(state="detached")
 
-    # 11. Resize to narrow 800x700 viewport, verify zero horizontal overflow, capture screenshot.
+    # 11. Resize to narrow 800x700 viewport (< 1080px), verify compact tab bar + zero horizontal overflow, capture screenshot.
     page.set_viewport_size({"width": 800, "height": 700})
     page.wait_for_timeout(150)
+    narrow_tabs = page.locator(".v2-narrow-rail-tabs")
+    assert narrow_tabs.is_visible(), "Expected narrow tab bar below Answer at 800px"
+    assert narrow_tabs.get_by_role("tab", name="Findings (3)").is_visible()
+    assert narrow_tabs.get_by_role("tab", name="Hypotheses (3)").is_visible()
+    assert narrow_tabs.get_by_role("tab", name="Recommended (0)").is_visible()
+    narrow_tabs.get_by_role("tab", name="Hypotheses (3)").click()
+    assert page.locator("#v2-claim-claim-needs").is_visible()
+    narrow_tabs.get_by_role("tab", name="Recommended (0)").click()
+    assert page.locator(".v2-recommendations-section").is_visible()
+    narrow_tabs.get_by_role("tab", name="Findings (3)").click()
+    assert page.locator("#v2-claim-claim-1").is_visible()
     overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
     assert overflow <= 2, f"Unexpected horizontal overflow at 800px width: {overflow}px"
     page.screenshot(path=os.path.join(screenshots_dir, "draft-800.png"), full_page=False)
@@ -1642,6 +1752,7 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
         id: "claim-2",
         text: "Pooled 3-site viability shift averages +{{chk-site-effect:pooled_diff:.2f}} units across Sites A–C.",
         evidence: [{ checkId: "chk-site-effect", role: "primary" }],
+        explainsClaimId: "claim-1",
         relevanceRole: "limitation",
         reviewState: "unreviewed",
         authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
@@ -1664,8 +1775,30 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
         id: "claim-untested",
         text: "Plate batch order explains Site C elevation.",
         evidence: [],
+        plannedTests: [
+          {
+            id: "pt-batch-anova",
+            text: "Test plate batch order against Site C residuals",
+            role: "primary",
+          },
+          {
+            id: "pt-batch-ctrl",
+            text: "Verify vehicle-only baseline shows no plate order trend",
+            role: "control",
+          },
+        ],
         competingGroupId: "tr9-mechanism",
         mechanismColumn: "site",
+        relevanceRole: "alternative",
+        reviewState: "unreviewed",
+        authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "claim-untested-2",
+        text: "Media evaporation at edge wells amplifies treated fluorescence.",
+        evidence: [],
         relevanceRole: "alternative",
         reviewState: "unreviewed",
         authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
@@ -1738,6 +1871,11 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
     let project = await readProject(projectDir);
     project = {
       ...project,
+      questionSuggestion: {
+        text: "Does TR9 raise fluorescence across independent sites, or is the pooled effect driven by Site C?",
+        rationale: "Assay 1 shows +42.5% rise while multi-site Assay 2 depends on Site C alone.",
+        createdAt: now,
+      },
       answerSummary:
         "TR9 increased WT fluorescence by {{chk-wt-rise:wt_rise_pct:.1f}}% in Assay 1 (follow-up check: {{chk-stale-answer:stale_val:.1f}}%), while the pooled 3-site effect depends on Site C alone.",
       fetchedSources: [

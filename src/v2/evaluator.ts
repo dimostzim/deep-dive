@@ -314,6 +314,7 @@ function evaluateSingleClaim(
   const referencedCheckIds = new Set(parsedRefs.refs.map((ref) => ref.checkId));
 
   const supportingChecks: Check[] = [];
+  const contextSupportingDataChecks: Check[] = [];
   const contradictingCheckIds: string[] = [];
   const supportingPassageCheckIds: string[] = [];
   const contradictingPassageCheckIds: string[] = [];
@@ -330,7 +331,11 @@ function evaluateSingleClaim(
 
   let hasDirectContradiction = false;
   let hasFragility = false;
+  let hasInconclusiveData = false;
   let hasRelevantStaleOrFailedRef = brokenRefs.length > 0;
+  const hasPrimaryOrReplicationLink = claim.evidence.some(
+    (e) => e.role === "primary" || e.role === "replication",
+  );
 
   let anyValidControlPassed = false;
   let anyValidControlFailed = false;
@@ -395,6 +400,28 @@ function evaluateSingleClaim(
       } else if (isValid && verdict === "contradicts") {
         hasDirectContradiction = true;
         contradictingCheckIds.push(check.id);
+      } else if (isValid && check.kind === "data" && verdict === "inconclusive") {
+        hasInconclusiveData = true;
+      }
+    } else if (link.role === "context" && check.kind === "data" && isValid) {
+      // Measured descriptive/audit data checks linked as "context" should still register as measured evidence
+      // when no primary/replication evidence exists, without ever inflating K on claims that already have primary evidence.
+      if (!hasPrimaryOrReplicationLink) {
+        if (verdict === "supports") {
+          if (
+            refinedAncestorCheckIds.length > 0 &&
+            !isDisjointFromAllAncestors(check, refinedAncestorCheckIds, project.checks)
+          ) {
+            refinedSupportBlockedCheckIds.push(check.id);
+          } else {
+            contextSupportingDataChecks.push(check);
+          }
+        } else if (verdict === "contradicts") {
+          hasDirectContradiction = true;
+          contradictingCheckIds.push(check.id);
+        } else if (verdict === "inconclusive") {
+          hasInconclusiveData = true;
+        }
       }
     } else if (link.role === "control") {
       if (isValid && verdict === "supports") {
@@ -425,6 +452,11 @@ function evaluateSingleClaim(
         }
       }
     }
+  }
+
+  if (supportingChecks.length === 0 && contextSupportingDataChecks.length > 0) {
+    // Credit measured context-only data check as single-dataset support without inflating K.
+    supportingChecks.push(contextSupportingDataChecks[0]!);
   }
 
   const clique = computeMaxDisjointClique(supportingChecks);
@@ -459,6 +491,7 @@ function evaluateSingleClaim(
     hasPassageDisagreement,
     ...(supportingPassageCheckIds.length > 0 ? { supportingPassageCheckIds } : {}),
     ...(contradictingPassageCheckIds.length > 0 ? { contradictingPassageCheckIds } : {}),
+    ...(hasInconclusiveData ? { hasInconclusiveData: true } : {}),
     ...(refinedSupportBlockedCheckIds.length > 0 ? { refinedSupportBlockedCheckIds } : {}),
     breakItSummaries,
     staleReasons,

@@ -47,6 +47,25 @@ export interface SearchAttemptRecord {
   note?: string;
 }
 
+export interface RecommendedSourceRecord {
+  id: string;
+  url: string;
+  kind: "paper" | "table";
+  title: string;
+  reason: string;
+  host?: string;
+  doi?: string;
+  accession?: string;
+  targetClaimId?: string;
+  /** Short label explaining which Next test or research question this recommendation addresses. */
+  forLabel?: string;
+  /** True when backend download can be attempted directly (vs paywalled/repo link). */
+  directFetchable?: boolean;
+  /** Non-empty note when direct fetch was attempted and rejected (e.g. paywalled / zip archive). */
+  fetchNote?: string;
+  discoveredAt: string;
+}
+
 export type CheckRole = "primary" | "replication" | "control" | "break-it" | "context";
 
 export type CheckVerdict = "supports" | "contradicts" | "fragile" | "inconclusive" | "failed" | "stale";
@@ -218,11 +237,21 @@ export interface ClaimEvidenceLink {
   predicts?: MetricPrediction;
 }
 
+export type PlannedTestRole = "primary" | "control" | "break-it";
+
+export interface PlannedTest {
+  id: string;
+  text: string;
+  role?: PlannedTestRole;
+}
+
 export interface Claim {
   id: string;
   /** Claim prose containing optional live value references like {{chk-1:wt_rise_pct:.1f}}. */
   text: string;
   evidence: ClaimEvidenceLink[];
+  /** Optional editable list of planned tests under this hypothesis or finding. */
+  plannedTests?: PlannedTest[];
   /** Optional shared identifier grouping rival explanations during early exploration. */
   competingGroupId?: string;
   /** Optional parent claim ID when this claim narrows/refines an earlier claim; support requires disjoint data. */
@@ -325,11 +354,23 @@ export interface ProjectDirectionBrief {
   resolvedAt?: string;
 }
 
+export interface QuestionSuggestion {
+  text: string;
+  rationale: string;
+  createdAt: string;
+}
+
 export interface DraftProject {
   schemaVersion: typeof V2_SCHEMA_VERSION;
   id: string;
   title: string;
   question: string;
+  /** Previous question saved when applying a question refinement suggestion, enabling 1-click revert. */
+  previousQuestion?: string;
+  /** Optional quiet question refinement suggested by synthesis (never auto-applied). */
+  questionSuggestion?: QuestionSuggestion;
+  /** Normalized question suggestion texts previously dismissed by the scientist. */
+  dismissedQuestionSuggestions?: string[];
   scopeNotes: string;
   /** When true (default), replicated status requires at least one passing break-it check and zero failed/stale break-it checks. */
   requireBreakItForReplication: boolean;
@@ -401,6 +442,8 @@ export interface EvaluatedClaim {
   supportingPassageCheckIds?: string[];
   /** IDs of valid linked passage checks whose effective verdict contradicts this claim (including context passages). */
   contradictingPassageCheckIds?: string[];
+  /** True when a valid completed data check linked to this claim returned verdict "inconclusive". */
+  hasInconclusiveData?: boolean;
   /** Supporting check IDs blocked from counting toward S/K because they are not disjoint from refinedFrom parent evidence. */
   refinedSupportBlockedCheckIds?: string[];
   breakItSummaries: string[];

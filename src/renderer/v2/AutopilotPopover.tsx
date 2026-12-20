@@ -152,7 +152,7 @@ export function AutopilotPopover({
         <div>
           <h3 className="v2-popover-title">Full Auto</h3>
           <p className="v2-popover-subtitle">
-            Works through your open findings and hypotheses until they are supported, rejected, or need data—never changing your question, focus, or pinned findings.
+            Works through open next tests and stress-tests until resolved—never changing your question, focus, or pinned findings.
           </p>
         </div>
         <button type="button" className="v2-icon-btn" onClick={onClose} aria-label="Close Full Auto menu">
@@ -234,10 +234,10 @@ export function AutopilotPopover({
             <span className="v2-web-toggle-copy">
               <span className="v2-web-toggle-title">
                 <Globe size={13} strokeWidth={2} aria-hidden="true" />
-                Allow web search
-              </span>
-              <span className="v2-web-toggle-hint">
-                Searches online for relevant papers and public datasets when local data is missing.
+                <span>Allow web search</span>
+                <span className={allowWebSearch ? "v2-web-state-tag v2-web-state-tag--on" : "v2-web-state-tag"}>
+                  {allowWebSearch ? "On" : "Off"}
+                </span>
               </span>
             </span>
           </label>

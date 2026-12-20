@@ -837,7 +837,7 @@ test("startSearchRun isolates Turn A (no user files, webAccess: true), repairs i
     assert.equal(fake.calls[1]?.webAccess, true, "Turn A repair must run with webAccess: true");
     assert.equal(fake.calls[2]?.webAccess, false, "Turn B must run with webAccess: false");
     assert.deepEqual(turnAEntries, ["search-brief.json", "work"], "Turn A workspace must contain ZERO user sources or DRAFT.md");
-    assert.match(turnABriefJson, /unpublished-secret\.csv/, "Brief lists filenames only");
+    assert.doesNotMatch(turnABriefJson, /unpublished-secret\.csv/, "Brief never includes uploaded filenames");
     assert.doesNotMatch(turnABriefJson, /42/, "Brief never includes unpublished file contents");
     assert.equal(turnBHasFetchedFiles, true);
 

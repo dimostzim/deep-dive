@@ -27,8 +27,11 @@ import type {
   KeyedTable,
   OnDiskCheckHashes,
   PassageEvidence,
+  PlannedTest,
+  PlannedTestRole,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
+  QuestionSuggestion,
   TrackedChange,
   TrackedChangeKind,
   TrackedChangeStatus,
@@ -56,6 +59,7 @@ const VALID_DIRECTION_EFFECTS: ReadonlySet<string> = new Set<DirectionQuestionEf
 const VALID_DIRECTION_STATUSES: ReadonlySet<string> = new Set<DirectionBriefStatus>(["awaiting-user", "applied", "skipped"]);
 const VALID_DIRECTION_RESOLVED_BY: ReadonlySet<string> = new Set(["scientist", "full-auto"]);
 const VALID_CHECK_ROLES: ReadonlySet<string> = new Set<CheckRole>(["primary", "replication", "control", "break-it", "context"]);
+const VALID_PLANNED_TEST_ROLES: ReadonlySet<string> = new Set<PlannedTestRole>(["primary", "control", "break-it"]);
 const VALID_CHECK_VERDICTS: ReadonlySet<string> = new Set<CheckVerdict>(["supports", "contradicts", "fragile", "inconclusive", "failed", "stale"]);
 const VALID_RESULT_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale">>(["supports", "contradicts", "fragile", "inconclusive", "failed"]);
 const VALID_DIRECTIONS: ReadonlySet<string> = new Set<EvidenceDirection>(["same", "opposite"]);
@@ -152,6 +156,9 @@ export interface CreateProjectInit {
   id: string;
   title: string;
   question?: string;
+  previousQuestion?: string;
+  questionSuggestion?: QuestionSuggestion;
+  dismissedQuestionSuggestions?: string[];
   scopeNotes?: string;
   requireBreakItForReplication?: boolean;
   claims?: Claim[];
@@ -170,6 +177,9 @@ export interface CreateProjectInit {
 export interface UpdateProjectMetaPatch {
   title?: string;
   question?: string;
+  previousQuestion?: string | null;
+  questionSuggestion?: QuestionSuggestion | null;
+  dismissedQuestionSuggestions?: string[] | null;
   scopeNotes?: string;
   requireBreakItForReplication?: boolean;
   overviewSummary?: string | null;
@@ -189,6 +199,9 @@ interface StoredProjectMetadata {
   id: string;
   title: string;
   question: string;
+  previousQuestion?: string;
+  questionSuggestion?: QuestionSuggestion;
+  dismissedQuestionSuggestions?: string[];
   scopeNotes: string;
   requireBreakItForReplication: boolean;
   guidance?: ProjectGuidanceItem[];
@@ -243,6 +256,47 @@ function dedupeNonEmptyStrings(values: readonly string[]): string[] {
 
 export function isValidId(id: string): boolean {
   return ID_PATTERN.test(id);
+}
+
+export function normalizeQuestionSuggestionKey(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function sanitizePlannedTests(raw: unknown, label = "plannedTests"): PlannedTest[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`${label} must be an array`);
+  }
+  const usedIds = new Set<string>();
+  const out: PlannedTest[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (!isPlainObject(entry)) {
+      throw new Error(`${label}[${i}] must be an object`);
+    }
+    const text = assertNonEmptyString(entry.text, `${label}[${i}].text`).trim();
+    let role: PlannedTestRole | undefined;
+    if (entry.role !== undefined && entry.role !== null) {
+      if (typeof entry.role !== "string" || !VALID_PLANNED_TEST_ROLES.has(entry.role)) {
+        throw new Error(`Invalid ${label}[${i}].role: "${String(entry.role)}"`);
+      }
+      role = entry.role as PlannedTestRole;
+    }
+    let id: string;
+    if (typeof entry.id === "string" && entry.id.trim().length > 0 && isValidId(entry.id.trim()) && !usedIds.has(entry.id.trim())) {
+      id = entry.id.trim();
+    } else {
+      do {
+        id = `pt-${randomBytes(4).toString("hex")}`;
+      } while (usedIds.has(id));
+    }
+    usedIds.add(id);
+    out.push({
+      id,
+      text,
+      ...(role !== undefined ? { role } : {}),
+    });
+  }
+  return out;
 }
 
 export function assertValidId(id: unknown, label = "id"): string {
@@ -996,6 +1050,37 @@ export function validateCheck(check: Check): void {
   assertNonEmptyString(check.createdAt, `check("${check.id}").createdAt`);
 }
 
+function validatePlannedTests(plannedTests: unknown, label: string): void {
+  if (!Array.isArray(plannedTests)) {
+    throw new Error(`${label} must be an array`);
+  }
+  const seenIds = new Set<string>();
+  for (let i = 0; i < plannedTests.length; i += 1) {
+    const item = plannedTests[i];
+    if (!isPlainObject(item)) {
+      throw new Error(`${label}[${i}] must be an object`);
+    }
+    const id = assertValidId(item.id, `${label}[${i}].id`);
+    if (seenIds.has(id)) {
+      throw new Error(`${label} contains duplicate planned test ID "${id}"`);
+    }
+    seenIds.add(id);
+    assertNonEmptyString(item.text, `${label}[${i}].text`);
+    if (item.role !== undefined && (typeof item.role !== "string" || !VALID_PLANNED_TEST_ROLES.has(item.role))) {
+      throw new Error(`Invalid ${label}[${i}].role: "${String(item.role)}"`);
+    }
+  }
+}
+
+function validateQuestionSuggestion(suggestion: unknown, label: string): void {
+  if (!isPlainObject(suggestion)) {
+    throw new Error(`${label} must be an object`);
+  }
+  assertNonEmptyString(suggestion.text, `${label}.text`);
+  assertNonEmptyString(suggestion.rationale, `${label}.rationale`);
+  assertNonEmptyString(suggestion.createdAt, `${label}.createdAt`);
+}
+
 export function validateClaim(claim: Claim): void {
   if (!isPlainObject(claim)) {
     throw new Error("claim must be an object");
@@ -1003,6 +1088,9 @@ export function validateClaim(claim: Claim): void {
   assertValidId(claim.id, "claim.id");
   assertNonEmptyString(claim.text, `claim("${claim.id}").text`);
   validateEvidenceLinks(claim.evidence, `claim("${claim.id}").evidence`);
+  if (claim.plannedTests !== undefined) {
+    validatePlannedTests(claim.plannedTests, `claim("${claim.id}").plannedTests`);
+  }
   if (claim.competingGroupId !== undefined) {
     assertValidId(claim.competingGroupId, `claim("${claim.id}").competingGroupId`);
   }
@@ -1402,6 +1490,21 @@ export function validateProject(project: DraftProject): void {
   if (typeof project.question !== "string") {
     throw new Error("project.question must be a string");
   }
+  if (project.previousQuestion !== undefined && typeof project.previousQuestion !== "string") {
+    throw new Error("project.previousQuestion must be a string");
+  }
+  if (project.questionSuggestion !== undefined) {
+    validateQuestionSuggestion(project.questionSuggestion, "project.questionSuggestion");
+  }
+  if (project.dismissedQuestionSuggestions !== undefined) {
+    const dismissed = assertStringArray(
+      project.dismissedQuestionSuggestions,
+      "project.dismissedQuestionSuggestions",
+    );
+    for (let i = 0; i < dismissed.length; i += 1) {
+      assertNonEmptyString(dismissed[i], `project.dismissedQuestionSuggestions[${i}]`);
+    }
+  }
   if (typeof project.scopeNotes !== "string") {
     throw new Error("project.scopeNotes must be a string");
   }
@@ -1523,6 +1626,11 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
     id: project.id,
     title: project.title,
     question: project.question.trim(),
+    ...(project.previousQuestion !== undefined ? { previousQuestion: project.previousQuestion } : {}),
+    ...(project.questionSuggestion !== undefined ? { questionSuggestion: project.questionSuggestion } : {}),
+    ...(project.dismissedQuestionSuggestions !== undefined && project.dismissedQuestionSuggestions.length > 0
+      ? { dismissedQuestionSuggestions: project.dismissedQuestionSuggestions }
+      : {}),
     scopeNotes: project.scopeNotes,
     requireBreakItForReplication: project.requireBreakItForReplication,
     ...(project.guidance !== undefined ? { guidance: project.guidance } : {}),
@@ -1566,6 +1674,13 @@ export async function createProjectFolder(projectDir: string, init: CreateProjec
     id: init.id,
     title: init.title,
     question: (init.question ?? "").trim(),
+    ...(init.previousQuestion !== undefined ? { previousQuestion: init.previousQuestion } : {}),
+    ...(init.questionSuggestion !== undefined
+      ? { questionSuggestion: structuredClone(init.questionSuggestion) }
+      : {}),
+    ...(init.dismissedQuestionSuggestions !== undefined && init.dismissedQuestionSuggestions.length > 0
+      ? { dismissedQuestionSuggestions: [...init.dismissedQuestionSuggestions] }
+      : {}),
     scopeNotes: init.scopeNotes ?? "",
     requireBreakItForReplication: init.requireBreakItForReplication ?? true,
     claims: init.claims ?? [],
@@ -1593,6 +1708,9 @@ export function updateProjectMeta(
   nowIso?: string,
 ): DraftProject {
   const {
+    previousQuestion: currentPreviousQuestion,
+    questionSuggestion: currentQuestionSuggestion,
+    dismissedQuestionSuggestions: currentDismissedSuggestions,
     overviewSummary: currentOverview,
     suggestedQuestions: currentSuggested,
     directionBrief: currentDirectionBrief,
@@ -1612,6 +1730,47 @@ export function updateProjectMeta(
       throw new Error("project.question must be a string");
     }
     question = patch.question.trim();
+  }
+  const questionChanged = patch.question !== undefined && question !== project.question;
+
+  let previousQuestion = currentPreviousQuestion;
+  if (patch.previousQuestion !== undefined) {
+    if (patch.previousQuestion === null) {
+      previousQuestion = undefined;
+    } else if (typeof patch.previousQuestion !== "string") {
+      throw new Error("project.previousQuestion must be a string or null");
+    } else {
+      const trimmed = patch.previousQuestion.trim();
+      previousQuestion = trimmed.length > 0 ? trimmed : undefined;
+    }
+  }
+
+  let questionSuggestion = questionChanged ? undefined : currentQuestionSuggestion;
+  if (patch.questionSuggestion !== undefined) {
+    if (patch.questionSuggestion === null) {
+      questionSuggestion = undefined;
+    } else {
+      validateQuestionSuggestion(patch.questionSuggestion, "project.questionSuggestion");
+      questionSuggestion = {
+        text: patch.questionSuggestion.text.trim(),
+        rationale: patch.questionSuggestion.rationale.trim(),
+        createdAt: patch.questionSuggestion.createdAt,
+      };
+    }
+  }
+
+  let dismissedQuestionSuggestions = currentDismissedSuggestions;
+  if (patch.dismissedQuestionSuggestions !== undefined) {
+    if (patch.dismissedQuestionSuggestions === null) {
+      dismissedQuestionSuggestions = undefined;
+    } else {
+      const items = dedupeNonEmptyStrings(
+        assertStringArray(patch.dismissedQuestionSuggestions, "project.dismissedQuestionSuggestions").map(
+          normalizeQuestionSuggestionKey,
+        ),
+      );
+      dismissedQuestionSuggestions = items.length > 0 ? items : undefined;
+    }
   }
 
   let scopeNotes = project.scopeNotes;
@@ -1684,6 +1843,11 @@ export function updateProjectMeta(
     ...base,
     title,
     question,
+    ...(previousQuestion !== undefined ? { previousQuestion } : {}),
+    ...(questionSuggestion !== undefined ? { questionSuggestion } : {}),
+    ...(dismissedQuestionSuggestions !== undefined && dismissedQuestionSuggestions.length > 0
+      ? { dismissedQuestionSuggestions }
+      : {}),
     scopeNotes,
     requireBreakItForReplication,
     ...(overviewSummary !== undefined ? { overviewSummary } : {}),
@@ -1764,14 +1928,33 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
     checks[check.id] = check;
   }
 
+  const sanitizedClaims = Array.isArray(claimsParsed.claims)
+    ? claimsParsed.claims.map((claim) => {
+        if (!isPlainObject(claim) || claim.plannedTests === undefined) {
+          return claim;
+        }
+        const cleaned = sanitizePlannedTests(claim.plannedTests, `claim("${String(claim.id)}").plannedTests`);
+        if (cleaned.length === 0) {
+          const { plannedTests: _dropped, ...rest } = claim as Claim;
+          return rest;
+        }
+        return { ...(claim as Claim), plannedTests: cleaned };
+      })
+    : claimsParsed.claims;
+
   const project: DraftProject = {
     schemaVersion: meta.schemaVersion,
     id: meta.id,
     title: meta.title,
     question: typeof meta.question === "string" ? meta.question.trim() : meta.question,
+    ...(meta.previousQuestion !== undefined ? { previousQuestion: meta.previousQuestion } : {}),
+    ...(meta.questionSuggestion !== undefined ? { questionSuggestion: meta.questionSuggestion } : {}),
+    ...(meta.dismissedQuestionSuggestions !== undefined && meta.dismissedQuestionSuggestions.length > 0
+      ? { dismissedQuestionSuggestions: meta.dismissedQuestionSuggestions }
+      : {}),
     scopeNotes: meta.scopeNotes,
     requireBreakItForReplication: meta.requireBreakItForReplication,
-    claims: claimsParsed.claims,
+    claims: sanitizedClaims,
     checks,
     trackedChanges: claimsParsed.trackedChanges,
     ...(meta.guidance !== undefined ? { guidance: meta.guidance } : {}),
