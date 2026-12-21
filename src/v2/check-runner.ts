@@ -783,6 +783,7 @@ async function validateFreshResultFile(
 async function replaceOutDirAtomically(
   outFull: string,
   filesToCopy: ReadonlyArray<{ relPath: string; sourcePath: string }>,
+  onPublished?: () => void,
 ): Promise<void> {
   const parentDir = path.dirname(outFull);
   await mkdir(parentDir, { recursive: true });
@@ -793,6 +794,7 @@ async function replaceOutDirAtomically(
 
   await mkdir(stagingDir, { recursive: true });
   let movedExisting = false;
+  let published = false;
   try {
     for (const file of filesToCopy) {
       const destPath = path.join(stagingDir, ...file.relPath.split("/"));
@@ -810,21 +812,27 @@ async function replaceOutDirAtomically(
     }
 
     await rename(stagingDir, outFull);
-    if (movedExisting) {
-      await rm(backupDir, { recursive: true, force: true });
-    }
+    published = true;
+    onPublished?.();
   } catch (err) {
-    if (movedExisting) {
+    if (movedExisting && !published) {
       await rename(backupDir, outFull).catch(() => {});
     }
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    if (!published) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
     throw err;
+  }
+
+  if (movedExisting) {
+    await rm(backupDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
 export async function publishStagedOutputDir(
   outFull: string,
   filesToWrite: ReadonlyArray<{ relPath: string; bytes: Buffer }>,
+  onPublished?: () => void,
 ): Promise<void> {
   const parentDir = path.dirname(outFull);
   await mkdir(parentDir, { recursive: true });
@@ -835,6 +843,7 @@ export async function publishStagedOutputDir(
 
   await mkdir(stagingDir, { recursive: true });
   let movedExisting = false;
+  let published = false;
   try {
     for (const file of filesToWrite) {
       const destPath = path.join(stagingDir, ...file.relPath.split("/"));
@@ -852,15 +861,20 @@ export async function publishStagedOutputDir(
     }
 
     await rename(stagingDir, outFull);
-    if (movedExisting) {
-      await rm(backupDir, { recursive: true, force: true });
-    }
+    published = true;
+    onPublished?.();
   } catch (err) {
-    if (movedExisting) {
+    if (movedExisting && !published) {
       await rename(backupDir, outFull).catch(() => {});
     }
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    if (!published) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
     throw err;
+  }
+
+  if (movedExisting) {
+    await rm(backupDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -940,8 +954,9 @@ async function refreshDataUnitOnInputChange(
     }
   }
 
+  const { rowFingerprintsTruncated: _clearedTruncated, ...restDataUnit } = check.dataUnit;
   return {
-    ...check.dataUnit,
+    ...restDataUnit,
     unitIds: [],
     inputHashes: sortedUniqueInputHashes,
     rowFingerprintCounts: {},
@@ -1199,10 +1214,31 @@ export async function executeStagedDataCheck(
   }
 }
 
+async function regenerateDraftMarkdownBestEffort(
+  projectDir: string,
+  evaluated: EvaluatedProject,
+): Promise<void> {
+  try {
+    const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
+    await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
+  } catch (err) {
+    console.warn("[v2/check-runner] Failed to regenerate derived DRAFT.md after commit:", err);
+  }
+}
+
 export async function runDataCheck(
   projectDir: string,
   checkId: string,
   options?: RunDataCheckOptions,
+): Promise<RunDataCheckResult> {
+  return runDataCheckInternal(projectDir, checkId, options);
+}
+
+async function runDataCheckInternal(
+  projectDir: string,
+  checkId: string,
+  options?: RunDataCheckOptions,
+  hooks?: { onOutPublished?: () => void; onCommitted?: () => void; skipDraftRegeneration?: boolean },
 ): Promise<RunDataCheckResult> {
   const safeCheckId = assertValidId(checkId, "checkId");
   const pythonCommand = options?.pythonCommand ?? DEFAULT_PYTHON_COMMAND;
@@ -1362,6 +1398,7 @@ export async function runDataCheck(
       if (failureReason !== undefined || !validatedResult) {
         // Clear out/ so stale result.json from a previous run can never be mistaken for fresh output.
         await replaceOutDirAtomically(outFull, []);
+        hooks?.onOutPublished?.();
 
         const stderrParts = [trimTail(execResult.stderr), failureReason ?? "Check execution failed"].filter(
           (part) => part.length > 0,
@@ -1406,7 +1443,9 @@ export async function runDataCheck(
           });
         }
 
-        await replaceOutDirAtomically(outFull, filesToPublish);
+        await replaceOutDirAtomically(outFull, filesToPublish, () => {
+          hooks?.onOutPublished?.();
+        });
         const publishedResultPath = path.join(outFull, RESULT_FILE);
         const resultHash = await sha256File(publishedResultPath);
         const finalStdoutTail = trimTail(
@@ -1458,10 +1497,12 @@ export async function runDataCheck(
       };
 
       await writeProject(projectDir, updatedProject);
+      hooks?.onCommitted?.();
       const onDiskHashes = await readOnDiskCheckHashes(projectDir, updatedProject);
       const evaluated = evaluateProject(updatedProject, onDiskHashes, ranAt);
-      const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
-      await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
+      if (hooks?.skipDraftRegeneration !== true) {
+        await regenerateDraftMarkdownBestEffort(projectDir, evaluated);
+      }
 
       return { project: updatedProject, check: updatedCheck, evaluated };
     });
@@ -1507,28 +1548,62 @@ export async function updateCheckParamsAndRerun(
       `check("${safeCheckId}").paramsPath`,
     );
     const previousParamsText = await readFile(paramsFull, "utf8");
+    const checkJsonPath = await resolveSafeProjectPath(
+      projectDir,
+      `${CHECKS_DIR}/${safeCheckId}/check.json`,
+      `check("${safeCheckId}").checkJson`,
+    );
     const currentParams = await readCheckParams(projectDir, safeCheckId);
     const mergedParams: Record<string, unknown> = {
       ...currentParams,
       ...paramsPatch,
     };
     await writeCheckParams(projectDir, safeCheckId, mergedParams);
+    const newParamsHash = await sha256File(paramsFull);
 
+    let outPublished = false;
+    let committed = false;
     let runResult: RunDataCheckResult;
     try {
-      runResult = await runDataCheck(projectDir, safeCheckId, options);
+      runResult = await runDataCheckInternal(projectDir, safeCheckId, options, {
+        onOutPublished: () => {
+          outPublished = true;
+        },
+        onCommitted: () => {
+          committed = true;
+        },
+        skipDraftRegeneration: true,
+      });
     } catch (err) {
-      // Restore original params.json atomically if setup/validation threw before a run outcome was persisted
-      // (without resurrecting a deleted project folder).
-      const paramsParentExists = await stat(path.dirname(paramsFull)).then(
-        (s) => s.isDirectory(),
-        () => false,
-      );
-      if (paramsParentExists) {
-        await writeTextAtomic(paramsFull, previousParamsText).catch(() => {});
+      // Restore original params.json atomically ONLY if neither out/ nor checks/<id>/check.json
+      // already durably reflects the new run on disk (without resurrecting a deleted folder).
+      let newCheckDurableOnDisk = committed || outPublished;
+      if (!newCheckDurableOnDisk) {
+        try {
+          const diskCheckRaw = await readFile(checkJsonPath, "utf8");
+          const diskCheck = JSON.parse(diskCheckRaw) as { lastRun?: { paramsHash?: unknown } };
+          if (diskCheck.lastRun?.paramsHash === newParamsHash) {
+            newCheckDurableOnDisk = true;
+          }
+        } catch {
+          // check.json missing or unreadable; proceed with safe rollback check.
+        }
+      }
+      if (!newCheckDurableOnDisk) {
+        const paramsParentExists = await stat(path.dirname(paramsFull)).then(
+          (s) => s.isDirectory(),
+          () => false,
+        );
+        if (paramsParentExists) {
+          await writeTextAtomic(paramsFull, previousParamsText).catch(() => {});
+        }
       }
       throw err;
     }
+
+    // Regenerate derived DRAFT.md OUTSIDE the rollback try/catch as best-effort so a failed
+    // DRAFT.md write can never restore old parameters after check.json/project.json committed.
+    await withProjectLock(projectDir, () => regenerateDraftMarkdownBestEffort(projectDir, runResult.evaluated));
 
     const { check, evaluated: after } = runResult;
     const diff = computeBriefingDiff(before, after);

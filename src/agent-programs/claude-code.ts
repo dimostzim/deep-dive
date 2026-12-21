@@ -56,14 +56,17 @@ const GOOGLE_CLOUD_SWITCHES = ["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_ANTHRO
 
 /**
  * Sandbox for shell commands: writes only to the working folder and the package cache folder, network to
- * every host, no command may leave the sandbox, and a sandbox that fails to start stops the command instead
- * of letting it run outside (on Linux this requires bubblewrap and socat). Of the
- * places outside the folder that the sandbox leaves writable by default, ~/.claude and ~/.npm/_logs are closed.
- * Claude Code's default temp folder (/private/tmp/claude-<uid> on macOS, /tmp/claude-<uid> on Linux) stays writable:
- * the shell keeps its working-folder file there, and every command ends with exit code 1 when it is closed.
- * Edit deny rules close a folder to the shell as well, so the temp folder gets none either.
+ * every host only when `webAccess` is enabled (closed to `[]` when `webAccess` is false), no command may leave
+ * the sandbox, and a sandbox that fails to start stops the command instead of letting it run outside (on Linux
+ * this requires bubblewrap and socat). Of the places outside the folder that the sandbox leaves writable by
+ * default, ~/.claude and ~/.npm/_logs are closed. Claude Code's default temp folder (/private/tmp/claude-<uid>
+ * on macOS, /tmp/claude-<uid> on Linux) stays writable: the shell keeps its working-folder file there, and every
+ * command ends with exit code 1 when it is closed. Edit deny rules close a folder to the shell as well, so the
+ * temp folder gets none either. Note: `RunRequest` does not carry per-turn read-deny folders and Claude Code
+ * search turns already isolate the workspace in a scratch directory without user files; adding `denyRead` rules
+ * here is omitted to avoid breaking CLI startup across Claude Code versions.
  */
-function createSettings(packageCacheFolder: string, extraWritableFolders: readonly string[] = []) {
+function createSettings(packageCacheFolder: string, extraWritableFolders: readonly string[] = [], webAccess = true) {
   const closed = [path.join(homedir(), ".claude"), path.join(homedir(), ".npm", "_logs")];
   return {
     sandbox: {
@@ -72,7 +75,8 @@ function createSettings(packageCacheFolder: string, extraWritableFolders: readon
       autoAllowBashIfSandboxed: true,
       allowUnsandboxedCommands: false,
       // A bare "*" is accepted by Claude Code 2.1.331 although its settings text names only "*.<domain>" patterns.
-      network: { allowedDomains: ["*"] },
+      // When webAccess is false, lock shell network egress down to an empty allow-list.
+      network: { allowedDomains: webAccess ? ["*"] : [] },
       filesystem: { allowWrite: [packageCacheFolder, ...extraWritableFolders], denyWrite: closed },
     },
     // --permission-mode acceptEdits accepts the file tools' edits only inside the working folder: an extra writable
@@ -228,7 +232,7 @@ export class ClaudeCodeConnection implements AgentProgram {
         "--permission-prompts", "none",
         "--allowedTools", webAccess ? "Bash,WebFetch,WebSearch" : "Bash",
         ...(webAccess ? [] : ["--disallowedTools", "WebFetch,WebSearch"]),
-        "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders)),
+        "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders, webAccess)),
       ];
       // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
       const env = { ...buildClaudeCodeEnv(), CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };

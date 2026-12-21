@@ -45,6 +45,8 @@ export interface SearchAttemptRecord {
   foundCount: number;
   keptCount: number;
   note?: string;
+  /** Version tag (>= 2) confirming query/note were permanently scrubbed before persisting. */
+  sanitizedVersion?: number;
 }
 
 export interface RecommendedSourceRecord {
@@ -98,6 +100,8 @@ export interface DataUnit {
    * so exact row multisets and partial overlaps are detected deterministically.
    */
   rowFingerprintCounts: Record<string, number>;
+  /** True when unique row fingerprints exceeded the cap so omitted rows could overlap another check. */
+  rowFingerprintsTruncated?: boolean;
 }
 
 export type DataRelationKind = "identical" | "overlapping" | "disjoint" | "unknown";
@@ -459,6 +463,8 @@ export interface EvaluatedClaim {
   hasUnknownIndependence: boolean;
   isCompeting: boolean;
   supportingCheckIds: string[];
+  /** Maximum cardinality of pairwise-disjoint supporting measured data checks (excluding paper passages). */
+  measuredDataK?: number;
   contradictingCheckIds: string[];
   /** True when valid linked passage checks include both supporting and contradicting excerpts. */
   hasPassageDisagreement?: boolean;

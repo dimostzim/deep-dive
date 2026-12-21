@@ -163,7 +163,8 @@ export function classifyDataRelation(
       ...diag,
     };
   }
-  if (rowMetrics.isIdenticalMultiset) {
+  const eitherTruncated = a.rowFingerprintsTruncated === true || b.rowFingerprintsTruncated === true;
+  if (!eitherTruncated && rowMetrics.isIdenticalMultiset) {
     return {
       relation: "identical",
       reason: "Identical canonical row fingerprint multiset",
@@ -275,6 +276,15 @@ export function classifyDataRelation(
     return {
       relation: "unknown",
       reason: "Independence not established for fetched literature",
+      ...diag,
+    };
+  }
+
+  if (eitherTruncated) {
+    return {
+      relation: "unknown",
+      reason:
+        "Row fingerprints were truncated on a large table; independence cannot be verified without full row overlap comparison.",
       ...diag,
     };
   }

@@ -167,31 +167,20 @@ describe("analysis sandbox profile and command construction", () => {
       assert.ok(unshareIpcIdx > 0);
       assert.ok(tmpfsRunIdx < boardBindIdx && tmpfsTmpIdx < boardBindIdx && unshareIpcIdx < boardBindIdx);
 
-      // Existing non-overlapping credential directories are hidden via --tmpfs + --remount-ro.
-      for (const rel of [".ssh", ".aws", ".cache/huggingface", ".docker", ".config/rclone", ".config/antigravity", ".t3"]) {
-        const dirPath = path.join(fakeHome, rel);
-        const idx = cmd.args.indexOf(dirPath);
-        assert.ok(idx > 0 && cmd.args[idx - 1] === "--tmpfs", `expected --tmpfs for ${rel}`);
-        assert.equal(cmd.args[idx + 1], "--remount-ro");
-        assert.equal(cmd.args[idx + 2], dirPath);
+      // Allowlisted runtime mounts only: never binds `/` or `$HOME`, so no home credential files/dirs are exposed.
+      assert.ok(!cmd.args.some((arg, i) => arg === "--ro-bind" && cmd.args[i + 1] === "/"));
+      assert.ok(!cmd.args.some((arg, i) => arg === "--ro-bind" && cmd.args[i + 1] === fakeHome));
+      for (const rel of [".ssh", ".aws", ".cache/huggingface", ".docker", ".config/rclone", ".config/antigravity", ".t3", ".claude.json", ".Xauthority", ".zsh_history", ".netrc", ".git-credentials"]) {
+        assert.ok(!cmd.args.includes(path.join(fakeHome, rel)), `home credential path ${rel} must not be mounted`);
       }
-      // Missing ~/.gnupg is skipped; overlapping ~/.gemini is NOT hidden.
-      assert.ok(!cmd.args.includes(path.join(fakeHome, ".gnupg")));
-      assert.ok(!cmd.args.includes(path.join(fakeHome, ".gemini")));
 
-      // Existing non-overlapping credential regular files are hidden via --ro-bind /dev/null <path>.
-      for (const rel of [".claude.json", ".Xauthority", ".zsh_history", ".netrc", ".git-credentials"]) {
-        const filePath = path.join(fakeHome, rel);
-        const matched = cmd.args.some(
-          (arg, i) => arg === "--ro-bind" && cmd.args[i + 1] === "/dev/null" && cmd.args[i + 2] === filePath,
-        );
-        assert.ok(matched, `expected --ro-bind /dev/null for ${rel}`);
-      }
-      assert.ok(!cmd.args.includes(path.join(fakeHome, ".npmrc")));
-
-      // Private /run and /tmp are remounted read-only after child bind mounts so writes outside board/cache fail cleanly.
+      // Private /, /run and /tmp are remounted read-only after child bind mounts so writes outside board/cache fail cleanly.
       const remountRunIdx = cmd.args.indexOf("--remount-ro", boardBindIdx);
       assert.ok(remountRunIdx > boardBindIdx);
+      assert.ok(
+        cmd.args.some((arg, i) => arg === "--remount-ro" && cmd.args[i + 1] === "/" && i > boardBindIdx),
+        "expected --remount-ro / after board bind mount",
+      );
       assert.ok(
         cmd.args.some((arg, i) => arg === "--remount-ro" && cmd.args[i + 1] === "/run" && i > boardBindIdx),
         "expected --remount-ro /run after board bind mount",

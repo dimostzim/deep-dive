@@ -32,6 +32,8 @@ import {
   formatPlainOutcomeLabel,
   formatStaleReasonsPlain,
   getEffectiveNeedsData,
+  resolveEffectiveCheckVerdictForClaim,
+  resolveEffectiveLinkVerdict,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
   stripClaimProsePrefix,
@@ -43,17 +45,20 @@ import type {
   CheckFreshness,
   CheckRole,
   CheckVerdict,
+  Claim,
   ClaimEvidenceLink,
   DataRelationKind,
   EvaluatedClaim,
   EvaluatedProject,
   FetchedSourceRecord,
-  MetricInterval,
-  MetricPrediction,
   PlannedTest,
   PlannedTestRole,
 } from "../../v2/types.ts";
-import { formatFindingTestSummary, isUntestedHypothesisTone } from "./DraftDocument.tsx";
+import {
+  formatFindingTestSummary,
+  isUntestedHypothesisTone,
+  openExternalUrlSafely,
+} from "./DraftDocument.tsx";
 import { openV2SourcePage, readV2CheckDetail, updateV2CheckParams } from "./v2-api.ts";
 
 export type EvidenceDrawerTab = "evidence" | "params" | "code";
@@ -257,42 +262,16 @@ function isSafeHttpUrl(url: string | undefined): url is string {
   return /^https?:\/\//i.test(url.trim());
 }
 
-// Browser-safe mirror of effectiveVerdict() in src/v2/evaluator.ts (avoids pulling Node-only store.ts into renderer bundle).
-function gradeIntervalPrediction(
-  interval: MetricInterval,
-  prediction: MetricPrediction,
-): "supports" | "contradicts" | "inconclusive" {
-  const predLow = prediction.low ?? -Infinity;
-  const predHigh = prediction.high ?? Infinity;
-  if (interval.low >= predLow && interval.high <= predHigh) {
-    return "supports";
+function computeEffectiveVerdict(
+  check: Check,
+  link: ClaimEvidenceLink,
+  claim: Claim | undefined,
+  allClaims: readonly Claim[],
+): CheckVerdict {
+  if (claim !== undefined) {
+    return resolveEffectiveCheckVerdictForClaim(claim, check, allClaims, link);
   }
-  if (interval.high < predLow || interval.low > predHigh) {
-    return "contradicts";
-  }
-  return "inconclusive";
-}
-
-function computeEffectiveVerdict(check: Check, link: ClaimEvidenceLink): CheckVerdict {
-  if (check.kind === "data" && link.predicts !== undefined) {
-    if (check.verdict === "failed" || check.verdict === "stale") {
-      return check.verdict;
-    }
-    const intervals = check.result?.intervals;
-    const interval =
-      intervals !== undefined && Object.hasOwn(intervals, link.predicts.metric)
-        ? intervals[link.predicts.metric]
-        : undefined;
-    if (!interval) {
-      return "inconclusive";
-    }
-    return gradeIntervalPrediction(interval, link.predicts);
-  }
-  if (link.direction === "opposite") {
-    if (check.verdict === "supports") return "contradicts";
-    if (check.verdict === "contradicts") return "supports";
-  }
-  return check.verdict;
+  return resolveEffectiveLinkVerdict(check, link);
 }
 
 function mapPlainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
@@ -818,7 +797,12 @@ export function EvidenceDrawer({
 
     const prevDetail = detailsRef.current[targetCheckId];
     const beforeMetrics = prevDetail?.result?.metrics ?? check.result?.metrics;
-    const beforeVerdict = computeEffectiveVerdict(check, link);
+    const beforeVerdict = computeEffectiveVerdict(
+      check,
+      link,
+      evaluatedClaim?.claim,
+      evaluated.project.claims,
+    );
 
     try {
       const response: V2UpdateParamsResponse = await updateV2CheckParams(
@@ -858,6 +842,11 @@ export function EvidenceDrawer({
         `${targetProjectId}::${targetCheckId}::${makeCheckRunKey(response.check)}`,
       );
       setDetailsByCheckId((prev) => ({ ...prev, [targetCheckId]: nextDetail }));
+      const afterClaim =
+        evaluatedClaim === undefined
+          ? undefined
+          : (response.state.evaluated.claims.find((item) => item.claim.id === evaluatedClaim.claim.id)?.claim ??
+            evaluatedClaim.claim);
       setRerunFeedbackByCheckId((prev) => ({
         ...prev,
         [targetCheckId]: {
@@ -865,7 +854,12 @@ export function EvidenceDrawer({
           diff: response.diff,
           metricChanges: computeMetricChanges(beforeMetrics, response.check.result?.metrics),
           verdictBefore: beforeVerdict,
-          verdictAfter: computeEffectiveVerdict(response.check, link),
+          verdictAfter: computeEffectiveVerdict(
+            response.check,
+            link,
+            afterClaim,
+            response.state.evaluated.project.claims,
+          ),
         },
       }));
     } catch (err) {
@@ -1400,7 +1394,12 @@ export function EvidenceDrawer({
               const checkDetail = detailsByCheckId[check.id];
               const checkFreshness = evaluated.checkFreshness[check.id];
               const isStale = checkFreshness?.isStale === true || check.verdict === "stale";
-              const effVerdict = computeEffectiveVerdict(check, link);
+              const effVerdict = computeEffectiveVerdict(
+                check,
+                link,
+                evaluatedClaim?.claim,
+                evaluated.project.claims,
+              );
               const verdictDisplay = formatEffectiveVerdictDisplay(effVerdict, isStale);
               const rawRoleLabel = formatEvidenceRoleLabel(link.role).trim();
               const roleLabel = isPassageCheck
@@ -1478,6 +1477,10 @@ export function EvidenceDrawer({
                           rel="noopener noreferrer"
                           className="v2-detail-source-link"
                           title={safeFetchedUrl}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            openExternalUrlSafely(safeFetchedUrl);
+                          }}
                         >
                           <span>{fetchedMeta?.host ?? "Online source"}</span>
                           <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
@@ -2222,33 +2225,39 @@ export function EvidenceDrawer({
         </section>
       )}
 
-      {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (
-        <details className="v2-repro-details">
-          <summary className="v2-repro-summary">
-            Sampling independence ({evaluatedClaim.predicates.K} independent{" "}
-            {evaluatedClaim.predicates.K === 1 ? "dataset" : "datasets"})
-          </summary>
-          <div className="v2-repro-body">
-            <div className="v2-matrix-list">
-              {evaluatedClaim.pairwiseRelations.map((pair, idx) => (
-                <div key={`${pair.a}-${pair.b}-${idx}`} className="v2-matrix-row">
-                  <div className="v2-matrix-pair-head">
-                    <span className="v2-matrix-pair-ids">
-                      <code>{pair.a}</code>
-                      <span className="v2-muted-sep">vs</span>
-                      <code>{pair.b}</code>
-                    </span>
-                    <span className={`v2-relation-badge v2-relation-badge--${pair.relation.relation}`}>
-                      {RELATION_LABEL[pair.relation.relation]}
-                    </span>
+      {evaluatedClaim !== undefined && evaluatedClaim.pairwiseRelations.length > 0 && (() => {
+        const dataK = evaluatedClaim.measuredDataK ?? evaluatedClaim.predicates.K;
+        const independenceLabel =
+          dataK > 0
+            ? `${dataK} independent ${dataK === 1 ? "dataset" : "datasets"}`
+            : `${evaluatedClaim.predicates.K} ${evaluatedClaim.predicates.K === 1 ? "paper source" : "paper sources"}`;
+        return (
+          <details className="v2-repro-details">
+            <summary className="v2-repro-summary">
+              Sampling independence ({independenceLabel})
+            </summary>
+            <div className="v2-repro-body">
+              <div className="v2-matrix-list">
+                {evaluatedClaim.pairwiseRelations.map((pair, idx) => (
+                  <div key={`${pair.a}-${pair.b}-${idx}`} className="v2-matrix-row">
+                    <div className="v2-matrix-pair-head">
+                      <span className="v2-matrix-pair-ids">
+                        <code>{pair.a}</code>
+                        <span className="v2-muted-sep">vs</span>
+                        <code>{pair.b}</code>
+                      </span>
+                      <span className={`v2-relation-badge v2-relation-badge--${pair.relation.relation}`}>
+                        {RELATION_LABEL[pair.relation.relation]}
+                      </span>
+                    </div>
+                    <p className="v2-matrix-reason">{pair.relation.reason}</p>
                   </div>
-                  <p className="v2-matrix-reason">{pair.relation.reason}</p>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          </div>
-        </details>
-      )}
+          </details>
+        );
+      })()}
     </section>
   );
 }

@@ -1,26 +1,32 @@
 // Reproducible bundle exporter and standalone zero-dependency run_all.py generator for Deep Dive v2.
 
-import { chmod, copyFile, lstat, mkdir, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { V2ExportReferenceSource } from "./api-types.ts";
 import { PLOT_STYLE_FILE, resolvePlotStylePath } from "./check-runner.ts";
-import { renderDraftMarkdown } from "./draft-renderer.ts";
+import { renderDraftHtml, renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
 import { parseValueRefs } from "./live-values.ts";
 import { REQUIREMENTS_LOCK_FILE, resolveRequirementsLockPath } from "./python-env.ts";
 import {
   assertSafeRelativePath,
+  DEFAULT_QUESTION_ID,
+  getClaimQuestionIds,
+  getNormalizedProjectQuestions,
   readOnDiskCheckHashes,
   readProject,
   resolveSafeProjectPath,
   sha256File,
+  syncPrimaryQuestionMirrors,
+  withProjectLock,
 } from "./store.ts";
-import type { FetchedSourceRecord } from "./types.ts";
+import type { Check, DraftProject, FetchedSourceRecord, OnDiskCheckHashes } from "./types.ts";
 
 const DEFAULT_TOLERANCE = 1e-6;
 const PROJECT_FILE = "project.json";
 const CLAIMS_FILE = "claims.json";
 const DRAFT_MD_FILE = "DRAFT.md";
+const DRAFT_HTML_FILE = "DRAFT.html";
 const SOURCES_DIR = "sources";
 const CHECKS_DIR = "checks";
 const EXPECTED_DIR = "expected";
@@ -34,6 +40,8 @@ const RUN_ALL_FILE = "run_all.py";
 
 export interface ExportBundleOptions {
   tolerance?: number;
+  /** Optional hash reader override used by tests to simulate mid-export source drift cleanly. */
+  readOnDiskHashesFn?: typeof readOnDiskCheckHashes;
 }
 
 export interface SkippedExportCheck {
@@ -148,7 +156,7 @@ async function findSourcesMatchingHashes(
   projectDir: string,
   targetHashes: ReadonlySet<string>,
   alreadySelected: ReadonlySet<string>,
-): Promise<string[]> {
+): Promise<Array<{ relPath: string; hash: string }>> {
   if (targetHashes.size === 0) {
     return [];
   }
@@ -164,7 +172,7 @@ async function findSourcesMatchingHashes(
     throw err;
   }
 
-  const matched: string[] = [];
+  const matched: Array<{ relPath: string; hash: string }> = [];
 
   async function walk(currentDir: string, relPrefix: string): Promise<void> {
     const entries = await readdir(currentDir);
@@ -187,7 +195,7 @@ async function findSourcesMatchingHashes(
         if (targetInfo.isFile() && !alreadySelected.has(relPath)) {
           const hash = await sha256File(targetReal);
           if (targetHashes.has(hash)) {
-            matched.push(relPath);
+            matched.push({ relPath, hash });
           }
         }
         continue;
@@ -198,7 +206,7 @@ async function findSourcesMatchingHashes(
       } else if (entryStat.isFile() && !alreadySelected.has(relPath)) {
         const hash = await sha256File(fullPath);
         if (targetHashes.has(hash)) {
-          matched.push(relPath);
+          matched.push({ relPath, hash });
         }
       }
     }
@@ -213,6 +221,111 @@ async function copyFileIntoDest(sourcePath: string, destRoot: string, relPath: s
   const targetPath = path.join(destRoot, ...safeRel.split("/"));
   await mkdir(path.dirname(targetPath), { recursive: true });
   await copyFile(sourcePath, targetPath);
+}
+
+function sanitizeExportLogTail(raw: string): string {
+  return raw
+    .replace(/\b(?:HOME_DIR|BOARD|CACHE|ALLOW_READ(?:_FILE)?_\d+|SSH_SOCK_\d+)=[^\s"'`]+/g, "[redacted]")
+    .replace(/\bHOME_DIR\b/g, "[redacted]")
+    .replace(/(?:\/usr\/bin\/)?sandbox-exec(?:\s+-[fp]\s+(?:"[^"]*"|'[^']*'|\S+))?/g, "[sandbox]")
+    .replace(/(?:\/private)?\/Users\/[^/\s"'`]+/g, "~")
+    .replace(/\/home\/[^/\s"'`]+/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~")
+    .replace(/(?:\/private)?\/var\/folders\/[^\s"'`]+/g, "[tmp]")
+    .replace(/[^\s"'`]*\.sb\b/g, "[sandbox-profile]");
+}
+
+function sanitizeCheckForExport(check: Check): Check {
+  const sanitizedDataUnit =
+    Object.keys(check.dataUnit.rowFingerprintCounts).length > 0
+      ? { ...check.dataUnit, rowFingerprintCounts: {} }
+      : check.dataUnit;
+  if (!check.lastRun) {
+    return sanitizedDataUnit === check.dataUnit ? check : { ...check, dataUnit: sanitizedDataUnit };
+  }
+  const rawArgs = check.lastRun.args.filter((a): a is string => typeof a === "string");
+  const scriptIdx = rawArgs.findIndex((arg) => arg === DEFAULT_SCRIPT_FILE || path.basename(arg) === DEFAULT_SCRIPT_FILE);
+  const sanitizedArgs =
+    scriptIdx !== -1
+      ? rawArgs.slice(scriptIdx).map((arg) => (path.isAbsolute(arg) ? path.basename(arg) : arg))
+      : [DEFAULT_SCRIPT_FILE, "--params", DEFAULT_PARAMS_FILE, "--out", DEFAULT_OUT_DIR];
+  return {
+    ...check,
+    dataUnit: sanitizedDataUnit,
+    lastRun: {
+      ...check.lastRun,
+      command: "python3",
+      args: sanitizedArgs,
+      ...(typeof check.lastRun.stdoutTail === "string"
+        ? { stdoutTail: sanitizeExportLogTail(check.lastRun.stdoutTail) }
+        : {}),
+      ...(typeof check.lastRun.stderrTail === "string"
+        ? { stderrTail: sanitizeExportLogTail(check.lastRun.stderrTail) }
+        : {}),
+    },
+  };
+}
+
+function serializeExportedProjectMeta(exportProject: DraftProject): string {
+  const meta = {
+    schemaVersion: exportProject.schemaVersion,
+    id: exportProject.id,
+    title: exportProject.title,
+    question: exportProject.question.trim(),
+    ...(exportProject.questions !== undefined && exportProject.questions.length > 0
+      ? { questions: exportProject.questions }
+      : {}),
+    ...(exportProject.previousQuestion !== undefined ? { previousQuestion: exportProject.previousQuestion } : {}),
+    ...(exportProject.questionSuggestion !== undefined ? { questionSuggestion: exportProject.questionSuggestion } : {}),
+    ...(exportProject.dismissedQuestionSuggestions !== undefined &&
+    exportProject.dismissedQuestionSuggestions.length > 0
+      ? { dismissedQuestionSuggestions: exportProject.dismissedQuestionSuggestions }
+      : {}),
+    scopeNotes: exportProject.scopeNotes,
+    requireBreakItForReplication: exportProject.requireBreakItForReplication,
+    ...(exportProject.overviewSummary !== undefined ? { overviewSummary: exportProject.overviewSummary } : {}),
+    ...(exportProject.suggestedQuestions !== undefined ? { suggestedQuestions: exportProject.suggestedQuestions } : {}),
+    ...(exportProject.answerSummary !== undefined ? { answerSummary: exportProject.answerSummary } : {}),
+    ...(exportProject.fetchedSources !== undefined && exportProject.fetchedSources.length > 0
+      ? { fetchedSources: exportProject.fetchedSources }
+      : {}),
+    createdAt: exportProject.createdAt,
+    updatedAt: exportProject.updatedAt,
+  };
+  return `${JSON.stringify(meta, null, 2)}\n`;
+}
+
+function serializeExportedClaimsDoc(exportProject: DraftProject): string {
+  const claimsDoc = {
+    schemaVersion: exportProject.schemaVersion,
+    claims: exportProject.claims,
+    trackedChanges: exportProject.trackedChanges,
+  };
+  return `${JSON.stringify(claimsDoc, null, 2)}\n`;
+}
+
+async function copyFileIntoDestAndVerifyHash(
+  sourcePath: string,
+  destRoot: string,
+  relPath: string,
+  expectedHash: string,
+  label: string,
+): Promise<void> {
+  const safeRel = assertSafeRelativePath(relPath, "export destination relative path");
+  const targetPath = path.join(destRoot, ...safeRel.split("/"));
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  await copyFile(sourcePath, targetPath);
+  const actualHash = await sha256File(targetPath);
+  if (actualHash !== expectedHash) {
+    throw new Error(`Cannot export bundle: ${label} changed during export`);
+  }
+}
+
+async function writeTextIntoDest(content: string, destRoot: string, relPath: string): Promise<void> {
+  const safeRel = assertSafeRelativePath(relPath, "export destination relative path");
+  const targetPath = path.join(destRoot, ...safeRel.split("/"));
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  await writeFile(targetPath, content, "utf8");
 }
 
 function buildRunAllPython(defaultTolerance: number): string {
@@ -241,7 +354,10 @@ VALID_RESULT_VERDICTS = frozenset({"supports", "contradicts", "fragile", "inconc
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 TABLE_EXPR_RE = re.compile(r"^table\\[([^\\]]+)\\]\\.([A-Za-z0-9_.-]+)(?::(.*))?$")
 METRIC_EXPR_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?::(.*))?$")
-PRECISION_RE = re.compile(r"^\\.([0-6])f$")
+FIXED_OR_PERCENT_RE = re.compile(r"^(\\+)?(,)?(?:\\.(\\d+))?(f|%)$")
+INT_FORMAT_RE = re.compile(r"^(\\+)?(,)?d$")
+GENERAL_FORMAT_RE = re.compile(r"^(\\+)?(,)?(?:\\.(\\d+))?g$")
+SCIENTIFIC_FORMAT_RE = re.compile(r"^(\\+)?(?:\\.(\\d+))?e$")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
@@ -642,21 +758,201 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
     return mismatches
 
 
-def _format_half_away_from_zero(value: int | float, precision: int) -> str:
+def _parse_format_spec(spec: str) -> dict[str, Any] | None:
+    if spec == "s":
+        return {"type": "s"}
+    fixed_match = FIXED_OR_PERCENT_RE.match(spec)
+    if fixed_match:
+        explicit_sign = fixed_match.group(1) == "+"
+        thousands_sep = fixed_match.group(2) == ","
+        precision_digits = fixed_match.group(3)
+        fmt_type = fixed_match.group(4)
+        precision: int | None = None
+        if precision_digits is not None:
+            precision = int(precision_digits)
+            if precision < 0 or precision > 6:
+                return None
+        return {
+            "type": fmt_type,
+            "precision": precision,
+            "explicitSign": explicit_sign,
+            "thousandsSep": thousands_sep,
+        }
+    int_match = INT_FORMAT_RE.match(spec)
+    if int_match:
+        return {
+            "type": "d",
+            "precision": 0,
+            "explicitSign": int_match.group(1) == "+",
+            "thousandsSep": int_match.group(2) == ",",
+        }
+    general_match = GENERAL_FORMAT_RE.match(spec)
+    if general_match:
+        precision_digits = general_match.group(3)
+        precision = None
+        if precision_digits is not None:
+            precision = int(precision_digits)
+            if precision < 1 or precision > 6:
+                return None
+        return {
+            "type": "g",
+            "precision": precision,
+            "explicitSign": general_match.group(1) == "+",
+            "thousandsSep": general_match.group(2) == ",",
+        }
+    sci_match = SCIENTIFIC_FORMAT_RE.match(spec)
+    if sci_match:
+        precision_digits = sci_match.group(2)
+        precision = None
+        if precision_digits is not None:
+            precision = int(precision_digits)
+            if precision < 0 or precision > 6:
+                return None
+        return {
+            "type": "e",
+            "precision": precision,
+            "explicitSign": sci_match.group(1) == "+",
+            "thousandsSep": False,
+        }
+    return None
+
+
+def _scale_half_away_from_zero(value: int | float, precision: int, extra_power_of_10: int = 0) -> tuple[bool, str]:
     val_f = float(value)
     if not math.isfinite(val_f):
         raise ValueError(f"Cannot format non-finite number: {value!r}")
     if val_f == 0.0:
-        return "0" if precision == 0 else "0." + "0" * precision
+        return False, ("0" if precision == 0 else "0." + "0" * precision)
     exp_mag = abs(int(math.floor(math.log10(abs(val_f)))))
     with localcontext() as ctx:
-        ctx.prec = max(60, exp_mag + precision + 20)
-        dec = Decimal(str(val_f))
+        ctx.prec = max(60, exp_mag + abs(extra_power_of_10) + precision + 20)
+        dec = Decimal(str(abs(val_f)))
+        if extra_power_of_10 != 0:
+            dec = dec.scaleb(extra_power_of_10)
         quant = Decimal("1") if precision == 0 else Decimal("1." + "0" * precision)
         rounded = dec.quantize(quant, rounding=ROUND_HALF_UP)
         if rounded == 0:
-            return "0" if precision == 0 else "0." + "0" * precision
-        return f"{rounded:.{precision}f}"
+            return False, ("0" if precision == 0 else "0." + "0" * precision)
+        return val_f < 0.0, f"{rounded:.{precision}f}"
+
+
+def _add_thousands_grouping(unsigned_decimal: str) -> str:
+    if "." in unsigned_decimal:
+        int_part, frac_part = unsigned_decimal.split(".", 1)
+        return f"{int(int_part):,}.{frac_part}"
+    return f"{int(unsigned_decimal):,}"
+
+
+def _apply_formatted_sign(
+    unsigned_str: str,
+    is_negative_result: bool,
+    original_value: float,
+    explicit_sign: bool,
+) -> str:
+    if is_negative_result:
+        return f"-{unsigned_str}"
+    if explicit_sign and original_value >= 0.0 and not (original_value == 0.0 and math.copysign(1.0, original_value) < 0.0):
+        return f"+{unsigned_str}"
+    return unsigned_str
+
+
+def _format_general_numeric(value: int | float, sig_figs: int, explicit_sign: bool, thousands_sep: bool) -> str:
+    val_f = float(value)
+    if val_f == 0.0:
+        return _apply_formatted_sign("0", False, val_f, explicit_sign)
+    is_negative = val_f < 0.0
+    with localcontext() as ctx:
+        ctx.prec = 60
+        dec = Decimal(str(abs(val_f))).normalize()
+        tup = dec.as_tuple()
+        digits = "".join(str(d) for d in tup.digits)
+        exp = len(digits) - 1 + int(tup.exponent)
+    if len(digits) <= sig_figs:
+        rounded_digits = digits
+    else:
+        kept = digits[:sig_figs]
+        next_digit = digits[sig_figs]
+        rounded_int = int(kept) + (1 if next_digit >= "5" else 0)
+        rounded_digits = str(rounded_int)
+        if len(rounded_digits) > sig_figs:
+            rounded_digits = rounded_digits[:sig_figs]
+            exp += 1
+    if exp < -4 or exp >= sig_figs:
+        trimmed = rounded_digits.rstrip("0") or "0"
+        mantissa = trimmed if len(trimmed) == 1 else f"{trimmed[0]}.{trimmed[1:]}"
+        exp_sign = "+" if exp >= 0 else "-"
+        unsigned = f"{mantissa}e{exp_sign}{abs(exp)}"
+        return _apply_formatted_sign(unsigned, is_negative, val_f, explicit_sign)
+    if exp < 0:
+        frac = ("0" * (-exp - 1) + rounded_digits).rstrip("0")
+        unsigned = f"0.{frac}" if frac else "0"
+    else:
+        padded = rounded_digits.ljust(exp + 1, "0")
+        raw_int = padded[: exp + 1]
+        int_part = _add_thousands_grouping(raw_int) if thousands_sep else raw_int
+        frac_part = padded[exp + 1 :].rstrip("0")
+        unsigned = f"{int_part}.{frac_part}" if frac_part else int_part
+    return _apply_formatted_sign(unsigned, is_negative, val_f, explicit_sign)
+
+
+def _format_scientific_numeric(value: int | float, precision: int, explicit_sign: bool) -> str:
+    val_f = float(value)
+    if val_f == 0.0:
+        mantissa = "0" if precision == 0 else "0." + "0" * precision
+        return _apply_formatted_sign(f"{mantissa}e+0", False, val_f, explicit_sign)
+    is_negative = val_f < 0.0
+    sig_figs = precision + 1
+    with localcontext() as ctx:
+        ctx.prec = 60
+        dec = Decimal(str(abs(val_f))).normalize()
+        tup = dec.as_tuple()
+        digits = "".join(str(d) for d in tup.digits)
+        exp = len(digits) - 1 + int(tup.exponent)
+    if len(digits) <= sig_figs:
+        rounded_digits = digits.ljust(sig_figs, "0")
+    else:
+        kept = digits[:sig_figs]
+        next_digit = digits[sig_figs]
+        rounded_int = int(kept) + (1 if next_digit >= "5" else 0)
+        rounded_digits = str(rounded_int)
+        if len(rounded_digits) > sig_figs:
+            rounded_digits = rounded_digits[:sig_figs]
+            exp += 1
+    mantissa = rounded_digits if precision == 0 else f"{rounded_digits[0]}.{rounded_digits[1:]}"
+    exp_sign = "+" if exp >= 0 else "-"
+    return _apply_formatted_sign(f"{mantissa}e{exp_sign}{abs(exp)}", is_negative, val_f, explicit_sign)
+
+
+def _format_numeric_value(value: int | float, format_spec: dict[str, Any]) -> str:
+    val_f = float(value)
+    if not math.isfinite(val_f):
+        raise ValueError(f"Cannot format non-finite number: {value!r}")
+    fmt_type = format_spec["type"]
+    explicit_sign = bool(format_spec.get("explicitSign"))
+    thousands_sep = bool(format_spec.get("thousandsSep"))
+    if fmt_type == "s":
+        return _serialize_scalar(value)
+    if fmt_type == "f":
+        precision = 6 if format_spec.get("precision") is None else int(format_spec["precision"])
+        is_neg, unsigned = _scale_half_away_from_zero(value, precision, 0)
+        grouped = _add_thousands_grouping(unsigned) if thousands_sep else unsigned
+        return _apply_formatted_sign(grouped, is_neg, val_f, explicit_sign)
+    if fmt_type == "%":
+        precision = 6 if format_spec.get("precision") is None else int(format_spec["precision"])
+        is_neg, unsigned = _scale_half_away_from_zero(value, precision, 2)
+        grouped = _add_thousands_grouping(unsigned) if thousands_sep else unsigned
+        return f"{_apply_formatted_sign(grouped, is_neg, val_f, explicit_sign)}%"
+    if fmt_type == "d":
+        is_neg, unsigned = _scale_half_away_from_zero(value, 0, 0)
+        grouped = _add_thousands_grouping(unsigned) if thousands_sep else unsigned
+        return _apply_formatted_sign(grouped, is_neg, val_f, explicit_sign)
+    if fmt_type == "g":
+        sig_figs = 6 if format_spec.get("precision") is None else int(format_spec["precision"])
+        return _format_general_numeric(value, sig_figs, explicit_sign, thousands_sep)
+    if fmt_type == "e":
+        precision = 6 if format_spec.get("precision") is None else int(format_spec["precision"])
+        return _format_scientific_numeric(value, precision, explicit_sign)
+    raise ValueError(f"Unsupported format type: {fmt_type!r}")
 
 
 def _verify_claim_live_values(
@@ -731,7 +1027,7 @@ def _verify_claim_live_values(
                 claim_had_error = True
                 continue
 
-            precision: int | None = None
+            parsed_format_spec: dict[str, Any] | None = None
             raw_val: Any = None
             key_label = ""
 
@@ -747,12 +1043,11 @@ def _verify_claim_live_values(
                     claim_had_error = True
                     continue
                 if fmt_spec is not None:
-                    p_match = PRECISION_RE.match(fmt_spec)
-                    if not p_match:
+                    parsed_format_spec = _parse_format_spec(fmt_spec)
+                    if parsed_format_spec is None:
                         errors.append(f"claim {claim_id}: invalid format specifier {fmt_spec!r} in {raw!r}")
                         claim_had_error = True
                         continue
-                    precision = int(p_match.group(1))
                 table = result.get("table")
                 if not isinstance(table, dict):
                     errors.append(f"claim {claim_id}: check {check_id!r} has no table for {raw!r}")
@@ -793,12 +1088,11 @@ def _verify_claim_live_values(
                     continue
                 metric_key, fmt_spec = match.group(1), match.group(2)
                 if fmt_spec is not None:
-                    p_match = PRECISION_RE.match(fmt_spec)
-                    if not p_match:
+                    parsed_format_spec = _parse_format_spec(fmt_spec)
+                    if parsed_format_spec is None:
                         errors.append(f"claim {claim_id}: invalid format specifier {fmt_spec!r} in {raw!r}")
                         claim_had_error = True
                         continue
-                    precision = int(p_match.group(1))
                 metrics = result.get("metrics", {})
                 if metric_key not in metrics:
                     errors.append(f"claim {claim_id}: missing metric {metric_key!r} for {raw!r}")
@@ -813,12 +1107,12 @@ def _verify_claim_live_values(
                     claim_had_error = True
                     continue
                 formatted = (
-                    _format_half_away_from_zero(raw_val, precision)
-                    if precision is not None
+                    _format_numeric_value(raw_val, parsed_format_spec)
+                    if parsed_format_spec is not None
                     else _serialize_scalar(raw_val)
                 )
             else:
-                if precision is not None:
+                if parsed_format_spec is not None and parsed_format_spec["type"] != "s":
                     errors.append(f"claim {claim_id}: numeric format specifier used on non-numeric value for {raw!r}")
                     claim_had_error = True
                     continue
@@ -1042,6 +1336,10 @@ def main() -> int:
         if kind not in ("data", "passage"):
             errors.append(f"manifest: unsupported check kind {kind!r} for {cid!r}")
             continue
+        manifest_verdict = entry.get("verdict")
+        if not isinstance(manifest_verdict, str) or manifest_verdict not in VALID_RESULT_VERDICTS:
+            errors.append(f"manifest: invalid verdict {manifest_verdict!r} for {cid!r}")
+            continue
         manifest_checks_by_id[cid] = entry
 
     manifest_claims_by_id: dict[str, dict[str, Any]] = {}
@@ -1177,6 +1475,10 @@ def main() -> int:
             elif last_run.get("paramsHash") != actual_params_hash:
                 errors.append(
                     f"{cid}: {params_rel} hash does not match check.json lastRun.paramsHash"
+                )
+            if check.get("verdict") != manifest_entry.get("verdict"):
+                errors.append(
+                    f"{cid}: check.json verdict mismatch against manifest (expected {manifest_entry.get('verdict')!r}, got {check.get('verdict')!r})"
                 )
             ordered_checks.append((cid, check, manifest_entry))
         elif kind == "passage":
@@ -1376,6 +1678,21 @@ def main() -> int:
             )
             errors.extend(live_errors)
 
+        # Step 4b: Confirm every exported check's replayed/verified verdict matches expected/manifest.json.
+        if not errors:
+            verified_verdicts_by_id: dict[str, Any] = {
+                item["checkId"]: item.get("verdict") for item in verified_checks
+            }
+            for cid, _out_dest, _tmp_out, actual_payload, _result_hash in staged_to_publish:
+                verified_verdicts_by_id[cid] = actual_payload.get("verdict")
+            for cid, manifest_entry in sorted(manifest_checks_by_id.items()):
+                if cid not in verified_verdicts_by_id:
+                    errors.append(f"{cid}: missing verified replay verdict for manifest check")
+                elif verified_verdicts_by_id[cid] != manifest_entry.get("verdict"):
+                    errors.append(
+                        f"{cid}: replayed verdict mismatch against manifest (expected {manifest_entry.get('verdict')!r}, got {verified_verdicts_by_id[cid]!r})"
+                    )
+
         # Step 5: Only publish outputs into checks/<id>/out/ AFTER all verification checks succeed.
         if not errors:
             for cid, out_dest, tmp_out, actual_payload, result_hash in staged_to_publish:
@@ -1424,342 +1741,584 @@ export async function exportReproducibleBundle(
 
   const resolvedDestDir = await validateDestinationDir(projectDir, destDir);
 
-  const project = await readProject(projectDir);
-  const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
-  const evaluated = evaluateProject(project, onDiskHashes);
+  // Stage the complete export bundle in a temporary sibling directory and atomically rename into resolvedDestDir
+  // only after all files are written and verified so interrupted/failed exports never leave partial bundles behind.
+  const destParentDir = path.dirname(resolvedDestDir);
+  await mkdir(destParentDir, { recursive: true });
+  const stagingDir = await mkdtemp(path.join(destParentDir, `.${path.basename(resolvedDestDir)}.export-staging-`));
 
-  const allCheckIds = Object.keys(project.checks).sort();
-  const requiredCheckIds = new Set<string>();
-  const activeLinkedCheckIds = new Set<string>();
-  for (const claim of project.claims) {
-    if (claim.retiredAt !== undefined) continue;
-    for (const ref of parseValueRefs(claim.text).refs) {
-      requiredCheckIds.add(ref.checkId);
-      activeLinkedCheckIds.add(ref.checkId);
-    }
-    for (const link of claim.evidence) {
-      activeLinkedCheckIds.add(link.checkId);
-      if (link.role === "primary" || link.role === "replication" || link.role === "control") {
-        requiredCheckIds.add(link.checkId);
+  let exportedSources: string[] = [];
+  let exportedChecks: string[] = [];
+  let skippedChecks: SkippedExportCheck[] = [];
+  let warnings: string[] = [];
+  let referenceSources: V2ExportReferenceSource[] = [];
+
+  try {
+    // Hold the project lock across snapshot capture, hash verification, and file staging so every
+    // generated artifact (project.json, claims.json, DRAFT.md, DRAFT.html, manifest, checks, sources)
+    // reflects one immutable, filtered snapshot with zero mid-export drift.
+    await withProjectLock(projectDir, async () => {
+      const project = await readProject(projectDir);
+      const readHashes = options?.readOnDiskHashesFn ?? readOnDiskCheckHashes;
+      const onDiskHashes = await readHashes(projectDir, project);
+      const evaluated = evaluateProject(project, onDiskHashes);
+
+      const liveClaims = project.claims.filter((claim) => claim.retiredAt === undefined);
+      const liveClaimIds = new Set(liveClaims.map((claim) => claim.id));
+
+      const allCheckIds = Object.keys(project.checks).sort();
+      const requiredCheckIds = new Set<string>();
+      const activeLinkedCheckIds = new Set<string>();
+      const retiredLinkedCheckIds = new Set<string>();
+      for (const claim of project.claims) {
+        if (claim.retiredAt !== undefined) {
+          for (const ref of parseValueRefs(claim.text).refs) {
+            retiredLinkedCheckIds.add(ref.checkId);
+          }
+          for (const link of claim.evidence) {
+            retiredLinkedCheckIds.add(link.checkId);
+          }
+          continue;
+        }
+        for (const ref of parseValueRefs(claim.text).refs) {
+          requiredCheckIds.add(ref.checkId);
+          activeLinkedCheckIds.add(ref.checkId);
+        }
+        for (const link of claim.evidence) {
+          activeLinkedCheckIds.add(link.checkId);
+          if (link.role === "primary" || link.role === "replication" || link.role === "control") {
+            requiredCheckIds.add(link.checkId);
+          }
+        }
       }
-    }
-  }
-  for (const checkId of activeLinkedCheckIds) {
-    if (!Object.hasOwn(project.checks, checkId)) {
-      throw new Error(`Cannot export bundle: active claim depends on missing check "${checkId}"`);
-    }
-  }
-
-  const exportedChecks: string[] = [];
-  const skippedChecks: SkippedExportCheck[] = [];
-  const warnings: string[] = [];
-  const dataCheckCopySpecs: Array<{
-    checkId: string;
-    checkJsonFull: string;
-    scriptRel: string;
-    scriptFull: string;
-    paramsRel: string;
-    paramsFull: string;
-    outRel: string;
-    resultFull: string;
-  }> = [];
-  const passageCheckCopySpecs: Array<{
-    checkId: string;
-    checkJsonFull: string;
-    cropRel?: string;
-    cropFull?: string;
-  }> = [];
-
-  const requiredSources = new Set<string>();
-  const lineageHashes = new Set<string>();
-
-  // Fetched publisher PDFs under sources/fetched/ are listed in manifest.referenceSources
-  // instead of bundled into sources/ so publisher PDFs are never redistributed.
-  const fetchedPaperByRelPath = new Map<string, FetchedSourceRecord>();
-  for (const record of project.fetchedSources ?? []) {
-    if (record.kind !== "paper") continue;
-    const safeRel = assertSafeRelativePath(record.relPath, "project.fetchedSources.relPath");
-    if (safeRel.startsWith("fetched/")) {
-      fetchedPaperByRelPath.set(safeRel, record);
-    }
-  }
-
-  for (const checkId of allCheckIds) {
-    const check = project.checks[checkId]!;
-    const freshness = evaluated.checkFreshness[checkId];
-    if (freshness?.isStale) {
-      if (activeLinkedCheckIds.has(checkId)) {
-        throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
+      for (const change of project.trackedChanges) {
+        if (!liveClaimIds.has(change.claimId) || change.status === "rejected") {
+          for (const link of change.proposedEvidence ?? []) {
+            retiredLinkedCheckIds.add(link.checkId);
+          }
+          if (change.targetCheckId !== undefined) {
+            retiredLinkedCheckIds.add(change.targetCheckId);
+          }
+        }
       }
-      const reason = `Check is stale (${freshness.reasons.join("; ")})`;
-      skippedChecks.push({ checkId, reason });
-      warnings.push(`Skipped stale unreferenced/retired check "${checkId}": ${reason}`);
-      continue;
-    }
+      for (const checkId of activeLinkedCheckIds) {
+        if (!Object.hasOwn(project.checks, checkId)) {
+          throw new Error(`Cannot export bundle: active claim depends on missing check "${checkId}"`);
+        }
+      }
 
-    if (check.kind === "data") {
-      const isFailed = check.verdict === "failed" || !check.lastRun || check.lastRun.exitCode !== 0;
-      if (isFailed) {
-        if (requiredCheckIds.has(checkId)) {
+      exportedChecks = [];
+      skippedChecks = [];
+      warnings = [];
+      const manifestSkippedFailedChecks: SkippedExportCheck[] = [];
+      const exportedChecksMap: Record<string, Check> = {};
+      const dataCheckCopySpecs: Array<{
+        checkId: string;
+        scriptRel: string;
+        scriptFull: string;
+        scriptHash: string;
+        paramsRel: string;
+        paramsFull: string;
+        paramsHash: string;
+        outRel: string;
+        resultFull: string;
+        resultHash: string;
+      }> = [];
+      const passageCheckCopySpecs: Array<{
+        checkId: string;
+        cropRel?: string;
+        cropFull?: string;
+      }> = [];
+
+      const requiredSources = new Set<string>();
+      const referencedPaperSources = new Set<string>();
+      const lineageHashes = new Set<string>();
+      const evaluatedSourceHashes = new Map<string, string>();
+      const recordExpectedSourceHash = (sourceRel: string, hash: string, context: string): void => {
+        const existing = evaluatedSourceHashes.get(sourceRel);
+        if (existing !== undefined && existing !== hash) {
+          throw new Error(`Cannot export bundle: ${context} hash mismatch for source "${sourceRel}"`);
+        }
+        evaluatedSourceHashes.set(sourceRel, hash);
+      };
+
+      // Fetched publisher PDFs under sources/fetched/ are listed in manifest.referenceSources
+      // instead of bundled into sources/ so publisher PDFs are never redistributed.
+      const fetchedPaperByRelPath = new Map<string, FetchedSourceRecord>();
+      for (const record of project.fetchedSources ?? []) {
+        if (record.kind !== "paper") continue;
+        const safeRel = assertSafeRelativePath(record.relPath, "project.fetchedSources.relPath");
+        if (safeRel.startsWith("fetched/")) {
+          fetchedPaperByRelPath.set(safeRel, record);
+        }
+      }
+
+      for (const checkId of allCheckIds) {
+        const check = project.checks[checkId]!;
+        const freshness = evaluated.checkFreshness[checkId];
+        if (retiredLinkedCheckIds.has(checkId) && !activeLinkedCheckIds.has(checkId)) {
+          const reason = freshness?.isStale
+            ? `Check is stale (${freshness.reasons.join("; ")})`
+            : "Used only by dismissed or retired claim(s)";
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped dismissed/retired-only check "${checkId}": ${reason}`);
+          continue;
+        }
+        if (freshness?.isStale) {
+          if (activeLinkedCheckIds.has(checkId)) {
+            throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
+          }
+          const reason = `Check is stale (${freshness.reasons.join("; ")})`;
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped stale unreferenced/retired check "${checkId}": ${reason}`);
+          continue;
+        }
+
+        if (check.kind === "data") {
+          const isFailed = check.verdict === "failed" || !check.lastRun || check.lastRun.exitCode !== 0;
+          if (isFailed) {
+            if (requiredCheckIds.has(checkId)) {
+              if (!check.lastRun) {
+                throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
+              }
+              throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
+            }
+            const reason = check.summary.trim().length > 0 ? check.summary.trim() : "Data check is in failed state";
+            skippedChecks.push({ checkId, reason });
+            warnings.push(`Skipped failed non-supporting check "${checkId}": ${reason}`);
+            if (activeLinkedCheckIds.has(checkId)) {
+              manifestSkippedFailedChecks.push({ checkId, reason });
+            }
+            continue;
+          }
+        }
+
+        exportedChecks.push(checkId);
+        exportedChecksMap[checkId] = check;
+        const evaluatedCheckHashes = Object.hasOwn(onDiskHashes, checkId) ? onDiskHashes[checkId] : undefined;
+        if (evaluatedCheckHashes !== undefined) {
+          for (const [srcRel, srcHash] of Object.entries(evaluatedCheckHashes.sourceHashes)) {
+            if (srcHash !== undefined) {
+              recordExpectedSourceHash(srcRel, srcHash, `evaluated check "${checkId}"`);
+            }
+          }
+        }
+        for (const input of check.declaredInputs) {
+          const safeInput = assertSafeRelativePath(input, `check("${checkId}").declaredInputs entry`);
+          if (check.kind === "data" && fetchedPaperByRelPath.has(safeInput)) {
+            throw new Error(
+              `Cannot export bundle: data check "${checkId}" depends on fetched publisher PDF "${safeInput}", which cannot be redistributed in an export bundle`,
+            );
+          }
+          if (fetchedPaperByRelPath.has(safeInput)) {
+            referencedPaperSources.add(safeInput);
+          } else {
+            requiredSources.add(safeInput);
+          }
+        }
+        for (const hash of check.dataUnit.derivedFromHashes) {
+          if (hash.trim().length > 0) lineageHashes.add(hash.trim());
+        }
+        for (const hash of check.dataUnit.inputHashes) {
+          if (hash.trim().length > 0) lineageHashes.add(hash.trim());
+        }
+
+        if (check.kind === "data") {
           if (!check.lastRun) {
             throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
           }
-          throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
-        }
-        const reason = check.summary.trim().length > 0 ? check.summary.trim() : "Data check is in failed state";
-        skippedChecks.push({ checkId, reason });
-        warnings.push(`Skipped failed non-supporting check "${checkId}": ${reason}`);
-        continue;
-      }
-    }
+          for (const [recordedSrc, recordedHash] of Object.entries(check.lastRun.inputHashes)) {
+            const safeRecorded = assertSafeRelativePath(recordedSrc, `check("${checkId}").lastRun.inputHashes key`);
+            if (fetchedPaperByRelPath.has(safeRecorded)) {
+              throw new Error(
+                `Cannot export bundle: data check "${checkId}" depends on fetched publisher PDF "${safeRecorded}", which cannot be redistributed in an export bundle`,
+              );
+            }
+            requiredSources.add(safeRecorded);
+            recordExpectedSourceHash(safeRecorded, recordedHash, `check "${checkId}" lastRun.inputHashes`);
+          }
 
-    exportedChecks.push(checkId);
-    for (const input of check.declaredInputs) {
-      const safeInput = assertSafeRelativePath(input, `check("${checkId}").declaredInputs entry`);
-      if (check.kind === "data" && fetchedPaperByRelPath.has(safeInput)) {
-        throw new Error(
-          `Cannot export bundle: data check "${checkId}" depends on fetched publisher PDF "${safeInput}", which cannot be redistributed in an export bundle`,
-        );
-      }
-      requiredSources.add(safeInput);
-    }
-    for (const hash of check.dataUnit.derivedFromHashes) {
-      if (hash.trim().length > 0) lineageHashes.add(hash.trim());
-    }
-    for (const hash of check.dataUnit.inputHashes) {
-      if (hash.trim().length > 0) lineageHashes.add(hash.trim());
-    }
+          const scriptRel = resolveCheckScopedRelPath(checkId, check.scriptPath, DEFAULT_SCRIPT_FILE, "scriptPath");
+          const paramsRel = resolveCheckScopedRelPath(checkId, check.paramsPath, DEFAULT_PARAMS_FILE, "paramsPath");
+          const outRel = resolveCheckScopedRelPath(checkId, check.outDir, DEFAULT_OUT_DIR, "outDir");
 
-    const checkJsonFull = await resolveSafeProjectPath(
-      projectDir,
-      `${CHECKS_DIR}/${checkId}/${CHECK_FILE}`,
-      `checks/${checkId}/${CHECK_FILE}`,
-    );
+          const [scriptFull, paramsFull, resultFull] = await Promise.all([
+            resolveSafeProjectPath(projectDir, scriptRel, `check("${checkId}").scriptPath`),
+            resolveSafeProjectPath(projectDir, paramsRel, `check("${checkId}").paramsPath`),
+            resolveSafeProjectPath(projectDir, `${outRel}/${RESULT_FILE}`, `check("${checkId}").resultPath`),
+          ]);
+          for (const [label, full] of [
+            ["scriptPath", scriptFull],
+            ["paramsPath", paramsFull],
+            ["out/result.json", resultFull],
+          ] as const) {
+            const info = await stat(full);
+            if (!info.isFile()) {
+              throw new Error(`Cannot export bundle: check "${checkId}" ${label} is not a regular file`);
+            }
+          }
+          const scriptHash = evaluatedCheckHashes?.scriptHash;
+          const paramsHash = evaluatedCheckHashes?.paramsHash;
+          const resultHash = evaluatedCheckHashes?.resultHash;
+          if (scriptHash === undefined || paramsHash === undefined || resultHash === undefined) {
+            throw new Error(`Cannot export bundle: check "${checkId}" is missing evaluated file hashes`);
+          }
+          if (scriptHash !== check.lastRun.scriptHash || paramsHash !== check.lastRun.paramsHash) {
+            throw new Error(`Cannot export bundle: check "${checkId}" script or params changed since lastRun`);
+          }
 
-    if (check.kind === "data") {
-      if (!check.lastRun) {
-        throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
-      }
-      for (const recordedSrc of Object.keys(check.lastRun.inputHashes)) {
-        const safeRecorded = assertSafeRelativePath(recordedSrc, `check("${checkId}").lastRun.inputHashes key`);
-        if (fetchedPaperByRelPath.has(safeRecorded)) {
-          throw new Error(
-            `Cannot export bundle: data check "${checkId}" depends on fetched publisher PDF "${safeRecorded}", which cannot be redistributed in an export bundle`,
+          dataCheckCopySpecs.push({
+            checkId,
+            scriptRel,
+            scriptFull,
+            scriptHash,
+            paramsRel,
+            paramsFull,
+            paramsHash,
+            outRel,
+            resultFull,
+            resultHash,
+          });
+        } else {
+          if (!check.passage) {
+            throw new Error(`Cannot export bundle: passage check "${checkId}" is missing passage evidence`);
+          }
+          const passageSourceRel = assertSafeRelativePath(
+            check.passage.sourceFile,
+            `check("${checkId}").passage.sourceFile`,
           );
+          const isReferencePaper = fetchedPaperByRelPath.has(passageSourceRel);
+          if (isReferencePaper) {
+            referencedPaperSources.add(passageSourceRel);
+          } else {
+            requiredSources.add(passageSourceRel);
+          }
+          if (typeof check.passage.sourceHash === "string" && check.passage.sourceHash.trim().length > 0) {
+            recordExpectedSourceHash(passageSourceRel, check.passage.sourceHash.trim(), `passage check "${checkId}"`);
+          }
+          let cropRel: string | undefined;
+          let cropFull: string | undefined;
+          if (!isReferencePaper && check.passage.cropPath !== undefined) {
+            cropRel = assertSafeRelativePath(check.passage.cropPath, `check("${checkId}").passage.cropPath`);
+            const candidate = await resolveSafeProjectPath(projectDir, cropRel, `check("${checkId}").passage.cropPath`);
+            try {
+              const info = await stat(candidate);
+              if (info.isFile()) {
+                cropFull = candidate;
+              }
+            } catch (err) {
+              if (!isErrnoWithCode(err, "ENOENT")) throw err;
+            }
+          }
+          passageCheckCopySpecs.push({
+            checkId,
+            ...(cropRel !== undefined && cropFull !== undefined ? { cropRel, cropFull } : {}),
+          });
         }
-        requiredSources.add(safeRecorded);
       }
 
-      const scriptRel = resolveCheckScopedRelPath(checkId, check.scriptPath, DEFAULT_SCRIPT_FILE, "scriptPath");
-      const paramsRel = resolveCheckScopedRelPath(checkId, check.paramsPath, DEFAULT_PARAMS_FILE, "paramsPath");
-      const outRel = resolveCheckScopedRelPath(checkId, check.outDir, DEFAULT_OUT_DIR, "outDir");
+      // Include any parent sources in sources/ whose SHA-256 appears in derivedFromHashes or inputHashes,
+      // excluding fetched publisher PDFs that are exported by reference only.
+      const excludeFromLineage = new Set<string>([...requiredSources, ...fetchedPaperByRelPath.keys()]);
+      const lineageMatchedSources = await findSourcesMatchingHashes(projectDir, lineageHashes, excludeFromLineage);
+      for (const matched of lineageMatchedSources) {
+        requiredSources.add(matched.relPath);
+        recordExpectedSourceHash(matched.relPath, matched.hash, `lineage source "${matched.relPath}"`);
+      }
+      for (const refRel of fetchedPaperByRelPath.keys()) {
+        requiredSources.delete(refRel);
+      }
 
-      const [scriptFull, paramsFull, resultFull] = await Promise.all([
-        resolveSafeProjectPath(projectDir, scriptRel, `check("${checkId}").scriptPath`),
-        resolveSafeProjectPath(projectDir, paramsRel, `check("${checkId}").paramsPath`),
-        resolveSafeProjectPath(projectDir, `${outRel}/${RESULT_FILE}`, `check("${checkId}").resultPath`),
-      ]);
-      for (const [label, full] of [
-        ["scriptPath", scriptFull],
-        ["paramsPath", paramsFull],
-        ["out/result.json", resultFull],
-      ] as const) {
-        const info = await stat(full);
-        if (!info.isFile()) {
-          throw new Error(`Cannot export bundle: check "${checkId}" ${label} is not a regular file`);
+      exportedSources = Array.from(requiredSources).sort();
+      const resolvedSourcePaths = new Map<string, string>();
+      const exportedSourceHashes: Record<string, string> = {};
+      for (const sourceRel of exportedSources) {
+        const sourceFull = await resolveSafeSourceFile(projectDir, sourceRel, `source("${sourceRel}")`);
+        const expectedHash = evaluatedSourceHashes.get(sourceRel);
+        if (expectedHash === undefined) {
+          throw new Error(`Cannot export bundle: missing evaluated SHA-256 hash for source "${sourceRel}"`);
         }
+        resolvedSourcePaths.set(sourceRel, sourceFull);
+        exportedSourceHashes[sourceRel] = expectedHash;
       }
 
-      dataCheckCopySpecs.push({
-        checkId,
-        checkJsonFull,
-        scriptRel,
-        scriptFull,
-        paramsRel,
-        paramsFull,
-        outRel,
-        resultFull,
-      });
-    } else {
-      if (!check.passage) {
-        throw new Error(`Cannot export bundle: passage check "${checkId}" is missing passage evidence`);
-      }
-      const passageSourceRel = assertSafeRelativePath(check.passage.sourceFile, `check("${checkId}").passage.sourceFile`);
-      const isReferencePaper = fetchedPaperByRelPath.has(passageSourceRel);
-      if (!isReferencePaper) {
-        requiredSources.add(passageSourceRel);
-      }
-      let cropRel: string | undefined;
-      let cropFull: string | undefined;
-      if (!isReferencePaper && check.passage.cropPath !== undefined) {
-        cropRel = assertSafeRelativePath(check.passage.cropPath, `check("${checkId}").passage.cropPath`);
-        const candidate = await resolveSafeProjectPath(projectDir, cropRel, `check("${checkId}").passage.cropPath`);
+      const exportedSourceSet = new Set<string>(exportedSources);
+      referenceSources = [];
+      for (const refRel of Array.from(referencedPaperSources).sort()) {
+        const record = fetchedPaperByRelPath.get(refRel);
+        if (!record) continue;
+        const expectedHash = evaluatedSourceHashes.get(refRel) ?? record.sha256;
         try {
-          const info = await stat(candidate);
-          if (info.isFile()) {
-            cropFull = candidate;
+          const sourceFull = await resolveSafeSourceFile(projectDir, refRel, `referenceSource("${refRel}")`);
+          const liveHash = await sha256File(sourceFull);
+          if (liveHash !== expectedHash) {
+            throw new Error(
+              `Cannot export bundle: reference source "${refRel}" changed during export (expected ${expectedHash}, got ${liveHash})`,
+            );
           }
         } catch (err) {
-          if (!isErrnoWithCode(err, "ENOENT")) throw err;
+          if (!isErrnoWithCode(err, "ENOENT")) {
+            throw err;
+          }
+        }
+        referenceSources.push({
+          relPath: refRel,
+          title: record.title,
+          finalUrl: record.finalUrl,
+          sha256: expectedHash,
+          ...(record.doi !== undefined ? { doi: record.doi } : {}),
+          retrievedAt: record.retrievedAt,
+        });
+      }
+
+      const exportedFetchedSources = (project.fetchedSources ?? []).filter((record) => {
+        const safeRel = assertSafeRelativePath(record.relPath, "project.fetchedSources.relPath");
+        return exportedSourceSet.has(safeRel) || referencedPaperSources.has(safeRel);
+      });
+
+      const exportedOrActiveSkippedCheckIds = new Set<string>([
+        ...exportedChecks,
+        ...manifestSkippedFailedChecks.map((s) => s.checkId),
+      ]);
+      const exportedTrackedChanges = project.trackedChanges.filter((change) => {
+        if (!liveClaimIds.has(change.claimId)) return false;
+        if (change.targetCheckId !== undefined && !exportedOrActiveSkippedCheckIds.has(change.targetCheckId)) {
+          return false;
+        }
+        if (
+          change.proposedEvidence !== undefined &&
+          change.proposedEvidence.some((link) => !exportedOrActiveSkippedCheckIds.has(link.checkId))
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      // Build ONE immutable filtered exportProject snapshot: live claims only, exported checks only,
+      // referenced fetchedSources only, no private guidance or directionBrief, and no answers for
+      // questions with 0 exported claims or excluded dismissed/retired claims.
+      const normalizedQuestions = getNormalizedProjectQuestions(project);
+      const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+      const excludedQuestionIds = new Set<string>();
+      for (const claim of project.claims) {
+        if (claim.retiredAt !== undefined) {
+          for (const qId of getClaimQuestionIds(claim, primaryQuestionId)) {
+            excludedQuestionIds.add(qId);
+          }
         }
       }
-      passageCheckCopySpecs.push({
-        checkId,
-        checkJsonFull,
-        ...(cropRel !== undefined && cropFull !== undefined ? { cropRel, cropFull } : {}),
-      });
-    }
-  }
+      const liveCountByQuestionId = new Map<string, number>();
+      for (const claim of liveClaims) {
+        for (const qId of getClaimQuestionIds(claim, primaryQuestionId)) {
+          liveCountByQuestionId.set(qId, (liveCountByQuestionId.get(qId) ?? 0) + 1);
+        }
+      }
+      const shouldDropAnswerForQuestion = (questionId: string): boolean =>
+        (liveCountByQuestionId.get(questionId) ?? 0) === 0 || excludedQuestionIds.has(questionId);
+      const exportedQuestions =
+        project.questions !== undefined && project.questions.length > 0
+          ? normalizedQuestions.map((q) => {
+              if (!shouldDropAnswerForQuestion(q.id)) {
+                return q;
+              }
+              const { answerSummary: _droppedAns, answerBasis: _droppedBasis, ...restQ } = q;
+              return restQ;
+            })
+          : undefined;
 
-  // Include any parent sources in sources/ whose SHA-256 appears in derivedFromHashes or inputHashes,
-  // excluding fetched publisher PDFs that are exported by reference only.
-  const excludeFromLineage = new Set<string>([...requiredSources, ...fetchedPaperByRelPath.keys()]);
-  const lineageMatchedSources = await findSourcesMatchingHashes(projectDir, lineageHashes, excludeFromLineage);
-  for (const matched of lineageMatchedSources) {
-    requiredSources.add(matched);
-  }
-  for (const refRel of fetchedPaperByRelPath.keys()) {
-    requiredSources.delete(refRel);
-  }
+      const {
+        guidance: _omittedGuidance,
+        directionBrief: _omittedDirectionBrief,
+        fetchedSources: _rawFetchedSources,
+        answerSummary: rawAnswerSummary,
+        questions: _rawQuestions,
+        ...exportProjectBase
+      } = project;
+      const exportProjectRaw: DraftProject = {
+        ...exportProjectBase,
+        claims: liveClaims,
+        checks: exportedChecksMap,
+        trackedChanges: exportedTrackedChanges,
+        ...(exportedQuestions !== undefined ? { questions: exportedQuestions } : {}),
+        ...(exportedQuestions === undefined &&
+        rawAnswerSummary !== undefined &&
+        !shouldDropAnswerForQuestion(primaryQuestionId)
+          ? { answerSummary: rawAnswerSummary }
+          : {}),
+        ...(exportedFetchedSources.length > 0 ? { fetchedSources: exportedFetchedSources } : {}),
+      };
+      const exportProject: DraftProject =
+        exportedQuestions !== undefined ? syncPrimaryQuestionMirrors(exportProjectRaw) : exportProjectRaw;
+      const exportOnDiskHashes: Record<string, OnDiskCheckHashes> = {};
+      for (const checkId of exportedChecks) {
+        if (Object.hasOwn(onDiskHashes, checkId)) {
+          exportOnDiskHashes[checkId] = onDiskHashes[checkId]!;
+        }
+      }
+      const exportEvaluated = evaluateProject(exportProject, exportOnDiskHashes);
 
-  const exportedSources = Array.from(requiredSources).sort();
-  const resolvedSourcePaths = new Map<string, string>();
-  const exportedSourceHashes: Record<string, string> = {};
-  for (const sourceRel of exportedSources) {
-    const sourceFull = await resolveSafeSourceFile(projectDir, sourceRel, `source("${sourceRel}")`);
-    resolvedSourcePaths.set(sourceRel, sourceFull);
-    exportedSourceHashes[sourceRel] = await sha256File(sourceFull);
-  }
+      const dataSpecsById = new Map(dataCheckCopySpecs.map((spec) => [spec.checkId, spec]));
+      const manifestChecks: Array<
+        | { id: string; kind: "data"; verdict: string; scriptHash: string; paramsHash: string }
+        | { id: string; kind: "passage"; verdict: string }
+      > = [];
+      for (const checkId of exportedChecks) {
+        const check = exportProject.checks[checkId]!;
+        if (check.kind === "data") {
+          const spec = dataSpecsById.get(checkId)!;
+          manifestChecks.push({
+            id: checkId,
+            kind: "data",
+            verdict: check.verdict,
+            scriptHash: spec.scriptHash,
+            paramsHash: spec.paramsHash,
+          });
+        } else {
+          manifestChecks.push({
+            id: checkId,
+            kind: "passage",
+            verdict: check.verdict,
+          });
+        }
+      }
 
-  const referenceSources: V2ExportReferenceSource[] = [];
-  for (const refRel of Array.from(fetchedPaperByRelPath.keys()).sort()) {
-    const record = fetchedPaperByRelPath.get(refRel)!;
-    let sha256 = record.sha256;
-    try {
-      const sourceFull = await resolveSafeSourceFile(projectDir, refRel, `referenceSource("${refRel}")`);
-      sha256 = await sha256File(sourceFull);
-    } catch (err) {
-      if (!isErrnoWithCode(err, "ENOENT")) {
-        throw err;
+      const manifestClaims = exportEvaluated.claims.map((evalClaim) => ({
+        id: evalClaim.claim.id,
+        primaryStatus: evalClaim.primaryStatus,
+        predicates: evalClaim.predicates,
+        renderedText: evalClaim.renderedText,
+        bindings: evalClaim.bindings.map((b) => ({
+          raw: b.raw,
+          checkId: b.checkId,
+          key: b.key,
+          formatted: b.formatted,
+        })),
+      }));
+
+      const [plotStylePath, requirementsLockPath] = await Promise.all([
+        resolvePlotStylePath(),
+        resolveRequirementsLockPath(),
+      ]);
+      const requirementsLockHash =
+        requirementsLockPath !== undefined ? await sha256File(requirementsLockPath) : undefined;
+
+      const manifestPayload = {
+        schemaVersion: exportProject.schemaVersion,
+        exportedSources: exportedSourceHashes,
+        ...(referenceSources.length > 0 ? { referenceSources } : {}),
+        checks: manifestChecks,
+        ...(manifestSkippedFailedChecks.length > 0
+          ? { skippedFailedChecks: manifestSkippedFailedChecks.map((s) => ({ id: s.checkId, reason: s.reason })) }
+          : {}),
+        ...(requirementsLockHash !== undefined ? { requirementsLockHash } : {}),
+        claims: manifestClaims,
+      };
+
+      await Promise.all([
+        mkdir(path.join(stagingDir, SOURCES_DIR), { recursive: true }),
+        mkdir(path.join(stagingDir, CHECKS_DIR), { recursive: true }),
+        mkdir(path.join(stagingDir, EXPECTED_DIR), { recursive: true }),
+      ]);
+
+      await Promise.all([
+        writeTextIntoDest(serializeExportedProjectMeta(exportProject), stagingDir, PROJECT_FILE),
+        writeTextIntoDest(serializeExportedClaimsDoc(exportProject), stagingDir, CLAIMS_FILE),
+        writeFile(path.join(stagingDir, DRAFT_MD_FILE), renderDraftMarkdown(exportEvaluated), "utf8"),
+        writeFile(path.join(stagingDir, DRAFT_HTML_FILE), renderDraftHtml(exportEvaluated), "utf8"),
+        writeFile(
+          path.join(stagingDir, EXPECTED_DIR, MANIFEST_FILE),
+          `${JSON.stringify(manifestPayload, null, 2)}\n`,
+          "utf8",
+        ),
+        ...(plotStylePath !== undefined ? [copyFileIntoDest(plotStylePath, stagingDir, PLOT_STYLE_FILE)] : []),
+        ...(requirementsLockPath !== undefined
+          ? [copyFileIntoDest(requirementsLockPath, stagingDir, REQUIREMENTS_LOCK_FILE)]
+          : []),
+      ]);
+
+      for (const sourceRel of exportedSources) {
+        const sourceFull = resolvedSourcePaths.get(sourceRel)!;
+        await copyFileIntoDestAndVerifyHash(
+          sourceFull,
+          stagingDir,
+          `${SOURCES_DIR}/${sourceRel}`,
+          exportedSourceHashes[sourceRel]!,
+          `source "${sourceRel}"`,
+        );
+      }
+
+      for (const spec of dataCheckCopySpecs) {
+        const sanitizedCheck = sanitizeCheckForExport(exportProject.checks[spec.checkId]!);
+        await writeTextIntoDest(
+          `${JSON.stringify(sanitizedCheck, null, 2)}\n`,
+          stagingDir,
+          `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`,
+        );
+        await copyFileIntoDestAndVerifyHash(
+          spec.scriptFull,
+          stagingDir,
+          spec.scriptRel,
+          spec.scriptHash,
+          `check "${spec.checkId}" script`,
+        );
+        await copyFileIntoDestAndVerifyHash(
+          spec.paramsFull,
+          stagingDir,
+          spec.paramsRel,
+          spec.paramsHash,
+          `check "${spec.checkId}" params`,
+        );
+        // Intentionally leave checks/<id>/out/ empty so run_all.py proves clean regeneration from scratch.
+        await mkdir(path.join(stagingDir, ...spec.outRel.split("/")), { recursive: true });
+        await copyFileIntoDestAndVerifyHash(
+          spec.resultFull,
+          stagingDir,
+          `${EXPECTED_DIR}/${spec.checkId}/${RESULT_FILE}`,
+          spec.resultHash,
+          `check "${spec.checkId}" result`,
+        );
+      }
+
+      for (const spec of passageCheckCopySpecs) {
+        const sanitizedCheck = sanitizeCheckForExport(exportProject.checks[spec.checkId]!);
+        await writeTextIntoDest(
+          `${JSON.stringify(sanitizedCheck, null, 2)}\n`,
+          stagingDir,
+          `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`,
+        );
+        if (spec.cropRel !== undefined && spec.cropFull !== undefined) {
+          await copyFileIntoDest(spec.cropFull, stagingDir, spec.cropRel);
+        }
+      }
+
+      const stagedRunAllPath = path.join(stagingDir, RUN_ALL_FILE);
+      await writeFile(stagedRunAllPath, buildRunAllPython(tolerance), "utf8");
+      await chmod(stagedRunAllPath, 0o755);
+    });
+
+    // Verify all staged top-level bundle files before atomically publishing to resolvedDestDir.
+    for (const requiredRel of [
+      PROJECT_FILE,
+      CLAIMS_FILE,
+      DRAFT_MD_FILE,
+      DRAFT_HTML_FILE,
+      `${EXPECTED_DIR}/${MANIFEST_FILE}`,
+      RUN_ALL_FILE,
+    ]) {
+      const info = await stat(path.join(stagingDir, ...requiredRel.split("/")));
+      if (!info.isFile()) {
+        throw new Error(`Export staging verification failed: missing "${requiredRel}"`);
       }
     }
-    referenceSources.push({
-      relPath: refRel,
-      title: record.title,
-      finalUrl: record.finalUrl,
-      sha256,
-      ...(record.doi !== undefined ? { doi: record.doi } : {}),
-      retrievedAt: record.retrievedAt,
-    });
-  }
 
-  const dataSpecsById = new Map(dataCheckCopySpecs.map((spec) => [spec.checkId, spec]));
-  const manifestChecks: Array<
-    | { id: string; kind: "data"; verdict: string; scriptHash: string; paramsHash: string }
-    | { id: string; kind: "passage"; verdict: string }
-  > = [];
-  for (const checkId of exportedChecks) {
-    const check = project.checks[checkId]!;
-    if (check.kind === "data") {
-      const spec = dataSpecsById.get(checkId)!;
-      const [scriptHash, paramsHash] = await Promise.all([sha256File(spec.scriptFull), sha256File(spec.paramsFull)]);
-      manifestChecks.push({
-        id: checkId,
-        kind: "data",
-        verdict: check.verdict,
-        scriptHash,
-        paramsHash,
-      });
-    } else {
-      manifestChecks.push({
-        id: checkId,
-        kind: "passage",
-        verdict: check.verdict,
-      });
-    }
-  }
-
-  const manifestClaims = evaluated.claims.map((evalClaim) => ({
-    id: evalClaim.claim.id,
-    primaryStatus: evalClaim.primaryStatus,
-    predicates: evalClaim.predicates,
-    renderedText: evalClaim.renderedText,
-    bindings: evalClaim.bindings.map((b) => ({
-      raw: b.raw,
-      checkId: b.checkId,
-      key: b.key,
-      formatted: b.formatted,
-    })),
-  }));
-
-  const [projectJsonFull, claimsJsonFull, plotStylePath, requirementsLockPath] = await Promise.all([
-    resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE),
-    resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE),
-    resolvePlotStylePath(),
-    resolveRequirementsLockPath(),
-  ]);
-  const requirementsLockHash =
-    requirementsLockPath !== undefined ? await sha256File(requirementsLockPath) : undefined;
-
-  const manifestPayload = {
-    schemaVersion: project.schemaVersion,
-    exportedSources: exportedSourceHashes,
-    ...(referenceSources.length > 0 ? { referenceSources } : {}),
-    checks: manifestChecks,
-    ...(skippedChecks.length > 0
-      ? { skippedFailedChecks: skippedChecks.map((s) => ({ id: s.checkId, reason: s.reason })) }
-      : {}),
-    ...(requirementsLockHash !== undefined ? { requirementsLockHash } : {}),
-    claims: manifestClaims,
-  };
-
-  await mkdir(resolvedDestDir, { recursive: true });
-  await Promise.all([
-    mkdir(path.join(resolvedDestDir, SOURCES_DIR), { recursive: true }),
-    mkdir(path.join(resolvedDestDir, CHECKS_DIR), { recursive: true }),
-    mkdir(path.join(resolvedDestDir, EXPECTED_DIR), { recursive: true }),
-  ]);
-
-  await Promise.all([
-    copyFileIntoDest(projectJsonFull, resolvedDestDir, PROJECT_FILE),
-    copyFileIntoDest(claimsJsonFull, resolvedDestDir, CLAIMS_FILE),
-    writeFile(path.join(resolvedDestDir, DRAFT_MD_FILE), renderDraftMarkdown(evaluated), "utf8"),
-    writeFile(
-      path.join(resolvedDestDir, EXPECTED_DIR, MANIFEST_FILE),
-      `${JSON.stringify(manifestPayload, null, 2)}\n`,
-      "utf8",
-    ),
-    ...(plotStylePath !== undefined ? [copyFileIntoDest(plotStylePath, resolvedDestDir, PLOT_STYLE_FILE)] : []),
-    ...(requirementsLockPath !== undefined
-      ? [copyFileIntoDest(requirementsLockPath, resolvedDestDir, REQUIREMENTS_LOCK_FILE)]
-      : []),
-  ]);
-
-  for (const sourceRel of exportedSources) {
-    const sourceFull = resolvedSourcePaths.get(sourceRel)!;
-    await copyFileIntoDest(sourceFull, resolvedDestDir, `${SOURCES_DIR}/${sourceRel}`);
-  }
-
-  for (const spec of dataCheckCopySpecs) {
-    await copyFileIntoDest(spec.checkJsonFull, resolvedDestDir, `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`);
-    await copyFileIntoDest(spec.scriptFull, resolvedDestDir, spec.scriptRel);
-    await copyFileIntoDest(spec.paramsFull, resolvedDestDir, spec.paramsRel);
-    // Intentionally leave checks/<id>/out/ empty so run_all.py proves clean regeneration from scratch.
-    await mkdir(path.join(resolvedDestDir, ...spec.outRel.split("/")), { recursive: true });
-    await copyFileIntoDest(spec.resultFull, resolvedDestDir, `${EXPECTED_DIR}/${spec.checkId}/${RESULT_FILE}`);
-  }
-
-  for (const spec of passageCheckCopySpecs) {
-    await copyFileIntoDest(spec.checkJsonFull, resolvedDestDir, `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`);
-    if (spec.cropRel !== undefined && spec.cropFull !== undefined) {
-      await copyFileIntoDest(spec.cropFull, resolvedDestDir, spec.cropRel);
-    }
+    await chmod(stagingDir, 0o755);
+    await rename(stagingDir, resolvedDestDir);
+  } catch (err) {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
   }
 
   const runAllPath = path.join(resolvedDestDir, RUN_ALL_FILE);
-  await writeFile(runAllPath, buildRunAllPython(tolerance), "utf8");
-  await chmod(runAllPath, 0o755);
-
   return {
     destDir: resolvedDestDir,
     runAllPath,

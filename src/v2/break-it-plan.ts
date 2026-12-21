@@ -1,8 +1,56 @@
 // Pure deterministic Break-It planner turning a validated CheckDesign + CsvProfile into runnable Break-It specs.
 
 import type { BreakItCheckType } from "./break-it.ts";
-import type { CsvProfile } from "./csv-profile.ts";
+import type { CsvColumnProfile, CsvProfile } from "./csv-profile.ts";
 import type { CheckDesign } from "./types.ts";
+
+const BINARY_TEXT_TOKENS = new Set(["true", "false", "yes", "no", "t", "f"]);
+
+function canonicalizeProfileValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  const num = Number(trimmed);
+  if (Number.isFinite(num)) {
+    return num === 0 ? "0" : String(num);
+  }
+  return trimmed.toLowerCase();
+}
+
+function getCanonicalDistinctCount(col: CsvColumnProfile): number {
+  if (col.distinctCapped === true || col.distinctValues === undefined || col.distinctValues.length === 0) {
+    return col.distinctCount;
+  }
+  const canonical = new Set<string>();
+  for (const v of col.distinctValues) {
+    const norm = canonicalizeProfileValue(v);
+    if (norm.length > 0) canonical.add(norm);
+  }
+  return canonical.size;
+}
+
+function isBinaryColumnProfile(col: CsvColumnProfile): boolean {
+  if (col.nonEmptyCount === 0 || col.distinctCount === 0 || col.distinctCapped === true) {
+    return false;
+  }
+  if (col.distinctValues !== undefined && col.distinctValues.length > 0) {
+    const canonical = new Set<string>();
+    for (const v of col.distinctValues) {
+      const norm = canonicalizeProfileValue(v);
+      if (norm.length > 0) canonical.add(norm);
+    }
+    if (canonical.size === 0 || canonical.size > 2) {
+      return false;
+    }
+    if (col.numericFraction === 1) {
+      return col.nonEmptyCount >= 5;
+    }
+    return Array.from(canonical).every((v) => BINARY_TEXT_TOKENS.has(v));
+  }
+  if (col.distinctCount > 2) {
+    return false;
+  }
+  return col.numericFraction === 1 && col.nonEmptyCount >= 5;
+}
 
 export interface PlannedBreakIt {
   kind: BreakItCheckType;
@@ -28,8 +76,32 @@ export function planDeterministicBreakIts(
   const sourceFile = design.input_csv;
 
   // 1. Duplicate rows check whenever an observational unit column is declared.
-  if (design.unit_column !== undefined && design.unit_column.trim().length > 0) {
-    const unitColumn = design.unit_column.trim();
+  const unitColumn =
+    design.unit_column !== undefined && design.unit_column.trim().length > 0
+      ? design.unit_column.trim()
+      : undefined;
+  const unitColProfile =
+    unitColumn !== undefined ? profile.columns.find((c) => c.name === unitColumn) : undefined;
+  const hasRepeatedUnits =
+    unitColProfile !== undefined &&
+    unitColProfile.distinctCount > 0 &&
+    unitColProfile.distinctCount < profile.rowCount;
+
+  if (unitColumn !== undefined) {
+    const valueColProfile = profile.columns.find((c) => c.name === design.value_column);
+    const isBinaryOutcome = valueColProfile !== undefined && isBinaryColumnProfile(valueColProfile);
+    const isLowCardinalityOutcome =
+      valueColProfile !== undefined &&
+      (isBinaryOutcome || (getCanonicalDistinctCount(valueColProfile) <= 5 && profile.rowCount >= 10));
+    let dupValueColumns: string[] = [design.value_column];
+    if (isLowCardinalityOutcome) {
+      const extraCols = profile.columns
+        .map((c) => c.name)
+        .filter((name) => name !== unitColumn && name !== design.value_column);
+      if (extraCols.length > 0) {
+        dupValueColumns = [design.value_column, ...extraCols];
+      }
+    }
     planned.push({
       kind: "duplicate-rows",
       sourceFile,
@@ -37,7 +109,7 @@ export function planDeterministicBreakIts(
       params: {
         input_csv: sourceFile,
         id_column: unitColumn,
-        value_columns: [design.value_column],
+        value_columns: dupValueColumns,
       },
     });
   }
@@ -55,6 +127,7 @@ export function planDeterministicBreakIts(
         value_column: design.value_column,
         group_a: comparison.group_a,
         group_b: comparison.group_b,
+        ...(hasRepeatedUnits && unitColumn !== undefined ? { unit_column: unitColumn } : {}),
       },
     });
 

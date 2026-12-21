@@ -1,5 +1,6 @@
 // Deterministic six-predicate evaluator, freshness checker, and status lattice for Deep Dive v2.
 
+import { collectSharedCompetingBoundaries, gradeIntervalPredictionBrowser } from "./draft-renderer.ts";
 import { classifyDataRelation, computeMaxDisjointClique, extractCheckRelationMeta } from "./independence.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
 import type {
@@ -153,19 +154,14 @@ export function evaluateCheckFreshness(check: Check, onDisk?: OnDiskCheckHashes)
   };
 }
 
+export { collectSharedCompetingBoundaries };
+
 export function gradeIntervalPrediction(
   interval: MetricInterval,
   prediction: MetricPrediction,
+  sharedBoundaryValues?: ReadonlySet<number>,
 ): "supports" | "contradicts" | "inconclusive" {
-  const predLow = prediction.low ?? -Infinity;
-  const predHigh = prediction.high ?? Infinity;
-  if (interval.low >= predLow && interval.high <= predHigh) {
-    return "supports";
-  }
-  if (interval.high < predLow || interval.low > predHigh) {
-    return "contradicts";
-  }
-  return "inconclusive";
+  return gradeIntervalPredictionBrowser(interval, prediction, sharedBoundaryValues);
 }
 
 /**
@@ -192,7 +188,11 @@ export function predictionsOverlap(a: MetricPrediction, b: MetricPrediction): bo
   return false;
 }
 
-export function effectiveVerdict(check: Check, link: ClaimEvidenceLink): CheckVerdict {
+export function effectiveVerdict(
+  check: Check,
+  link: ClaimEvidenceLink,
+  sharedBoundaryValues?: ReadonlySet<number>,
+): CheckVerdict {
   if (check.kind === "data" && link.predicts !== undefined) {
     if (check.verdict === "failed" || check.verdict === "stale") {
       return check.verdict;
@@ -205,7 +205,7 @@ export function effectiveVerdict(check: Check, link: ClaimEvidenceLink): CheckVe
     if (!interval) {
       return "inconclusive";
     }
-    return gradeIntervalPrediction(interval, link.predicts);
+    return gradeIntervalPrediction(interval, link.predicts, sharedBoundaryValues);
   }
   if (link.direction === "opposite") {
     if (check.verdict === "supports") return "contradicts";
@@ -362,7 +362,11 @@ function evaluateSingleClaim(
     const isStale = freshness ? freshness.isStale : check.verdict === "stale";
     const isFailed = check.verdict === "failed";
     const isValid = !isStale && !isFailed;
-    const verdict = effectiveVerdict(check, link);
+    const sharedBoundaries =
+      link.predicts !== undefined
+        ? collectSharedCompetingBoundaries(claim, link.predicts.metric, project.claims)
+        : undefined;
+    const verdict = effectiveVerdict(check, link, sharedBoundaries);
 
     if (isCoreRole && isStale) {
       hasRelevantStaleOrFailedRef = true;
@@ -460,6 +464,11 @@ function evaluateSingleClaim(
   }
 
   const clique = computeMaxDisjointClique(supportingChecks);
+  const supportingDataChecks = supportingChecks.filter((c) => c.kind === "data");
+  const measuredDataK =
+    supportingDataChecks.length === supportingChecks.length
+      ? clique.K
+      : computeMaxDisjointClique(supportingDataChecks).K;
   const controlPassed: boolean | null = anyValidControlFailed ? false : anyValidControlPassed ? true : null;
 
   const predicates: ClaimPredicates = {
@@ -487,6 +496,7 @@ function evaluateSingleClaim(
     hasUnknownIndependence: clique.hasUnknownPair,
     isCompeting: false,
     supportingCheckIds: supportingChecks.map((c) => c.id),
+    measuredDataK,
     contradictingCheckIds,
     hasPassageDisagreement,
     ...(supportingPassageCheckIds.length > 0 ? { supportingPassageCheckIds } : {}),

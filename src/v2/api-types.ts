@@ -49,11 +49,15 @@ export interface V2ProjectSummary {
   title: string;
   question: string;
   claimCount: number;
+  /** Live evidence-backed findings count (excluding untested hypotheses). */
+  findingCount?: number;
   statusCounts: Record<ClaimPrimaryStatus, number>;
   pendingChangeCount: number;
   sourceCount: number;
   hasActiveRun: boolean;
   updatedAt: string;
+  /** Present when the project folder could not be loaded cleanly on disk. */
+  loadError?: string;
 }
 
 export interface V2SourceInfo {
@@ -263,6 +267,8 @@ export interface V2BreakItRequest {
   sourceFile?: string;
   /** Parameters for deterministic Break-It check. */
   params?: Record<string, unknown>;
+  /** Optional active question ID scoping mode === "agent" runs. */
+  questionId?: string;
   /** Optional model override for mode === "agent"; defaults to cross-provider selection. */
   choice?: AgentProgramChoice;
 }
@@ -338,6 +344,7 @@ export interface V2SelectQuestionRequest {
 export interface V2SearchRequest {
   query?: string;
   claimId?: string;
+  questionId?: string;
   kind?: "papers" | "data" | "any";
   choice?: AgentProgramChoice;
   /** When true, only discovers & persists Online recommendations without auto-downloading files. */

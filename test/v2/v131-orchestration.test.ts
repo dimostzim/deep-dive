@@ -342,7 +342,7 @@ test("briefing.ts scrubs all {{...}} placeholders, produces scientific oneSenten
       mode: "full-auto",
       elapsedMs: 240_000,
     });
-    assert.match(compactFullAuto, /Full Auto 4 min: 1 held/);
+    assert.match(compactFullAuto, /Full Auto 4 min: 1 supported/);
     assert.equal(compactFullAuto.includes("{{"), false);
 
     // 2. Blank question with suggestedQuestions -> scientific prompt summary.
@@ -1686,7 +1686,11 @@ test("F3 regressions: strict detectAskWebSearchIntent, briefing grammar & {{ scr
       );
     }
 
-    // POST /ask with affirmative PubMed search routes to webAccess: true!
+    // POST /ask with affirmative PubMed search routes to webAccess: true when web search is enabled!
+    const enableWeb = await api<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/search-settings`, "PATCH", {
+      allowWebSearch: true,
+    });
+    assert.equal(enableWeb.status, 200);
     observedWebFlags.length = 0;
     const pubmedAsk = await api<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, "POST", {
       prompt: "Search PubMed for AGO2 CLASH papers",
@@ -1698,6 +1702,10 @@ test("F3 regressions: strict detectAskWebSearchIntent, briefing grammar & {{ scr
       true,
       "Affirmative PubMed prompt must trigger web search",
     );
+    const disableWeb = await api<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/search-settings`, "PATCH", {
+      allowWebSearch: false,
+    });
+    assert.equal(disableWeb.status, 200);
 
     // Policy rejection persistence: remove-evidence on unreviewed claim must be persisted as rejected!
     const policyRun = await api<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, "POST", {

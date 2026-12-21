@@ -295,6 +295,35 @@ function findRuledOutReason(
   return "Contradicted by the data checks.";
 }
 
+function countSupportingDataChecks(claim: EvaluatedClaim, project: DraftProject): number {
+  let count = 0;
+  for (const id of claim.supportingCheckIds) {
+    const check = Object.hasOwn(project.checks, id) ? project.checks[id] : undefined;
+    if (check?.kind === "data") count += 1;
+  }
+  return count;
+}
+
+function getEffectiveMeasuredDataK(claim: EvaluatedClaim, project: DraftProject): number {
+  if (claim.measuredDataK !== undefined) {
+    return claim.measuredDataK;
+  }
+  const dataCount = countSupportingDataChecks(claim, project);
+  if (dataCount === 0) return 0;
+  return Math.min(claim.predicates.K, dataCount);
+}
+
+function hasValidSupportingPassage(claim: EvaluatedClaim, evaluated: EvaluatedProject): boolean {
+  if (claim.supportingPassageCheckIds !== undefined && claim.supportingPassageCheckIds.length > 0) {
+    return true;
+  }
+  for (const id of claim.supportingCheckIds) {
+    const check = Object.hasOwn(evaluated.project.checks, id) ? evaluated.project.checks[id] : undefined;
+    if (check?.kind === "passage") return true;
+  }
+  return false;
+}
+
 function hasPassingBreakIt(claim: EvaluatedClaim, evaluated: EvaluatedProject): boolean {
   for (const link of claim.claim.evidence) {
     if (link.role !== "break-it") continue;
@@ -384,6 +413,7 @@ export function formatCompactRunSummary(
   const liveClaims = evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
 
   let heldCount = 0;
+  let reportedCount = 0;
   let fragileCount = 0;
   let ruledOutCount = 0;
   let needsDataCount = 0;
@@ -397,7 +427,11 @@ export function formatCompactRunSummary(
     } else if (claim.primaryStatus === "fragile") {
       fragileCount += 1;
     } else if (claim.primaryStatus === "replicated" || claim.primaryStatus === "observed") {
-      heldCount += 1;
+      if (getEffectiveMeasuredDataK(claim, project) === 0 && hasValidSupportingPassage(claim, evaluated)) {
+        reportedCount += 1;
+      } else {
+        heldCount += 1;
+      }
     } else if (claim.primaryStatus === "untested") {
       untestedCount += 1;
     }
@@ -417,9 +451,10 @@ export function formatCompactRunSummary(
     const duration = formatDurationWords(meta?.elapsedMs ?? diff.elapsedMs);
     const prefix = duration !== undefined ? `Full Auto ${duration}` : "Full Auto";
     const parts: string[] = [];
-    if (heldCount > 0) parts.push(`${heldCount} held`);
+    if (heldCount > 0) parts.push(`${heldCount} supported`);
+    if (reportedCount > 0) parts.push(`${reportedCount} reported`);
     if (fragileCount > 0) parts.push(`${fragileCount} fragile`);
-    if (ruledOutCount > 0) parts.push(`${ruledOutCount} ruled out`);
+    if (ruledOutCount > 0) parts.push(`${ruledOutCount} rejected`);
     if (needsDataCount > 0) parts.push(`${needsDataCount} ${needsDataCount === 1 ? "needs" : "need"} data`);
     if (parts.length === 0 && untestedCount > 0) parts.push(`${untestedCount} untested`);
     if (parts.length > 0) {
@@ -467,9 +502,10 @@ export function formatCompactRunSummary(
   }
 
   const stateParts: string[] = [];
-  if (heldCount > 0) stateParts.push(`${heldCount} ${heldCount === 1 ? "finding" : "findings"} held`);
+  if (heldCount > 0) stateParts.push(`${heldCount} ${heldCount === 1 ? "finding" : "findings"} supported`);
+  if (reportedCount > 0) stateParts.push(`${reportedCount} reported`);
   if (fragileCount > 0) stateParts.push(`${fragileCount} fragile`);
-  if (ruledOutCount > 0) stateParts.push(`${ruledOutCount} ruled out`);
+  if (ruledOutCount > 0) stateParts.push(`${ruledOutCount} rejected`);
   if (needsDataCount > 0) {
     stateParts.push(`${needsDataCount} ${needsDataCount === 1 ? "hypothesis needs" : "hypotheses need"} data`);
   }
@@ -577,9 +613,12 @@ export function buildPersistedBriefing(
   }
 
   heldCandidates.sort((a, b) => {
-    const aRep = a.primaryStatus === "replicated" ? 1 : 0;
-    const bRep = b.primaryStatus === "replicated" ? 1 : 0;
+    const aMeasuredK = getEffectiveMeasuredDataK(a, project);
+    const bMeasuredK = getEffectiveMeasuredDataK(b, project);
+    const aRep = a.primaryStatus === "replicated" && aMeasuredK >= 2 ? 1 : 0;
+    const bRep = b.primaryStatus === "replicated" && bMeasuredK >= 2 ? 1 : 0;
     if (bRep !== aRep) return bRep - aRep;
+    if (bMeasuredK !== aMeasuredK) return bMeasuredK - aMeasuredK;
     return b.predicates.K - a.predicates.K;
   });
 
@@ -588,10 +627,17 @@ export function buildPersistedBriefing(
       clipText(cleanScientificProse(claim.renderedText, project, staleCheckIds), 150),
     );
     const figureCheckId = findFigureCheckId(claim, project);
+    const supportingDataCount = countSupportingDataChecks(claim, project);
+    const measuredK = getEffectiveMeasuredDataK(claim, project);
+    const hasPaperSupport = hasValidSupportingPassage(claim, after);
     let backingNote: string;
-    if (claim.primaryStatus === "replicated") {
-      const count = Math.max(2, claim.predicates.K);
-      backingNote = `Repeated across ${count} independent datasets and passed robustness checks`;
+    if (supportingDataCount === 0 && hasPaperSupport) {
+      backingNote = "Reported in linked papers; not yet tested against raw data";
+    } else if (claim.primaryStatus === "replicated" && measuredK >= 2) {
+      backingNote = `Repeated across ${measuredK} independent datasets and passed robustness checks`;
+    } else if (supportingDataCount > 0 && measuredK < 2 && hasPaperSupport) {
+      backingNote =
+        "Supported in the current data (with supporting paper); not yet repeated in an independent dataset";
     } else if (hasPassingBreakIt(claim, after)) {
       backingNote = "Supported in the current data and passed robustness checks";
     } else {

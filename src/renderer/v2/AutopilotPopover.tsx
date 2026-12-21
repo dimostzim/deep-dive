@@ -73,6 +73,7 @@ export function AutopilotPopover({
   onClose,
 }: AutopilotPopoverProps) {
   const [selectedDurationIdx, setSelectedDurationIdx] = useState<number>(1);
+  const [crossProviderBreakIt, setCrossProviderBreakIt] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [error, setError] = useState<string>();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -121,6 +122,7 @@ export function AutopilotPopover({
         maxRuns: selectedDuration.defaultRuns,
         stopWhen: "separated",
         allowWebSearch,
+        crossProviderBreakIt,
         ...(choice !== undefined ? { choice } : {}),
       });
     } catch (err) {
@@ -238,6 +240,22 @@ export function AutopilotPopover({
                 <span className={allowWebSearch ? "v2-web-state-tag v2-web-state-tag--on" : "v2-web-state-tag"}>
                   {allowWebSearch ? "On" : "Off"}
                 </span>
+              </span>
+            </span>
+          </label>
+
+          <label
+            className="v2-web-toggle-row"
+            title="Uses another installed model provider to stress-test findings."
+          >
+            <input
+              type="checkbox"
+              checked={crossProviderBreakIt}
+              onChange={(event) => setCrossProviderBreakIt(event.target.checked)}
+            />
+            <span className="v2-web-toggle-copy">
+              <span className="v2-web-toggle-title">
+                <span>Cross-provider stress-test</span>
               </span>
             </span>
           </label>

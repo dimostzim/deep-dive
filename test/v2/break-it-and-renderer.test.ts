@@ -1679,12 +1679,12 @@ describe("Living Results Draft renderer (Markdown & HTML)", () => {
     assert.match(md, /Does shift \+3\.46 replicate across \[needs rerun\]%\?/);
     assert.match(md, /Overview covers 12,346 samples and stale \[needs rerun\]%\./);
     assert.match(md, /Does \+3\.46 hold after filtering\?/);
-    assert.match(md, /Stale check reads \[needs rerun\]% while fresh delta is \+3\.46\./);
+    assert.match(md, /Stale check reads \[needs rerun\] while fresh delta is \+3\.46\./);
     assert.equal(md.includes("Stale check reads 34.2%"), false);
 
     assert.match(html, /<title>Deep Dive — Study 12,346 and \[value unavailable\]<\/title>/);
     assert.match(html, /<h1>Study 12,346 and \[value unavailable\]<\/h1>/);
-    assert.match(html, /Stale check reads \[needs rerun\]% while fresh delta is \+3\.46\./);
+    assert.match(html, /Stale check reads \[needs rerun\] while fresh delta is \+3\.46\./);
     assert.match(html, /Does \+3\.46 hold after filtering\?/);
     assert.equal(html.includes("Stale check reads 34.2%"), false);
 

@@ -99,6 +99,7 @@ export interface DraftDocumentProps {
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
+  onRerunStaleChecks?: (claimId?: string) => Promise<void>;
   onTestAllNextTests?: () => Promise<void>;
   onSearchForClaim: (claimId: string, kind?: "papers" | "data" | "any") => Promise<void>;
   onOpenFigureLightbox?: (checkId: string) => void;
@@ -107,6 +108,43 @@ export interface DraftDocumentProps {
     text: string,
     options?: { explainsClaimId?: string; testImmediately?: boolean },
   ) => Promise<void>;
+}
+
+export function openExternalUrlSafely(url: string): void {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  const openExternal = window.deepDive?.openExternalUrl;
+  if (typeof openExternal === "function") {
+    void openExternal(trimmed).catch(() => {});
+    return;
+  }
+  window.open(trimmed, "_blank", "noopener,noreferrer");
+}
+
+export interface SanitizedAnswerProse {
+  text: string;
+  hasStaleValues: boolean;
+  hasUnavailableValues: boolean;
+}
+
+export function sanitizeAnswerProse(resolved: string): SanitizedAnswerProse {
+  const hasStaleValues = resolved.includes("[needs rerun]");
+  const hasUnavailableValues = resolved.includes("[value unavailable]");
+  if (!hasStaleValues && !hasUnavailableValues) {
+    return { text: resolved, hasStaleValues: false, hasUnavailableValues: false };
+  }
+  const cleaned = resolved
+    .replace(/\s*\([^()]*\[(?:needs rerun|value unavailable)\][^()]*\)/g, "")
+    .replace(/[+-]?\[needs rerun\][%x×]?/g, "a pending value")
+    .replace(/[+-]?\[value unavailable\][%x×]?/g, "an unavailable value")
+    .replace(/\s+([.,;:])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return {
+    text: cleaned,
+    hasStaleValues,
+    hasUnavailableValues,
+  };
 }
 
 const RELEVANCE_RANK: Record<ClaimRelevanceRole, number> = {
@@ -602,6 +640,24 @@ function claimHasDataCheck(evaluatedClaim: EvaluatedClaim, checks: Record<string
   });
 }
 
+function claimHasRerunDataCheck(evaluatedClaim: EvaluatedClaim, checks: Record<string, Check>): boolean {
+  if (claimHasDataCheck(evaluatedClaim, checks)) return true;
+  const placeholderPattern = /\{\{([^:{}]+):/g;
+  const sources = [...evaluatedClaim.brokenValueRefs, evaluatedClaim.claim.text];
+  for (const text of sources) {
+    if (!text.includes("{{")) continue;
+    placeholderPattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = placeholderPattern.exec(text)) !== null) {
+      const checkId = match[1]?.trim();
+      if (checkId !== undefined && checks[checkId]?.kind === "data") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 interface ClaimRowActionsProps {
   outcomeTone: PlainOutcomeTone;
   isHypothesis: boolean;
@@ -616,6 +672,7 @@ interface ClaimRowActionsProps {
   };
   onChallenge: () => Promise<void>;
   onTest: () => Promise<void>;
+  onRerun?: () => Promise<void>;
   onPinToggle: () => Promise<void>;
   onStartEdit: () => void;
   onStartDismiss: () => void;
@@ -631,14 +688,28 @@ function ClaimRowActions({
   needsDataAction,
   onChallenge,
   onTest,
+  onRerun,
   onPinToggle,
   onStartEdit,
   onStartDismiss,
 }: ClaimRowActionsProps) {
   const canStressTest =
     !isHypothesis && hasDataCheck && (outcomeTone === "held" || outcomeTone === "fragile");
+  const canRerunStale = !isHypothesis && outcomeTone === "stale" && onRerun !== undefined;
   return (
     <div className="v2-row-actions" onClick={(event) => event.stopPropagation()}>
+      {canRerunStale && (
+        <button
+          type="button"
+          className="v2-row-action-btn v2-row-action-btn--primary-inline"
+          disabled={isBusy}
+          onClick={() => void onRerun()}
+        >
+          {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+          Rerun
+        </button>
+      )}
+
       {isHypothesis && outcomeTone === "needs-data" && needsDataAction !== undefined && (
         <button
           type="button"
@@ -961,6 +1032,7 @@ function HypothesisRow({
   const tone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
   const effectiveNeedsData = tone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
+  const hasRerunDataCheck = claimHasRerunDataCheck(evaluatedClaim, checks);
   const primaryFig = findPrimaryFigure(evaluatedClaim, figureByCheckId);
   const plannedTestCount = evaluatedClaim.claim.plannedTests?.length ?? 0;
 
@@ -1012,16 +1084,28 @@ function HypothesisRow({
     }
   }
 
+  const isInteractiveCard = !isEditing && !isDismissOpen;
+
   return (
     <article
       id={`v2-claim-${claimId}`}
+      tabIndex={isInteractiveCard ? 0 : undefined}
+      role={isInteractiveCard ? "button" : undefined}
+      aria-label={isInteractiveCard ? "View hypothesis details" : undefined}
       className={
         isSelected
           ? "v2-finding-card v2-next-test-card v2-finding-card--selected"
           : "v2-finding-card v2-next-test-card"
       }
       onClick={() => {
-        if (!isEditing && !isDismissOpen) {
+        if (isInteractiveCard) {
+          onInspectClaim(claimId);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (!isInteractiveCard || event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
           onInspectClaim(claimId);
         }
       }}
@@ -1205,6 +1289,7 @@ interface FindingCardProps {
   onOpenSourcesForData?: (claimId?: string) => void;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
+  onRerunStaleChecks?: (claimId: string) => Promise<void>;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onDismissClaim: (claimId: string, reason?: string) => Promise<void>;
@@ -1230,6 +1315,7 @@ function FindingCard({
   onOpenSourcesForData,
   onChallengeClaim,
   onTestClaim,
+  onRerunStaleChecks,
   onPinClaim,
   onEditClaim,
   onDismissClaim,
@@ -1255,6 +1341,7 @@ function FindingCard({
   const testSummary = formatFindingTestSummary(evaluatedClaim, checks);
   const statusSuffix = testSummary ?? evidenceSource;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
+  const hasRerunDataCheck = claimHasRerunDataCheck(evaluatedClaim, checks);
   const effectiveNeedsData =
     outcomeTone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
   const primaryFigure = findPrimaryFigure(evaluatedClaim, figureByCheckId);
@@ -1299,12 +1386,24 @@ function FindingCard({
     }
   }
 
+  const isInteractiveCard = !isEditing && !isDismissOpen;
+
   return (
     <article
       id={`v2-claim-${claimId}`}
+      tabIndex={isInteractiveCard ? 0 : undefined}
+      role={isInteractiveCard ? "button" : undefined}
+      aria-label={isInteractiveCard ? "View finding details" : undefined}
       className={isSelected ? "v2-finding-card v2-finding-card--selected" : "v2-finding-card"}
       onClick={() => {
-        if (!isEditing && !isDismissOpen) {
+        if (isInteractiveCard) {
+          onInspectClaim(claimId);
+        }
+      }}
+      onKeyDown={(event) => {
+        if (!isInteractiveCard || event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
           onInspectClaim(claimId);
         }
       }}
@@ -1360,6 +1459,9 @@ function FindingCard({
           isPinBusy={isPinBusy}
           onChallenge={() => onChallengeClaim(claimId)}
           onTest={() => onTestClaim(claimId)}
+          {...(onRerunStaleChecks !== undefined && hasRerunDataCheck
+            ? { onRerun: () => onRerunStaleChecks(claimId) }
+            : {})}
           onPinToggle={() => onPinClaim(claimId, !isPinned)}
           onStartEdit={() => {
             setEditText(evaluatedClaim.claim.text);
@@ -1941,6 +2043,10 @@ function RecommendationList({
                   target="_blank"
                   rel="noopener noreferrer"
                   className="v2-btn v2-btn--ghost v2-btn--xs"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    openExternalUrlSafely(safeUrl);
+                  }}
                 >
                   <ExternalLink size={11} aria-hidden="true" />
                   Open
@@ -2004,6 +2110,7 @@ export function DraftDocument({
   onInspectLiveValue,
   onChallengeClaim,
   onTestClaim,
+  onRerunStaleChecks,
   onTestAllNextTests,
   onSearchForClaim,
   onOpenFigureLightbox,
@@ -2028,6 +2135,7 @@ export function DraftDocument({
   const [isRefreshingRecs, setIsRefreshingRecs] = useState(false);
   const [isTogglingWeb, setIsTogglingWeb] = useState(false);
   const [isTestingAll, setIsTestingAll] = useState(false);
+  const [isRerunningStaleAnswer, setIsRerunningStaleAnswer] = useState(false);
   const [busyRecIds, setBusyRecIds] = useState<ReadonlySet<string>>(() => new Set());
   const [isAddingTopHypothesis, setIsAddingTopHypothesis] = useState(false);
   const [showAllHypotheses, setShowAllHypotheses] = useState(false);
@@ -2502,8 +2610,18 @@ export function DraftDocument({
       <article
         key={retired.claim.id}
         id={`v2-claim-${retired.claim.id}`}
+        tabIndex={0}
+        role="button"
+        aria-label="View retired finding details"
         className="v2-ruled-out-card"
         onClick={() => onInspectClaim(retired.claim.id)}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onInspectClaim(retired.claim.id);
+          }
+        }}
       >
         <div className="v2-ruled-out-main">
           <div className="v2-ruled-out-head">
@@ -2881,35 +2999,97 @@ export function DraftDocument({
         <section className="v2-answer-card" aria-label="Answers">
           <span className="v2-doc-kicker">Answers</span>
           <div className="v2-all-answers-list">
-            {allAnsweredQuestions.map(({ question, index, resolved }) => (
-              <div key={question.id} className="v2-all-answer-item">
-                <div className="v2-answer-kicker-row">
-                  <button
-                    type="button"
-                    className="v2-all-answer-tag"
-                    onClick={() => onSelectQuestionTab?.(question.id)}
-                  >
-                    Q{index + 1}
-                  </button>
-                  {staleAnswerIdSet.has(question.id) && (
-                    <span className="v2-answer-stale-note">Answer may be out of date</span>
+            {allAnsweredQuestions.map(({ question, index, resolved }) => {
+              const sanitized = sanitizeAnswerProse(resolved);
+              return (
+                <div key={question.id} className="v2-all-answer-item">
+                  <div className="v2-answer-kicker-row">
+                    <button
+                      type="button"
+                      className="v2-all-answer-tag"
+                      onClick={() => onSelectQuestionTab?.(question.id)}
+                    >
+                      Q{index + 1}
+                    </button>
+                    {staleAnswerIdSet.has(question.id) && (
+                      <span className="v2-answer-stale-note">Answer may be out of date</span>
+                    )}
+                  </div>
+                  <p className="v2-answer-text">{sanitized.text}</p>
+                  {(sanitized.hasStaleValues || sanitized.hasUnavailableValues) && (
+                    <div className="v2-answer-rerun-note">
+                      <span className="v2-answer-stale-note">
+                        {sanitized.hasStaleValues
+                          ? "Some values need a rerun to update."
+                          : "Some values are unavailable."}
+                      </span>
+                      {sanitized.hasStaleValues && onRerunStaleChecks !== undefined && (
+                        <button
+                          type="button"
+                          className="v2-row-action-btn"
+                          disabled={isRerunningStaleAnswer}
+                          onClick={() => {
+                            setIsRerunningStaleAnswer(true);
+                            void onRerunStaleChecks()
+                              .catch(() => {})
+                              .finally(() => setIsRerunningStaleAnswer(false));
+                          }}
+                        >
+                          {isRerunningStaleAnswer && (
+                            <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                          )}
+                          Rerun stale tests
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
-                <p className="v2-answer-text">{resolved}</p>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       ) : resolvedAnswer !== undefined ? (
-        <section className="v2-answer-card" aria-label="Answer">
-          <div className="v2-answer-kicker-row">
-            <span className="v2-doc-kicker">Answer</span>
-            {isActiveAnswerStale && (
-              <span className="v2-answer-stale-note">Answer may be out of date</span>
-            )}
-          </div>
-          <p className="v2-answer-text">{resolvedAnswer}</p>
-        </section>
+        (() => {
+          const sanitized = sanitizeAnswerProse(resolvedAnswer);
+          return (
+            <section className="v2-answer-card" aria-label="Answer">
+              <div className="v2-answer-kicker-row">
+                <span className="v2-doc-kicker">Answer</span>
+                {isActiveAnswerStale && (
+                  <span className="v2-answer-stale-note">Answer may be out of date</span>
+                )}
+              </div>
+              <p className="v2-answer-text">{sanitized.text}</p>
+              {(sanitized.hasStaleValues || sanitized.hasUnavailableValues) && (
+                <div className="v2-answer-rerun-note">
+                  <span className="v2-answer-stale-note">
+                    {sanitized.hasStaleValues
+                      ? "Some values need a rerun to update."
+                      : "Some values are unavailable."}
+                  </span>
+                  {sanitized.hasStaleValues && onRerunStaleChecks !== undefined && (
+                    <button
+                      type="button"
+                      className="v2-row-action-btn"
+                      disabled={isRerunningStaleAnswer}
+                      onClick={() => {
+                        setIsRerunningStaleAnswer(true);
+                        void onRerunStaleChecks()
+                          .catch(() => {})
+                          .finally(() => setIsRerunningStaleAnswer(false));
+                      }}
+                    >
+                      {isRerunningStaleAnswer && (
+                        <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                      )}
+                      Rerun stale tests
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          );
+        })()
       ) : null}
 
       {showDirectionProgress && (
@@ -3137,6 +3317,12 @@ export function DraftDocument({
                     onOpenSourcesForData={onOpenSourcesForData}
                     onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
                     onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
+                    {...(onRerunStaleChecks !== undefined
+                      ? {
+                          onRerunStaleChecks: (id: string) =>
+                            runBusyClaimAction(id, () => onRerunStaleChecks(id)),
+                        }
+                      : {})}
                     onPinClaim={handlePin}
                     onEditClaim={onEditClaim}
                     onDismissClaim={onDismissClaim}
@@ -3187,6 +3373,12 @@ export function DraftDocument({
                       onOpenSourcesForData={onOpenSourcesForData}
                       onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
                       onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
+                      {...(onRerunStaleChecks !== undefined
+                        ? {
+                            onRerunStaleChecks: (id: string) =>
+                              runBusyClaimAction(id, () => onRerunStaleChecks(id)),
+                          }
+                        : {})}
                       onPinClaim={handlePin}
                       onEditClaim={onEditClaim}
                       onDismissClaim={onDismissClaim}
@@ -3294,7 +3486,9 @@ export function DraftDocument({
                     disabled={isTestingAll}
                     onClick={() => {
                       setIsTestingAll(true);
-                      void onTestAllNextTests().finally(() => setIsTestingAll(false));
+                      void onTestAllNextTests()
+                        .catch(() => {})
+                        .finally(() => setIsTestingAll(false));
                     }}
                   >
                     {isTestingAll ? (

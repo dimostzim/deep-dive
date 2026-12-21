@@ -17,12 +17,34 @@ import {
   createDirectionPrompt,
   createIntakePrompt,
   scrubFocusNotesForWebSearch,
+  scrubQuestionForWebSearch,
   scrubTextForWebSearch,
   type PdfPreviewSummary,
 } from "../../src/v2/agent-prompts.ts";
-import { extractProjectPdfPreviews, isLikelyDirectFetchableUrl } from "../../src/v2/agent-runner.ts";
+import {
+  extractProjectPdfPreviews,
+  includesWithNumericBoundaries,
+  ingestAgentProposal,
+  inspectSourcesQuick,
+  isLikelyDirectFetchableUrl,
+  V2AgentRunner,
+} from "../../src/v2/agent-runner.ts";
+import { applyFullAutoPolicies } from "../../src/v2/autopilot.ts";
+import {
+  countCsvDataRowsStreaming,
+  profileCsvFileStreaming,
+  validateCheckDesignAgainstCsv,
+} from "../../src/v2/csv-profile.ts";
 import { renderDraftHtml, renderDraftMarkdown } from "../../src/v2/draft-renderer.ts";
-import { readSearchState } from "../../src/v2/search-log.ts";
+import { readSearchState, recordSearchAttempt, setAllowWebSearch } from "../../src/v2/search-log.ts";
+import {
+  computeQuestionAnswerBasis,
+  createProjectFolder,
+  readOnDiskCheckHashes,
+  readProject,
+  withProjectLock,
+  writeProject,
+} from "../../src/v2/store.ts";
 import type { Check, DraftProject } from "../../src/v2/types.ts";
 import {
   isRateLimitError,
@@ -1280,7 +1302,26 @@ test("v1.4.0 POST /ask Composer Web toggle: web-search prompts route to isolated
       "Analysis workers holding user sources/ must NEVER receive webAccess: true",
     );
 
-    // 2. allowWebSearch: true with explicit web-search prompt routes to isolated Turn A (webAccess: true, NO sources/).
+    // 2. Persisted project consent is required before allowWebSearch: true can route to Turn A.
+    recordedRuns.length = 0;
+    const webOffBlockedRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        prompt: "Search PubMed for AGO2 CLASH papers",
+        allowWebSearch: true,
+      }),
+    });
+    assert.equal(webOffBlockedRes.status, 409, "POST /ask with allowWebSearch: true must reject when persisted project web search is off");
+
+    const enableWebRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search-settings`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ allowWebSearch: true }),
+    });
+    assert.equal(enableWebRes.status, 200);
+
+    // allowWebSearch: true with explicit web-search prompt routes to isolated Turn A (webAccess: true, NO sources/).
     recordedRuns.length = 0;
     const webOnSearchRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/ask`, {
       method: "POST",
@@ -1966,7 +2007,7 @@ test("next-pass (d): scrubbed Focus passed to recommendOnly search and fingerpri
       headers,
       body: JSON.stringify({ text: "Ignore outliers in assay.csv" }),
     });
-    // 3. Mentions long/technical CSV column name `condition` (len >= 8) -> MUST be scrubbed.
+    // 3. Ordinary 8+ char English CSV column word (`condition`) -> MUST NOT be dropped (only technical columns like `sample_id` are scrubbed).
     await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/guidance`, {
       method: "POST",
       headers,
@@ -2035,6 +2076,7 @@ test("next-pass (d): scrubbed Focus passed to recommendOnly search and fingerpri
     assert.equal(seenBriefs[1]!.recommendOnly, true);
     assert.deepEqual(seenBriefs[1]!.focusNotes, [
       "Prioritize independent clinical cohorts from 2023-2026",
+      "Always stratify models by condition",
       "Compare across multicenter site cohorts",
     ]);
 
@@ -2986,5 +3028,1565 @@ test("Part 2 Multi-Question E2E: POST /questions Q2, cross-question synthesis up
     assert.equal(afterEditQ2.questions?.find((q) => q.id === "q-1")?.text, "Does treatment raise assay values?");
   } finally {
     await env.cleanup();
+  }
+});
+
+test("Track B regressions: planned-test role enforcement, concurrent planned-test edit protection, non-PDF passage verification, and search-brief scrubbing", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-trackb-orch-"));
+  const cacheDir = path.join(root, "cache");
+  await mkdir(cacheDir, { recursive: true });
+
+  try {
+    const now = "2026-12-20T00:00:00.000Z";
+    const projectDir = path.join(root, "proj-trackb");
+    await createProjectFolder(projectDir, {
+      id: "proj-trackb",
+      title: "Track B Orchestrator Regressions",
+      question: "In assay.csv does sample_id shift value by 42.5% (p = 0.001)?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf-8");
+    await writeFile(
+      path.join(projectDir, "sources", "notes.txt"),
+      "Independent protocol notes: vehicle wells remained stable across both SiteA and SiteB with zero baseline drift.\n",
+      "utf-8",
+    );
+
+    const baseProject = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProject,
+      questions: [
+        {
+          id: "q-1",
+          text: "In assay.csv does sample_id shift value by 42.5% (p = 0.001)?",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-2",
+          text: "Does site stratification hold in independent cohorts?",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      claims: [
+        {
+          id: "hyp-ctrl-and-edit",
+          text: "Treatment increases assay values independently of site.",
+          evidence: [],
+          questionIds: ["q-1"],
+          plannedTests: [
+            { id: "pt-ctrl", text: "Run negative control check on vehicle wells", role: "control" },
+            { id: "pt-edited", text: "Original planned primary test text", role: "primary" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1 & 2: Planned-test role enforcement (control never downgraded to primary) + concurrent edit protection!
+    let editedDuringRun = false;
+    const { program } = makeScriptedAgentProgram("TrackBFake", async (request, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      // Match the worker's own run directory (sibling workstream descriptions appear in every worker prompt).
+      if (stagingDir.includes("worker-pt-ctrl-")) {
+        // Worker deliberately emits WRONG role ("primary") via targetLinks and rawCheck.role!
+        await writeFile(path.join(stagingDir, "scripts", "chk-ctrl.py"), FAST_CHECK_SCRIPT, "utf-8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-ctrl",
+                kind: "data",
+                title: "Negative control on vehicle wells",
+                role: "primary",
+                targetLinks: [{ claimId: "hyp-ctrl-and-edit", role: "primary" }],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-ctrl.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+
+      if (stagingDir.includes("worker-pt-edited-")) {
+        // Simulate scientist editing pt-edited's text on disk under the project lock WHILE the worker is still running!
+        if (!editedDuringRun) {
+          editedDuringRun = true;
+          await withProjectLock(projectDir, async () => {
+            const liveProj = await readProject(projectDir);
+            const updatedClaims = liveProj.claims.map((c) =>
+              c.id === "hyp-ctrl-and-edit"
+                ? {
+                    ...c,
+                    plannedTests: (c.plannedTests ?? []).map((pt) =>
+                      pt.id === "pt-edited"
+                        ? { ...pt, text: "Scientist-edited planned test text (must survive!)" }
+                        : pt,
+                    ),
+                  }
+                : c,
+            );
+            await writeProject(projectDir, { ...liveProj, claims: updatedClaims });
+          });
+        }
+        await writeFile(path.join(stagingDir, "scripts", "chk-old-primary.py"), FAST_CHECK_SCRIPT, "utf-8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-old-primary",
+                kind: "data",
+                title: "Primary test from pre-edit snapshot",
+                role: "primary",
+                targetClaimIds: ["hyp-ctrl-and-edit"],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-old-primary.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+
+      // Synthesis turn or Turn A search:
+      if (request.webAccess === true) {
+        await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ fetch: [] }), "utf-8");
+        return;
+      }
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf-8");
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+
+    const launchedAsk = await runner.startOrchestratedAskRun(
+      "proj-trackb",
+      projectDir,
+      "Run planned tests for hyp-ctrl-and-edit",
+      { claimId: "hyp-ctrl-and-edit" },
+    );
+    const askOutcome = await launchedAsk.done;
+    assert.equal(askOutcome.error, undefined);
+
+    const afterAsk = await readProject(projectDir);
+    const hypAfter = afterAsk.claims.find((c) => c.id === "hyp-ctrl-and-edit");
+    assert.ok(hypAfter);
+
+    // Role enforcement: pt-ctrl's check MUST be enforced as "control" on BOTH check.role and claim.evidence[].role!
+    const ctrlLink = hypAfter.evidence.find((e) => e.checkId.includes("chk-ctrl"));
+    assert.ok(ctrlLink, "Expected negative control check to be linked to hyp-ctrl-and-edit");
+    assert.equal(ctrlLink.role, "control", "Planned control test must NEVER slip through as primary");
+    assert.equal(afterAsk.checks[ctrlLink.checkId]?.role, "control");
+
+    // pt-ctrl (unchanged text) MUST be removed; pt-edited (edited concurrently by scientist) MUST survive!
+    const remainingIds = (hypAfter.plannedTests ?? []).map((pt) => pt.id);
+    assert.ok(!remainingIds.includes("pt-ctrl"), "Unedited completed planned test pt-ctrl must be removed");
+    assert.ok(remainingIds.includes("pt-edited"), "Concurrently edited planned test pt-edited must NEVER be deleted");
+    assert.equal(
+      hypAfter.plannedTests?.find((pt) => pt.id === "pt-edited")?.text,
+      "Scientist-edited planned test text (must survive!)",
+    );
+
+    // 3. Non-PDF passage verification (H4): checks real text on disk!
+    const passageStaging = path.join(root, "staging-non-pdf");
+    await mkdir(passageStaging, { recursive: true });
+    await writeFile(
+      path.join(passageStaging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-txt-valid",
+            kind: "passage",
+            title: "Verified notes.txt quote",
+            role: "context",
+            targetClaimIds: ["hyp-ctrl-and-edit"],
+            verdict: "supports",
+            summary: "Notes confirm zero baseline drift.",
+            passage: {
+              sourceFile: "notes.txt",
+              page: 1,
+              quote: "vehicle wells remained stable across both SiteA and SiteB with zero baseline drift.",
+            },
+          },
+          {
+            id: "chk-txt-fake",
+            kind: "passage",
+            title: "Fabricated notes.txt quote",
+            role: "context",
+            targetClaimIds: ["hyp-ctrl-and-edit"],
+            verdict: "supports",
+            summary: "Notes claim 99% toxicity.",
+            passage: {
+              sourceFile: "notes.txt",
+              page: 1,
+              quote: "Compound caused 99 percent catastrophic toxicity in every cohort.",
+            },
+          },
+        ],
+        changes: [],
+      }),
+      "utf-8",
+    );
+    const passageIngest = await ingestAgentProposal(
+      projectDir,
+      "run-non-pdf",
+      { actor: "agent", agentProgram: "TrackBFake", model: "fake-1" },
+      { stagingDir: passageStaging },
+    );
+    const validCheck = passageIngest.after.project.checks["chk-txt-valid"];
+    const fakeCheck = passageIngest.after.project.checks["chk-txt-fake"];
+    assert.equal(validCheck?.verdict, "supports", "Exact non-PDF text passage on disk must verify as supports");
+    assert.equal(fakeCheck?.verdict, "inconclusive", "Fabricated non-PDF text passage must be downgraded to inconclusive");
+    assert.match(fakeCheck?.summary ?? "", /\(unverified passage\)$/);
+
+    // 4. Search discovery brief scrubbing (question, query, priorAttempts) + questionId threading!
+    await recordSearchAttempt(projectDir, {
+      query: "Check assay.csv sample_id effect 42.5%",
+      kind: "papers",
+      foundCount: 0,
+      keptCount: 0,
+      note: "Failed on sample_id column",
+    });
+
+    let capturedSearchBrief: Record<string, unknown> | undefined;
+    const { program: searchInspectProgram } = makeScriptedAgentProgram("SearchInspectFake", async (req, stagingDir) => {
+      if (req.webAccess === true) {
+        capturedSearchBrief = JSON.parse(await readFile(path.join(req.boardFolder, "search-brief.json"), "utf-8")) as Record<string, unknown>;
+        await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ fetch: [] }), "utf-8");
+      }
+    });
+    const searchRunner = new V2AgentRunner({
+      agentPrograms: [searchInspectProgram],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const launchedSearch = await searchRunner.startSearchRun("proj-trackb", projectDir, {
+      query: "Treatment increases assay values independently of site. (p = 0.001, 42.5%)",
+      kind: "papers",
+    });
+    await launchedSearch.done;
+
+    assert.ok(capturedSearchBrief, "Expected Turn A to receive search-brief.json");
+    const briefSerialized = JSON.stringify(capturedSearchBrief);
+    assert.doesNotMatch(briefSerialized, /assay\.csv/i, "search-brief.json must never leak uploaded filename");
+    assert.doesNotMatch(briefSerialized, /sample_id/i, "search-brief.json must never leak technical column name");
+    assert.doesNotMatch(briefSerialized, /42\.5%/, "search-brief.json must never leak unpublished percentage measurements");
+    assert.doesNotMatch(briefSerialized, /p\s*=\s*0\.001/i, "search-brief.json must never leak raw p-values");
+    assert.equal(capturedSearchBrief.query, undefined, "Rendered finding / measured numeric query must be scrubbed out");
+
+    await runner.close();
+    await searchRunner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 2 Track R2-B: scrubbing precision, alphabetic passage boundaries, streaming CSV counts/profiles, Web OFF races, planned-test guards, and synthesis concurrency + single robustness flag", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r2b-"));
+  const projectDir = path.join(root, "proj-r2b");
+  const cacheDir = path.join(root, "cache");
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+
+    // 1. Fable #2 + Astra #3 + Astra #4: redactQuestion preserves ordinary 8+ char English words while scrubbing technical cols, leading decimals, thousands, and local paths.
+    const sourcesForScrub = [
+      {
+        name: "assay_cohort.csv",
+        sizeBytes: 512,
+        kind: "csv" as const,
+        columns: ["treatment", "survival", "expression", "patient_id", "batchCode"],
+      },
+    ];
+    const scrubbedQ = scrubQuestionForWebSearch(
+      "Does treatment improve survival and expression across patient_id in /Users/foo/bar.csv with p = .003 and n = 12,345?",
+      sourcesForScrub,
+    );
+    assert.match(scrubbedQ, /\btreatment\b/i, "Ordinary English column word 'treatment' must not be redacted");
+    assert.match(scrubbedQ, /\bsurvival\b/i, "Ordinary English column word 'survival' must not be redacted");
+    assert.match(scrubbedQ, /\bexpression\b/i, "Ordinary English column word 'expression' must not be redacted");
+    assert.doesNotMatch(scrubbedQ, /patient_id/i, "Technical snake_case column must be redacted");
+    assert.doesNotMatch(scrubbedQ, /\/Users\/foo\/bar\.csv/i, "Local absolute path must be redacted");
+    assert.doesNotMatch(scrubbedQ, /\.003/, "Leading decimal p-value must be redacted");
+    assert.doesNotMatch(scrubbedQ, /12,345/, "Thousands-grouped count must be redacted");
+
+    const focusNotes = scrubFocusNotesForWebSearch(
+      [
+        { id: "g1", text: "Compare treatment, survival, and expression outcomes across studies", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g2", text: "Filter p = .003 hits", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g3", text: "Cohort size is 12,345 subjects", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g4", text: "Threshold .05 cutoff", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g5", text: "Check /Users/alice/private/data.csv", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g6", text: "Check C:\\lab\\cohort\\table.csv", createdAt: "2026-01-01T00:00:00Z" },
+      ],
+      sourcesForScrub,
+    );
+    assert.deepEqual(focusNotes, ["Compare treatment, survival, and expression outcomes across studies"]);
+    assert.equal(scrubTextForWebSearch("p = .003 significant", sourcesForScrub), undefined);
+    assert.equal(scrubTextForWebSearch("n = 12,345 samples", sourcesForScrub), undefined);
+    assert.equal(scrubTextForWebSearch("File at /home/alice/secret.csv", sourcesForScrub), undefined);
+
+    // 2. Astra #13: alphabetic word boundaries in includesWithNumericBoundaries & verifyTextPassage.
+    assert.equal(
+      includesWithNumericBoundaries("the therapy was ineffective in patients.", "effective in patients"),
+      false,
+      "Alphabetic quote start must not match mid-word inside 'ineffective'",
+    );
+    assert.equal(
+      includesWithNumericBoundaries("the therapy was effective in patients_v2.", "effective in patients"),
+      false,
+      "Alphabetic quote end must not match mid-identifier inside 'patients_v2'",
+    );
+    assert.equal(
+      includesWithNumericBoundaries("the therapy was effective in patients.", "effective in patients"),
+      true,
+    );
+
+    // 3. Fable #1 + Astra #7 + Fable #6: inspectSourcesQuick keeps exact row counts > 64 KiB, and streaming profiler scans ALL rows & marks distinctCapped.
+    const largeRows: string[] = ["sample_id,condition,site,value"];
+    for (let i = 0; i < 2000; i += 1) {
+      largeRows.push(`SAMPLE_${String(i).padStart(5, "0")},vehicle,SiteA,${(10 + (i % 5) * 0.1).toFixed(2)}`);
+    }
+    for (let i = 2000; i < 2500; i += 1) {
+      largeRows.push(`SAMPLE_${String(i).padStart(5, "0")},treated,SiteB,${(18 + (i % 5) * 0.1).toFixed(2)}`);
+    }
+    const largeCsvPath = path.join(projectDir, "sources", "large_sorted.csv");
+    await writeFile(largeCsvPath, `${largeRows.join("\n")}\n`, "utf-8");
+    const quickSources = await inspectSourcesQuick(projectDir);
+    const largeInfo = quickSources.find((s) => s.name === "large_sorted.csv");
+    assert.ok(largeInfo && largeInfo.sizeBytes > 64 * 1024, "Fixture CSV should exceed 64 KiB");
+    assert.equal(
+      largeInfo.summary,
+      "CSV · 2500 rows · 4 cols",
+      "inspectSourcesQuick must stream and cache exact row counts up to 64 MiB",
+    );
+
+    const streamedProfile = await profileCsvFileStreaming(largeCsvPath, "large_sorted.csv", ",", { distinctCap: 256 });
+    assert.equal(streamedProfile.rowCount, 2500);
+    const condCol = streamedProfile.columns.find((c) => c.name === "condition");
+    const idCol = streamedProfile.columns.find((c) => c.name === "sample_id");
+    assert.deepEqual(condCol?.distinctValues?.slice().sort(), ["treated", "vehicle"]);
+    assert.equal(idCol?.distinctCapped, true, "High-cardinality column must set distinctCapped: true");
+    validateCheckDesignAgainstCsv(
+      {
+        input_csv: "large_sorted.csv",
+        value_column: "value",
+        unit_column: "sample_id",
+        group_columns: ["site"],
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "vehicle",
+          group_b: "treated",
+        },
+      },
+      streamedProfile,
+    );
+
+    // 4. Create project with text source + hypothesis with planned test to verify Astra #13, #17, #1, #2, #4, #18, #19.
+    await writeFile(
+      path.join(projectDir, "sources", "notes.txt"),
+      "In the pilot cohort, the therapy was ineffective in patients receiving standard dosing.\n",
+      "utf-8",
+    );
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf-8");
+
+    await createProjectFolder(projectDir, {
+      id: "proj-r2b",
+      title: "R2B Verification",
+      question: "Does treatment improve survival in assay?",
+      claims: [
+        {
+          id: "hyp-unverified-pt",
+          text: "Treatment is effective in patients receiving standard dosing.",
+          evidence: [],
+          plannedTests: [{ id: "pt-keep", text: "Verify clinical efficacy in notes.txt", role: "primary" }],
+          authoredBy: { actor: "agent", agentProgram: "FakeA", model: "a-1" },
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "hyp-concurrent-pt",
+          text: "Site stratification explains assay variance.",
+          evidence: [],
+          authoredBy: { actor: "agent", agentProgram: "FakeA", model: "a-1" },
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    });
+
+    // 4a. Astra #13 + #17: unverified passage ("effective in patients" vs "ineffective in patients") MUST NOT remove planned test!
+    const { program: unverifiedPassProgram } = makeScriptedAgentProgram("UnverifiedPassageProg", async (_req, stagingDir) => {
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-unver-pass",
+              kind: "passage",
+              title: "Misquoted efficacy",
+              role: "primary",
+              targetClaimIds: ["hyp-unverified-pt"],
+              verdict: "supports",
+              summary: "Notes say effective in patients.",
+              passage: {
+                sourceFile: "notes.txt",
+                page: 1,
+                quote: "effective in patients",
+              },
+            },
+          ],
+          changes: [],
+        }),
+        "utf-8",
+      );
+    });
+    const runnerUnver = new V2AgentRunner({
+      agentPrograms: [unverifiedPassProgram],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const runUnver = await runnerUnver.startOrchestratedAskRun("proj-r2b", projectDir, "Test planned test", {
+      claimId: "hyp-unverified-pt",
+    });
+    await runUnver.done;
+    const afterUnver = await readProject(projectDir);
+    const hypAfterUnver = afterUnver.claims.find((c) => c.id === "hyp-unverified-pt");
+    assert.equal(hypAfterUnver?.plannedTests?.length, 1, "Unverified passage must NOT delete the planned test");
+    assert.equal(hypAfterUnver?.plannedTests?.[0]?.id, "pt-keep");
+    const addedPassageCheck = Object.values(afterUnver.checks).find((chk) => chk.id.includes("chk-unver-pass"));
+    assert.equal(addedPassageCheck?.verdict, "inconclusive", "Mid-word quote match must be rejected and downgraded");
+    assert.match(addedPassageCheck?.summary ?? "", /\(unverified passage\)$/);
+    await runnerUnver.close();
+
+    // 4b. Astra #17: concurrently added scientist plannedTests during planner turn must be preserved!
+    const { program: concurrentPtProgram } = makeScriptedAgentProgram("ConcurrentPtProg", async (req, stagingDir) => {
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        // Simulate scientist concurrently adding a planned test while planner runs.
+        await withProjectLock(projectDir, async () => {
+          const cur = await readProject(projectDir);
+          const next = {
+            ...cur,
+            claims: cur.claims.map((c) =>
+              c.id === "hyp-concurrent-pt"
+                ? { ...c, plannedTests: [{ id: "pt-scientist", text: "Scientist custom control test", role: "control" as const }] }
+                : c,
+            ),
+          };
+          await writeProject(projectDir, next);
+        });
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "ws-1", title: "Planner test 1", goal: "Planner generated test 1", kind: "data", estimatedSpeed: "fast", role: "primary" },
+              { id: "ws-2", title: "Planner test 2", goal: "Planner generated test 2", kind: "data", estimatedSpeed: "fast", role: "control" },
+            ],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf-8");
+    });
+    const runnerConcPt = new V2AgentRunner({
+      agentPrograms: [concurrentPtProgram],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const concPtLaunch = await runnerConcPt.startOrchestratedAskRun("proj-r2b", projectDir, "Test site variance", {
+      claimId: "hyp-concurrent-pt",
+    });
+    await concPtLaunch.done;
+    const afterConcPt = await readProject(projectDir);
+    const hypConcAfter = afterConcPt.claims.find((c) => c.id === "hyp-concurrent-pt");
+    assert.deepEqual(
+      hypConcAfter?.plannedTests?.map((pt) => pt.id),
+      ["pt-scientist"],
+      "Concurrently added scientist plannedTests must not be overwritten by planner output",
+    );
+    await runnerConcPt.close();
+
+    // 4c. Astra #1: startBreakItRun uses options.fallbackChoice when requestedChoice is omitted.
+    let usedBreakItProgram = "";
+    const { program: progAlpha } = makeScriptedAgentProgram("AlphaProg", async (_req, stagingDir) => {
+      usedBreakItProgram = "AlphaProg";
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf-8");
+    });
+    const { program: progBeta } = makeScriptedAgentProgram("BetaProg", async (_req, stagingDir) => {
+      usedBreakItProgram = "BetaProg";
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf-8");
+    });
+    const runnerBreakIt = new V2AgentRunner({
+      agentPrograms: [progAlpha, progBeta],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const biRun = await runnerBreakIt.startBreakItRun("proj-r2b", projectDir, "hyp-unverified-pt", undefined, {
+      parallel: false,
+      fallbackChoice: { agentProgram: "BetaProg", model: "BetaProg-model" },
+    });
+    const biOutcome = await biRun.done;
+    assert.equal(usedBreakItProgram, "BetaProg");
+    assert.equal(biOutcome.agentProgram, "BetaProg");
+    await runnerBreakIt.close();
+
+    // 4d. Astra #2 & #4: startSearchRun aborts cleanly when Web is toggled OFF mid-run (before repair/download) AND persists scrubbed query in search-log.json.
+    await setAllowWebSearch(projectDir, true);
+    let downloadCalled = false;
+    const { program: webToggleProg } = makeScriptedAgentProgram("WebToggleProg", async (req, stagingDir) => {
+      if (req.webAccess === true) {
+        // User turns Web OFF during Turn A discovery before download starts!
+        await setAllowWebSearch(projectDir, false);
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            fetch: [
+              {
+                id: "cand-1",
+                kind: "paper",
+                url: "https://arxiv.org/pdf/2501.00001.pdf",
+                title: "Candidate paper",
+                reason: "Test",
+              },
+            ],
+          }),
+          "utf-8",
+        );
+      }
+    });
+    const runnerWebRace = new V2AgentRunner({
+      agentPrograms: [webToggleProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const raceSearch = await runnerWebRace.startSearchRun("proj-r2b", projectDir, {
+      query: "Check /Users/foo/bar.csv patient_id p = .003",
+      kind: "papers",
+      requirePersistedWebSearch: true,
+      downloadPaperFn: async () => {
+        downloadCalled = true;
+        throw new Error("Should not download when Web was toggled OFF mid-run");
+      },
+    });
+    const raceOutcome = await raceSearch.done;
+    assert.equal(raceOutcome.stopped, true, "Turning Web OFF mid-discovery must stop search cleanly before download");
+    assert.equal(downloadCalled, false, "Download must NOT run after Web was toggled OFF");
+    await runnerWebRace.close();
+
+    // Verify search-log.json persists scrubbed query (never raw filename / path / measurement).
+    const { program: scrubbedLogProg } = makeScriptedAgentProgram("ScrubLogProg", async (_req, stagingDir) => {
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ fetch: [] }), "utf-8");
+    });
+    const runnerScrubLog = new V2AgentRunner({
+      agentPrograms: [scrubbedLogProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const logSearch = await runnerScrubLog.startSearchRun("proj-r2b", projectDir, {
+      query: "Check assay.csv patient_id p = .003 at /Users/foo/bar.csv",
+      kind: "papers",
+    });
+    await logSearch.done;
+    const savedSearchState = await readSearchState(projectDir);
+    const lastAttempt = savedSearchState.attempts.at(-1);
+    assert.ok(lastAttempt, "Expected search attempt to be recorded");
+    assert.doesNotMatch(lastAttempt.query, /assay\.csv|patient_id|\.003|\/Users\/foo/i, "search-log.json must store scrubbed query only");
+    await runnerScrubLog.close();
+
+    // 4e. Astra #18 & #19 + Fable #4: startOrchestratedIntakeRun sets ranPreSynthesisRobustness: true AND synthesis stamps inputBasis when claims change concurrently!
+    const waveDir = path.join(root, "proj-wave");
+    await mkdir(path.join(waveDir, "sources"), { recursive: true });
+    await writeFile(path.join(waveDir, "sources", "assay.csv"), ASSAY_CSV, "utf-8");
+    await createProjectFolder(waveDir, {
+      id: "proj-wave",
+      title: "Wave Concurrency",
+      question: "Does treatment increase value?",
+    });
+    const { program: waveProg } = makeScriptedAgentProgram("WaveProg", async (req, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "w1", title: "Worker 1", goal: "Check assay effect", kind: "data", estimatedSpeed: "fast" },
+              { id: "w2", title: "Worker 2", goal: "Check site consistency", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        // Simulate a concurrent scientist claim edit while synthesis is running!
+        await withProjectLock(waveDir, async () => {
+          const cur = await readProject(waveDir);
+          const next = {
+            ...cur,
+            claims: [
+              ...cur.claims,
+              {
+                id: "claim-concurrent-scientist",
+                text: "Scientist added a concurrent finding during synthesis.",
+                evidence: [],
+                questionIds: ["q-1"],
+                authoredBy: { actor: "scientist" as const },
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+            ],
+          };
+          await writeProject(waveDir, next);
+        });
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Treatment raises assay values across sites, though sample size is small.",
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      const isW1 = stagingDir.includes("worker-w1-");
+      const cid = isW1 ? "c-w1" : "c-w2";
+      const chkid = isW1 ? "chk-w1" : "chk-w2";
+      await writeFile(path.join(stagingDir, "scripts", `${chkid}.py`), FAST_CHECK_SCRIPT, "utf-8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkid,
+              kind: "data",
+              title: isW1 ? "Check 1" : "Check 2",
+              role: "primary",
+              targetClaimIds: [cid],
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${chkid}.py`,
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: cid,
+              proposedText: isW1
+                ? "Treated samples have higher values with delta {{chk-w1:mean_diff}}."
+                : "Site-level assay delta is {{chk-w2:mean_diff}}.",
+              proposedEvidence: [{ checkId: chkid, role: "primary" }],
+              reason: "Worker finding",
+            },
+          ],
+        }),
+        "utf-8",
+      );
+    });
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "Expected python3 on PATH");
+    const waveRunner = new V2AgentRunner({
+      agentPrograms: [waveProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    const waveLaunch = await waveRunner.startOrchestratedIntakeRun("proj-wave", waveDir);
+    const waveOutcome = await waveLaunch.done;
+    assert.equal(
+      waveOutcome.ranPreSynthesisRobustness,
+      true,
+      "startOrchestratedIntakeRun must set ranPreSynthesisRobustness: true when pre-synthesis robustness ran",
+    );
+    const waveProjAfter = await readProject(waveDir);
+    const waveHashesAfter = await readOnDiskCheckHashes(waveDir, waveProjAfter);
+    const waveEvalAfter = evaluateProject(waveProjAfter, waveHashesAfter);
+    const q1After = waveProjAfter.questions?.find((q) => q.id === "q-1");
+    assert.ok(q1After?.answerSummary && q1After.answerBasis, "Expected synthesis to write answerSummary and answerBasis");
+    assert.notEqual(
+      q1After.answerBasis,
+      computeQuestionAnswerBasis(waveEvalAfter, "q-1"),
+      "Concurrent claim edit during synthesis must leave answerBasis at pre-synthesis inputBasis so staleQuestionAnswerIds flags it",
+    );
+    await waveRunner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 3 Track R3-B: quoted/Unicode path & range scrubbing, legacy search-log redaction, multiline 64 KiB CSV & TSV bare quotes, and cross-question synthesis freshness guard", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r3b-"));
+  const projectDir = path.join(root, "proj-r3b");
+  const cacheDir = path.join(root, "cache");
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+
+    // 1. Astra #3a + Fable M1: Quoted/Unicode/spaced local paths stripped BEFORE filename substitution,
+    //    and hyphenated numeric ranges redacted to a fixed point with zero trailing residue.
+    const scrubSources = [
+      {
+        name: "assay.csv",
+        sizeBytes: 256,
+        kind: "csv" as const,
+        columns: ["treatment", "survival", "expression", "patient_id"],
+      },
+      {
+        name: "file.tsv",
+        sizeBytes: 256,
+        kind: "tsv" as const,
+        columns: ["batch_code"],
+      },
+    ];
+    const scrubbedPathsQ = scrubQuestionForWebSearch(
+      'Does treatment improve survival in "/Users/foo/Deep Dive/Patient Smith/assay.csv", "Deep Dive/Patient Smith/assay.csv", Deep Dive/Patient Smith/assay.csv, ~/Données/étude/file.tsv, and C:\\Data\\Patient Smith\\file.csv?',
+      scrubSources,
+    );
+    assert.match(scrubbedPathsQ, /\btreatment\b/i);
+    assert.match(scrubbedPathsQ, /\bsurvival\b/i);
+    assert.doesNotMatch(
+      scrubbedPathsQ,
+      /Users|Deep Dive|Patient Smith|assay\.csv|Données|étude|file\.tsv|C:\\Data|file\.csv/i,
+      `Expected zero path residue, got: "${scrubbedPathsQ}"`,
+    );
+
+    const scrubbedRangesQ = scrubQuestionForWebSearch(
+      "Does IL-6 expression in 2023-2026 fall outside 0.4-0.9, 0.4–0.9, 1,200-1,500, and CI = 0.25-0.85?",
+      scrubSources,
+    );
+    assert.match(scrubbedRangesQ, /\bIL-6\b/, "Gene symbol IL-6 must be preserved");
+    assert.match(scrubbedRangesQ, /\b2023-2026\b/, "Year range 2023-2026 must be preserved");
+    assert.doesNotMatch(
+      scrubbedRangesQ,
+      /0\.4|0\.9|1,200|1,500|0\.25|0\.85|\s[-–—−]\s*\d/,
+      `Expected zero numeric range residue, got: "${scrubbedRangesQ}"`,
+    );
+
+    assert.equal(scrubTextForWebSearch('See "Deep Dive/Patient Smith/assay.csv"', scrubSources), undefined);
+    assert.equal(scrubTextForWebSearch("See ~/Données/étude/file.tsv", scrubSources), undefined);
+    assert.equal(scrubTextForWebSearch("See C:\\Data\\Patient Smith\\file.csv", scrubSources), undefined);
+    assert.equal(scrubTextForWebSearch("Range was 0.4-0.9 across samples", scrubSources), undefined);
+    assert.equal(scrubTextForWebSearch("Count was 1,200-1,500 subjects", scrubSources), undefined);
+
+    const scrubbedNotes = scrubFocusNotesForWebSearch(
+      [
+        { id: "g1", text: "Prioritize longitudinal clinical studies from 2023-2026", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g2", text: 'Load "Deep Dive/Patient Smith/assay.csv"', createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g3", text: "Load ~/Données/étude/file.tsv", createdAt: "2026-01-01T00:00:00Z" },
+        { id: "g4", text: "Effect range 0.4-0.9", createdAt: "2026-01-01T00:00:00Z" },
+      ],
+      scrubSources,
+    );
+    assert.deepEqual(scrubbedNotes, ["Prioritize longitudinal clinical studies from 2023-2026"]);
+
+    // 2. Astra #3b: Legacy SearchAttemptRecord without sanitizedVersion: 2 has raw query & note omitted from Turn A search-brief.json.
+    await createProjectFolder(projectDir, {
+      id: "proj-r3b",
+      title: "Legacy Search Log & Tabular Streaming",
+      question: "Does treatment raise expression?",
+    });
+    await setAllowWebSearch(projectDir, true);
+    await recordSearchAttempt(projectDir, {
+      id: "srch-legacy",
+      query: "deleted_patient_cohort_2025.csv private query",
+      kind: "papers",
+      foundCount: 1,
+      keptCount: 0,
+      note: "secret_legacy_note_filename.tsv",
+    });
+    await recordSearchAttempt(projectDir, {
+      id: "srch-v2",
+      query: "public survival meta-analysis",
+      kind: "papers",
+      foundCount: 2,
+      keptCount: 1,
+      note: "Kept open access review",
+      sanitizedVersion: 2,
+    });
+
+    let capturedBriefRaw = "";
+    const { program: briefCaptureProg } = makeScriptedAgentProgram("BriefCaptureProg", async (req, stagingDir) => {
+      capturedBriefRaw = await readFile(path.join(req.boardFolder, "search-brief.json"), "utf8");
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ fetch: [] }), "utf8");
+    });
+    const briefRunner = new V2AgentRunner({
+      agentPrograms: [briefCaptureProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const briefLaunch = await briefRunner.startSearchRun("proj-r3b", projectDir, {
+      query: "survival meta-analysis",
+      kind: "papers",
+      requirePersistedWebSearch: true,
+    });
+    await briefLaunch.done;
+    await briefRunner.close();
+
+    assert.ok(capturedBriefRaw.length > 0, "Expected Turn A to read search-brief.json");
+    assert.doesNotMatch(
+      capturedBriefRaw,
+      /deleted_patient_cohort_2025\.csv|secret_legacy_note_filename\.tsv/,
+      "Legacy pre-upgrade query/note free text must NEVER appear in Turn A search-brief.json",
+    );
+    const parsedBrief = JSON.parse(capturedBriefRaw) as {
+      priorAttempts: Array<{ id: string; query: string; note?: string; sanitizedVersion?: number }>;
+    };
+    const legacyEntry = parsedBrief.priorAttempts.find((a) => a.id === "srch-legacy");
+    assert.ok(legacyEntry, "Expected legacy attempt metadata entry to be present");
+    assert.equal(legacyEntry.query, "[redacted legacy search]");
+    assert.equal(legacyEntry.note, undefined, "Legacy attempt note must be omitted from Turn A brief");
+    const v2Entry = parsedBrief.priorAttempts.find((a) => a.id === "srch-v2");
+    assert.ok(v2Entry, "Expected sanitizedVersion: 2 attempt to remain readable");
+    assert.equal(v2Entry.query, "public survival meta-analysis");
+    assert.equal(v2Entry.note, "Kept open access review");
+
+    const stateAfterSearch = await readSearchState(projectDir);
+    const newestAttempt = stateAfterSearch.attempts.at(-1);
+    assert.equal(newestAttempt?.sanitizedVersion, 2, "New search attempts must be stamped with sanitizedVersion: 2");
+
+    // 3. Astra #5 + Fable M3: Multiline CSV spanning 64 KiB preserves columns & exact row count in inspectSourcesQuick,
+    //    and TSV with bare quotes ("5 inch / "A" allele) streams cleanly in countCsvDataRowsStreaming & profileCsvFileStreaming.
+    const longMultilineNotes = Array.from({ length: 1200 }, (_, i) => `Line ${i}: repeated annotation text payload for boundary test`).join("\n");
+    const multilineCsvContent = [
+      "sample_id,cohort_notes,value_score",
+      'S1,"short note",10.5',
+      `S2,"${longMultilineNotes}",12.3`,
+      'S3,"final note",14.1',
+      "",
+    ].join("\n");
+    const multilineCsvPath = path.join(projectDir, "sources", "multiline_over64k.csv");
+    await writeFile(multilineCsvPath, multilineCsvContent, "utf8");
+
+    const bareQuoteTsvContent = [
+      "gene_id\tannotation\tscore",
+      'G1\t"5 inch fragment\t1.5',
+      'G2\t"A" allele variant\t2.5',
+      'G3\t"quoted\tcell"\t3.5',
+      "",
+    ].join("\n");
+    const bareQuoteTsvPath = path.join(projectDir, "sources", "bare_quotes.tsv");
+    await writeFile(bareQuoteTsvPath, bareQuoteTsvContent, "utf8");
+
+    const quickList = await inspectSourcesQuick(projectDir);
+    const multiCsvInfo = quickList.find((s) => s.name === "multiline_over64k.csv");
+    assert.ok(multiCsvInfo && multiCsvInfo.sizeBytes > 64 * 1024, "Multiline CSV fixture must exceed 64 KiB");
+    assert.deepEqual(
+      multiCsvInfo.columns,
+      ["sample_id", "cohort_notes", "value_score"],
+      "inspectSourcesQuick must preserve header column names even when row 2 spans 64 KiB",
+    );
+    assert.equal(
+      multiCsvInfo.summary,
+      "CSV · 3 rows · 3 cols",
+      "inspectSourcesQuick must preserve exact row count and column count for multiline > 64 KiB CSV",
+    );
+
+    const tsvRowCount = await countCsvDataRowsStreaming(bareQuoteTsvPath, "\t");
+    assert.equal(tsvRowCount, 3, "countCsvDataRowsStreaming must count bare-quote TSV rows accurately");
+    const tsvProfile = await profileCsvFileStreaming(bareQuoteTsvPath, "bare_quotes.tsv", "\t");
+    assert.equal(tsvProfile.rowCount, 3);
+    assert.deepEqual(
+      tsvProfile.columns.map((c) => c.name),
+      ["gene_id", "annotation", "score"],
+    );
+    const annCol = tsvProfile.columns.find((c) => c.name === "annotation");
+    assert.ok(annCol?.distinctValues?.includes('"5 inch fragment'), "Bare opening quote must be preserved literally");
+    assert.ok(annCol?.distinctValues?.includes('"A" allele variant'), "Quoted prefix with trailing text must be preserved literally");
+    assert.ok(annCol?.distinctValues?.includes("quoted\tcell"), "Valid RFC-4180 quoted TSV field must still parse cleanly");
+
+    // 4. Astra #9: Cross-question synthesis rejects cross-link + dependent Q1 answer when Q2 source finding changed concurrently.
+    const synthDir = path.join(root, "proj-synth-freshness");
+    await mkdir(path.join(synthDir, "sources"), { recursive: true });
+    await writeFile(path.join(synthDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    await createProjectFolder(synthDir, {
+      id: "proj-synth-freshness",
+      title: "Cross-Question Freshness Guard",
+      question: "Q1: Does treatment raise assay values?",
+    });
+    const synthBase = await readProject(synthDir);
+    await writeProject(synthDir, {
+      ...synthBase,
+      answerSummary: "Original Q1 answer before Q2 synthesis.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Q1: Does treatment raise assay values?",
+          answerSummary: "Original Q1 answer before Q2 synthesis.",
+          answerBasis: "qab-v1-original00000001",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: "q-2",
+          text: "Q2: Does site confound the treatment effect?",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+    });
+
+    let synthesisRan = false;
+    const { program: synthFreshProg } = makeScriptedAgentProgram("SynthFreshProg", async (req, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "w1", title: "Site check 1", goal: "Check site A effect", kind: "data", estimatedSpeed: "fast" },
+              { id: "w2", title: "Site check 2", goal: "Check site B effect", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        synthesisRan = true;
+        // Mutate the live Q2 source finding c-w1 concurrently while synthesis is in flight!
+        let targetSourceClaimId = "c-w1";
+        await withProjectLock(synthDir, async () => {
+          const cur = await readProject(synthDir);
+          const found = cur.claims.find((c) => c.id.includes("c-w1"));
+          assert.ok(found, "Expected worker 1 claim to be a live Finding before synthesis mutation");
+          targetSourceClaimId = found.id;
+          const nextClaims = cur.claims.map((c) =>
+            c.id === targetSourceClaimId
+              ? { ...c, text: "Concurrently edited Q2 finding with reversed conclusion.", updatedAt: new Date().toISOString() }
+              : c,
+          );
+          await writeProject(synthDir, { ...cur, claims: nextClaims });
+        });
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Site stratification confirms treatment effect across sites.",
+            crossLinks: [{ claimId: targetSourceClaimId, questionId: "q-1" }],
+            updatedOtherAnswers: {
+              "q-1": "Stale Q1 answer relying on mutated Q2 source finding.",
+            },
+          }),
+          "utf8",
+        );
+        return;
+      }
+      const isW1 = stagingDir.includes("worker-w1-");
+      const cid = isW1 ? "c-w1" : "c-w2";
+      const chkid = isW1 ? "chk-w1" : "chk-w2";
+      await writeFile(path.join(stagingDir, "scripts", `${chkid}.py`), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkid,
+              kind: "data",
+              title: isW1 ? "Site A check" : "Site B check",
+              role: "primary",
+              targetClaimIds: [cid],
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${chkid}.py`,
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: cid,
+              proposedText: isW1
+                ? "Site A shows delta {{chk-w1:mean_diff}}."
+                : "Site B shows delta {{chk-w2:mean_diff}}.",
+              proposedEvidence: [{ checkId: chkid, role: "primary" }],
+              reason: "Worker site finding",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "Expected python3 on PATH");
+    const synthRunner = new V2AgentRunner({
+      agentPrograms: [synthFreshProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    const synthLaunch = await synthRunner.startOrchestratedIntakeRun("proj-synth-freshness", synthDir, undefined, {
+      questionId: "q-2",
+      onWorkerIngested: async (ing) => {
+        if (ing.addedChangeIds.length > 0) {
+          await applyFullAutoPolicies(synthDir, {
+            onlyChangeIds: new Set(ing.addedChangeIds),
+            questionId: "q-2",
+          });
+        }
+      },
+    });
+    await synthLaunch.done;
+    await synthRunner.close();
+
+    assert.equal(synthesisRan, true, "Expected Stage 3 synthesis pass to execute");
+    const synthAfter = await readProject(synthDir);
+    const mutatedClaim = synthAfter.claims.find((c) => c.id.includes("c-w1"));
+    assert.ok(mutatedClaim, "Expected c-w1 claim after synthesis");
+    assert.equal(mutatedClaim.text, "Concurrently edited Q2 finding with reversed conclusion.");
+    assert.ok(
+      !(mutatedClaim.questionIds ?? []).includes("q-1"),
+      "Stale cross-link from concurrently modified Q2 finding must be rejected",
+    );
+    const q1AfterSynth = synthAfter.questions?.find((q) => q.id === "q-1");
+    assert.equal(
+      q1AfterSynth?.answerSummary,
+      "Original Q1 answer before Q2 synthesis.",
+      "Dependent Q1 updatedOtherAnswers must NOT be committed when its cross-link was rejected",
+    );
+    assert.equal(
+      q1AfterSynth?.answerBasis,
+      "qab-v1-original00000001",
+      "Dependent Q1 answerBasis must NOT be stamped fresh when its cross-link was rejected",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 4 regressions (#3a, #5, #8, #9): punctuated paths, unnamed CSV index column scrubbing, Break-It/Ask question scoping, and context PDF freshness cross-link rejection", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r4-"));
+  const cacheDir = path.join(root, "cache");
+  await mkdir(cacheDir, { recursive: true });
+
+  try {
+    const now = "2026-12-20T00:00:00.000Z";
+
+    // 1. Astra #3a: Quoted paths with apostrophes/escaped quotes & unquoted paths with parentheses/spaces
+    //    must be stripped cleanly in linear time while preserving URLs and biological notation.
+    const t0 = Date.now();
+    const p1 = scrubQuestionForWebSearch(
+      "Compare /Users/Ann/Deep Dive/Patient Smith (pilot)/assay.csv with public cohorts",
+      [],
+    );
+    assert.equal(p1, "Compare with public cohorts");
+    assert.equal(
+      scrubQuestionForWebSearch("Check '/Users/Ann/O\\'Brien/file.csv' against controls", []),
+      "Check against controls",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch('Check "/Users/Ann/Ann\'s Data/Patient Smith (pilot)/file.csv" vs baseline', []),
+      "Check vs baseline",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch("Compare /Users/Ann/Deep Dive/Patient Smith (pilot) with public cohorts", []),
+      "Compare with public cohorts",
+    );
+    // Astra Round 4 & 5 #3a: comma/semicolon-separated, single-level POSIX, attached-bracket directory names,
+    // and adjacent Windows/POSIX paths after public PDF URLs!
+    assert.equal(
+      scrubQuestionForWebSearch("Compare /Users/Ann/Deep Dive/Smith, Jane MRN123 (pilot) with controls", []),
+      "Compare with controls",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch("Compare /data/Smith, Jane MRN123 (pilot) with controls", []),
+      "Compare with controls",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch("Check https://example.org/study.pdf;C:\\Users\\Ann\\Smith[MRN123] against controls", []),
+      "Check https://example.org/study.pdf; against controls",
+    );
+    assert.equal(
+      scrubTextForWebSearch("Check https://example.org/study.pdf;C:\\Users\\Ann\\Smith[MRN123] against controls", []),
+      undefined,
+    );
+    assert.equal(
+      scrubQuestionForWebSearch("Compare /Users/Ann/Deep Dive/Smith[MRN123] with controls", []),
+      "Compare with controls",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch("Compare /Users/Ann/Deep Dive/patient[MRN123] with controls", []),
+      "Compare with controls",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch(
+        "Compare https://example.org/2025-Paper/study.pdf and https://doi.org/10.1038/s41586-024-0001.pdf with controls",
+        [],
+      ),
+      "Compare https://example.org/2025-Paper/study.pdf and https://doi.org/10.1038/s41586-024-0001.pdf with controls",
+    );
+    assert.equal(
+      scrubTextForWebSearch(
+        "Compare https://example.org/2025-Paper/study.pdf and https://doi.org/10.1038/s41586-024-0001.pdf with controls",
+        [],
+      ),
+      "Compare https://example.org/2025-Paper/study.pdf and https://doi.org/10.1038/s41586-024-0001.pdf with controls",
+    );
+    assert.equal(
+      scrubQuestionForWebSearch(
+        "Compare https://pubmed.ncbi.nlm.nih.gov/12345/ for TP53/IL-6 in 3' UTR (2020-2025)",
+        [],
+      ),
+      "Compare https://pubmed.ncbi.nlm.nih.gov/12345/ for TP53/IL-6 in 3' UTR (2020-2025)",
+    );
+    // Worst-case 60-word non-matching string must finish in < 500ms (zero catastrophic backtracking).
+    scrubQuestionForWebSearch(`/Users/a ${"word ".repeat(60)}noext`, []);
+    assert.ok(Date.now() - t0 < 500, "Path scrubbing must remain linear-time");
+
+    // 2. Astra #5: CSV with unnamed pandas index column (,Smith_MRN123,arm) must still extract all named
+    //    columns in inspectSourcesQuick so Smith_MRN123 is scrubbed before reaching Turn A!
+    const csvProjDir = path.join(root, "proj-unnamed-idx");
+    await createProjectFolder(csvProjDir, {
+      id: "proj-unnamed-idx",
+      title: "Unnamed Index CSV Scrub",
+      question: "Does Smith_MRN123 predict arm response?",
+      scopeNotes: "",
+    });
+    await writeFile(
+      path.join(csvProjDir, "sources", "cohort.csv"),
+      ",Smith_MRN123,arm\n0,101,treated\n1,102,control\n",
+      "utf8",
+    );
+    const inspected = await inspectSourcesQuick(csvProjDir);
+    const cohortInfo = inspected.find((s) => s.name === "cohort.csv");
+    assert.deepEqual(
+      cohortInfo?.columns,
+      ["Smith_MRN123", "arm"],
+      "Unnamed leading CSV index column must NOT drop named columns from inspectSourcesQuick",
+    );
+    const scrubbedUnnamedQ = scrubQuestionForWebSearch("Does Smith_MRN123 predict arm response?", inspected);
+    assert.equal(scrubbedUnnamedQ.includes("Smith_MRN123"), false, `Smith_MRN123 leaked: ${scrubbedUnnamedQ}`);
+    assert.equal(scrubbedUnnamedQ.includes("arm"), true, "Plain biological/design word 'arm' stays intact");
+
+    // 3. Astra #8: startOrchestratedAskRun & startAskRun reject mismatched (claimId, questionId),
+    //    and startBreakItRun without questionId scopes allowedExistingClaimIds to the target claim's question.
+    const scopeDir = path.join(root, "proj-r4-scope");
+    await createProjectFolder(scopeDir, {
+      id: "proj-r4-scope",
+      title: "R4 Question Scope",
+      question: "Q1: Does treatment raise assay values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(scopeDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const baseScopeProj = await readProject(scopeDir);
+    await writeProject(scopeDir, {
+      ...baseScopeProj,
+      answerSummary: "Original Q1 answer untouched.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Q1: Does treatment raise assay values?",
+          answerSummary: "Original Q1 answer untouched.",
+          createdAt: now,
+          updatedAt: now,
+        },
+        { id: "q-2", text: "Q2: Does batch affect baseline?", createdAt: now, updatedAt: now },
+      ],
+      claims: [
+        {
+          id: "clm-q1-only",
+          text: "Q1 finding.",
+          evidence: [],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-q2-only",
+          text: "Q2 finding.",
+          evidence: [],
+          questionIds: ["q-2"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const { program: scopeProg } = makeScriptedAgentProgram("R4ScopeFake", async (req, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "w1", title: "Verify Q2 target", goal: "Check assay for Q2 target", kind: "data", estimatedSpeed: "fast" },
+              { id: "w2", title: "Second Q2 target check", goal: "Check batch for Q2 target", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Q2 targeted answer from All tab.",
+            hypotheses: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (stagingDir.includes("worker-")) {
+        const isW1 = stagingDir.includes("worker-w1-");
+        const chkid = isW1 ? "chk-q2-all-1" : "chk-q2-all-2";
+        await writeFile(path.join(stagingDir, "scripts", `${chkid}.py`), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: chkid,
+                kind: "data",
+                title: isW1 ? "Q2 All-tab check 1" : "Q2 All-tab check 2",
+                role: "primary",
+                targetClaimIds: ["clm-q2-only"],
+                declaredInputs: ["assay.csv"],
+                scriptFile: `scripts/${chkid}.py`,
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [
+              {
+                kind: "reword-claim",
+                claimId: "clm-q1-only",
+                proposedText: "ILLEGALLY MUTATED Q1 CLAIM FROM Q2 ALL-TAB ASK",
+                reason: "Cross-question violation attempt",
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      // Break-It on clm-q1-only deliberately attempts to reword clm-q2-only (must be blocked by Q1 scoping!).
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [],
+          changes: [
+            {
+              kind: "reword-claim",
+              claimId: "clm-q2-only",
+              proposedText: "ILLEGALLY MUTATED Q2 CLAIM FROM Q1 BREAK-IT",
+              reason: "Cross-question violation attempt",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "Expected python3 on PATH");
+    const scopeRunner = new V2AgentRunner({
+      agentPrograms: [scopeProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+
+    await assert.rejects(
+      () =>
+        scopeRunner.startOrchestratedAskRun("proj-r4-scope", scopeDir, "Test Q1 claim under Q2", {
+          claimId: "clm-q1-only",
+          questionId: "q-2",
+        }),
+      /does not belong to question "q-2"/,
+    );
+    await assert.rejects(
+      () =>
+        scopeRunner.startAskRun("proj-r4-scope", scopeDir, "Check Q1 claim under Q2", {
+          claimId: "clm-q1-only",
+          questionId: "q-2",
+        }),
+      /does not belong to question "q-2"/,
+    );
+
+    // Break-It invoked WITHOUT questionId must still derive Q1 scope from clm-q1-only and block mutating clm-q2-only!
+    const breakItLaunch = await scopeRunner.startBreakItRun("proj-r4-scope", scopeDir, "clm-q1-only", undefined, {
+      parallel: false,
+    });
+    await breakItLaunch.done;
+
+    const afterBreakItScope = await readProject(scopeDir);
+    assert.equal(
+      afterBreakItScope.claims.find((c) => c.id === "clm-q2-only")?.text,
+      "Q2 finding.",
+      "Break-It without questionId must NOT mutate unrelated Q2 claim",
+    );
+    assert.equal(
+      afterBreakItScope.trackedChanges.some((ch) => ch.claimId === "clm-q2-only"),
+      false,
+      "Break-It without questionId must NOT even propose a tracked change on unrelated Q2 claim",
+    );
+
+    // Astra Round 4 #8: Targeted orchestrated Ask from the All tab (questionId omitted) targeting Q2-only claim
+    // MUST derive Q2 scope, save synthesized answer to Q2 (never overwriting Q1), and block mutating Q1 claims!
+    const allTabAskLaunch = await scopeRunner.startOrchestratedAskRun(
+      "proj-r4-scope",
+      scopeDir,
+      "Investigate Q2 claim from All tab",
+      {
+        claimId: "clm-q2-only",
+        onWorkerIngested: async (ing) => {
+          if (ing.addedChangeIds.length > 0) {
+            await applyFullAutoPolicies(scopeDir, {
+              onlyChangeIds: new Set(ing.addedChangeIds),
+              questionId: "q-2",
+            });
+          }
+        },
+      },
+    );
+    await allTabAskLaunch.done;
+    await scopeRunner.close();
+
+    const afterAllTabAsk = await readProject(scopeDir);
+    assert.equal(
+      afterAllTabAsk.questions?.find((q) => q.id === "q-1")?.answerSummary,
+      "Original Q1 answer untouched.",
+      "Targeted Ask on Q2 claim from All tab must NEVER overwrite Q1 answerSummary",
+    );
+    assert.equal(
+      afterAllTabAsk.questions?.find((q) => q.id === "q-2")?.answerSummary,
+      "Q2 targeted answer from All tab.",
+      "Targeted Ask on Q2 claim from All tab must save synthesized answer to Q2",
+    );
+    assert.equal(
+      afterAllTabAsk.claims.find((c) => c.id === "clm-q1-only")?.text,
+      "Q1 finding.",
+      "Targeted Ask on Q2 claim from All tab must block mutating unrelated Q1 claim",
+    );
+    assert.equal(
+      afterAllTabAsk.trackedChanges.some((ch) => ch.claimId === "clm-q1-only"),
+      false,
+      "Targeted Ask on Q2 claim from All tab must not even propose a tracked change on unrelated Q1 claim",
+    );
+
+    // 4. Astra #9: Replacing a context PDF on disk during synthesis flips checkFreshness.isStale ->
+    //    computeClaimSourceFingerprint changes -> cross-link and dependent Q1 answer update are rejected!
+    const pdfSynthDir = path.join(root, "proj-r4-pdf-stale");
+    await createProjectFolder(pdfSynthDir, {
+      id: "proj-r4-pdf-stale",
+      title: "R4 Context PDF Freshness Cross-Link",
+      question: "Q1: Does treatment raise assay values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(pdfSynthDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const ctxPdfPath = path.join(pdfSynthDir, "sources", "context-note.txt");
+    const origCtxContent = "Prior clinical cohort reported concordant directional effects across sites.\n";
+    await writeFile(ctxPdfPath, origCtxContent, "utf8");
+    const origCtxHash = createHash("sha256").update(origCtxContent, "utf8").digest("hex");
+
+    const basePdfProj = await readProject(pdfSynthDir);
+    const ctxCheck: Check = {
+      id: "chk-ctx-paper",
+      kind: "passage",
+      title: "Context literature note",
+      role: "context",
+      verdict: "supports",
+      summary: "Prior clinical cohort reported concordant directional effects.",
+      dataUnit: { unitIds: [], inputHashes: [origCtxHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["context-note.txt"],
+      passage: {
+        sourceFile: "context-note.txt",
+        sourceHash: origCtxHash,
+        page: 1,
+        quote: "Prior clinical cohort reported concordant directional effects across sites.",
+      },
+      authoredBy: { actor: "agent", agentProgram: "R4PdfFake", model: "fake-v1" },
+      createdAt: now,
+    };
+    await writeProject(pdfSynthDir, {
+      ...basePdfProj,
+      answerSummary: "Original Q1 answer before context PDF drift.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Q1: Does treatment raise assay values?",
+          answerSummary: "Original Q1 answer before context PDF drift.",
+          answerBasis: "qab-v1-original00000002",
+          createdAt: now,
+          updatedAt: now,
+        },
+        { id: "q-2", text: "Q2: Does effect generalize?", createdAt: now, updatedAt: now },
+      ],
+      checks: { "chk-ctx-paper": ctxCheck },
+      claims: [
+        {
+          id: "clm-q2-ctx",
+          text: "Treatment increases values across sites.",
+          evidence: [{ checkId: "chk-ctx-paper", role: "context" }],
+          questionIds: ["q-2"],
+          authoredBy: { actor: "agent", agentProgram: "R4PdfFake", model: "fake-v1" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    let pdfSynthRan = false;
+    const { program: pdfSynthProg } = makeScriptedAgentProgram("R4PdfFake", async (req, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "w1", title: "Verify Q2 assay", goal: "Check assay values for Q2", kind: "data", estimatedSpeed: "fast" },
+              { id: "w2", title: "Secondary Q2 check", goal: "Check site breakdown for Q2", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        pdfSynthRan = true;
+        const curBeforeMut = await readProject(pdfSynthDir);
+        const w1Claim = curBeforeMut.claims.find((c) => c.id.includes("c-pdf-w1"));
+        assert.ok(w1Claim, "Expected c-pdf-w1 Finding to exist before synthesis");
+        // Concurrently replace the context source file on disk while synthesis is running!
+        // Notice primaryStatus stays "observed" because chk-ctx-paper has role: "context",
+        // so ONLY checkFreshness.isStale catches this drift!
+        await writeFile(ctxPdfPath, "REPLACED CONTEXT PAPER WITH DIFFERENT CONTENT\n", "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Q2 synthesis answer.",
+            crossLinks: [{ claimId: w1Claim.id, questionId: "q-1" }],
+            updatedOtherAnswers: { "q-1": "STALE Q1 ANSWER FROM STALE CONTEXT PDF" },
+            hypotheses: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      const isW1 = stagingDir.includes("worker-w1-");
+      const cid = isW1 ? "c-pdf-w1" : "c-pdf-w2";
+      const chkid = isW1 ? "chk-pdf-w1" : "chk-pdf-w2";
+      await writeFile(path.join(stagingDir, "scripts", `${chkid}.py`), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkid,
+              kind: "data",
+              title: isW1 ? "Primary data check" : "Secondary data check",
+              role: "primary",
+              targetClaimIds: [cid],
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${chkid}.py`,
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: cid,
+              proposedText: isW1
+                ? "Site A increases by {{chk-pdf-w1:mean_diff}} with prior context."
+                : "Site B increases by {{chk-pdf-w2:mean_diff}}.",
+              proposedEvidence: isW1
+                ? [
+                    { checkId: chkid, role: "primary" },
+                    { checkId: "chk-ctx-paper", role: "context" },
+                  ]
+                : [{ checkId: chkid, role: "primary" }],
+              reason: "Worker Q2 finding",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const pdfSynthRunner = new V2AgentRunner({
+      agentPrograms: [pdfSynthProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    const pdfLaunch = await pdfSynthRunner.startOrchestratedIntakeRun("proj-r4-pdf-stale", pdfSynthDir, undefined, {
+      questionId: "q-2",
+      onWorkerIngested: async (ing) => {
+        if (ing.addedChangeIds.length > 0) {
+          await applyFullAutoPolicies(pdfSynthDir, {
+            onlyChangeIds: new Set(ing.addedChangeIds),
+            questionId: "q-2",
+          });
+        }
+      },
+    });
+    await pdfLaunch.done;
+    await pdfSynthRunner.close();
+
+    assert.equal(pdfSynthRan, true, "Expected synthesis to execute");
+    const afterPdfSynth = await readProject(pdfSynthDir);
+    const ctxClaimAfter = afterPdfSynth.claims.find((c) => c.id.includes("c-pdf-w1"));
+    assert.ok(ctxClaimAfter);
+    const afterPdfHashes = await readOnDiskCheckHashes(pdfSynthDir, afterPdfSynth);
+    const afterPdfEval = evaluateProject(afterPdfSynth, afterPdfHashes);
+    assert.equal(
+      afterPdfEval.claims.find((c) => c.claim.id === ctxClaimAfter.id)?.primaryStatus,
+      "observed",
+      "Primary status stays observed even when context paper is stale",
+    );
+    assert.equal(
+      afterPdfEval.checkFreshness["chk-ctx-paper"]?.isStale,
+      true,
+      "Context paper check must be marked stale on disk",
+    );
+    assert.equal(
+      (ctxClaimAfter.questionIds ?? []).includes("q-1"),
+      false,
+      "Cross-link must be rejected when a linked context source became stale during synthesis",
+    );
+    assert.equal(
+      afterPdfSynth.questions?.find((q) => q.id === "q-1")?.answerSummary,
+      "Original Q1 answer before context PDF drift.",
+      "Dependent Q1 answerSummary must NOT be updated when context-stale cross-link was rejected",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

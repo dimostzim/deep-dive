@@ -1,9 +1,14 @@
 // Atomic folder-backed persistence, strict validation, hashing, and CSV DataUnit extraction for Deep Dive v2.
 
 import { createHash, randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { createReadStream, realpathSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  buildQuestionAnswerBasisInput,
+  isQuestionAnswerBasisStale,
+  QUESTION_ANSWER_BASIS_PREFIX,
+} from "./draft-renderer.ts";
 import type {
   ActorKind,
   Check,
@@ -88,10 +93,15 @@ const CLAIMS_FILE = "claims.json";
 const CHECKS_DIR = "checks";
 const SOURCES_DIR = "sources";
 const CHECK_FILE = "check.json";
+const ROW_FINGERPRINTS_FILE = "row-fingerprints.json";
 const DEFAULT_SCRIPT_FILE = "script.py";
 const DEFAULT_PARAMS_FILE = "params.json";
 const DEFAULT_OUT_DIR = "out";
 const RESULT_FILE = "result.json";
+const MAX_SHA256_CACHE_ENTRIES = 2048;
+const MAX_ROW_FINGERPRINTS_CACHE_ENTRIES = 256;
+export const MAX_ROW_FINGERPRINT_KEYS = 100_000;
+const MAX_TSV_QUOTE_LOOKAHEAD_CHARS = 4 * 1024 * 1024;
 
 export class ProjectNotFoundError extends Error {
   constructor(message: string) {
@@ -159,6 +169,7 @@ export interface ExtractCsvDataUnitOptions {
   cohortIds?: string[];
   derivedFromHashes?: string[];
   delimiter?: "," | "\t";
+  maxRowFingerprints?: number;
 }
 
 export interface CreateProjectInit {
@@ -396,13 +407,130 @@ export async function resolveSafeProjectPath(projectDir: string, relPath: string
   return current;
 }
 
+interface Sha256FileCacheEntry {
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  ino: bigint;
+  dev: bigint;
+  hash: string;
+}
+
+const sha256FileCache = new Map<string, Sha256FileCacheEntry>();
+
+interface RowFingerprintsCacheEntry {
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  ino: bigint;
+  dev: bigint;
+  counts: Record<string, number>;
+}
+
+const rowFingerprintsCache = new Map<string, RowFingerprintsCacheEntry>();
+
+async function readRowFingerprintsCached(filePath: string): Promise<Record<string, number> | undefined> {
+  const resolved = path.resolve(filePath);
+  const st = await stat(resolved, { bigint: true }).catch((err) => {
+    if (isErrnoWithCode(err, "ENOENT")) {
+      rowFingerprintsCache.delete(resolved);
+      return undefined;
+    }
+    throw err;
+  });
+  if (st === undefined) {
+    return undefined;
+  }
+  const cached = rowFingerprintsCache.get(resolved);
+  if (
+    cached !== undefined &&
+    cached.size === st.size &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs &&
+    cached.ino === st.ino &&
+    cached.dev === st.dev
+  ) {
+    rowFingerprintsCache.delete(resolved);
+    rowFingerprintsCache.set(resolved, cached);
+    return cached.counts;
+  }
+  let fpRaw: string;
+  try {
+    fpRaw = await readFile(resolved, "utf8");
+  } catch (err) {
+    if (isErrnoWithCode(err, "ENOENT")) {
+      rowFingerprintsCache.delete(resolved);
+      return undefined;
+    }
+    throw err;
+  }
+  const parsedFp = JSON.parse(fpRaw) as Record<string, number>;
+  if (isPlainObject(parsedFp)) {
+    Object.freeze(parsedFp);
+    if (rowFingerprintsCache.size >= MAX_ROW_FINGERPRINTS_CACHE_ENTRIES) {
+      const oldestKey = rowFingerprintsCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        rowFingerprintsCache.delete(oldestKey);
+      }
+    }
+    rowFingerprintsCache.set(resolved, {
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      ino: st.ino,
+      dev: st.dev,
+      counts: parsedFp,
+    });
+  }
+  return parsedFp;
+}
+
+function streamSha256File(filePath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", (err) => reject(err));
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
 export function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 export async function sha256File(filePath: string): Promise<string> {
-  const buffer = await readFile(filePath);
-  return createHash("sha256").update(buffer).digest("hex");
+  const resolved = path.resolve(filePath);
+  const st = await stat(resolved, { bigint: true });
+  const cached = sha256FileCache.get(resolved);
+  if (
+    cached !== undefined &&
+    cached.size === st.size &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs &&
+    cached.ino === st.ino &&
+    cached.dev === st.dev
+  ) {
+    sha256FileCache.delete(resolved);
+    sha256FileCache.set(resolved, cached);
+    return cached.hash;
+  }
+  const hash = await streamSha256File(resolved);
+  if (sha256FileCache.size >= MAX_SHA256_CACHE_ENTRIES) {
+    const oldestKey = sha256FileCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      sha256FileCache.delete(oldestKey);
+    }
+  }
+  sha256FileCache.set(resolved, {
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    ino: st.ino,
+    dev: st.dev,
+    hash,
+  });
+  return hash;
 }
 
 export async function hashSourceFile(projectDir: string, sourceRelativePath: string): Promise<string> {
@@ -560,51 +688,264 @@ export function parseCsvRecords(rawText: string, delimiter: "," | "\t" = ","): s
     .map((rec) => rec.fields);
 }
 
+function checkQuotedTsvFieldStart(
+  text: string,
+  startQuoteIdx: number,
+  isEof: boolean,
+): "yes" | "no" | "need-more" {
+  let j = startQuoteIdx + 1;
+  while (j < text.length) {
+    if (text[j] === '"') {
+      if (j + 1 >= text.length) {
+        return isEof ? "yes" : "need-more";
+      }
+      if (text[j + 1] === '"') {
+        j += 2;
+        continue;
+      }
+      let k = j + 1;
+      while (k < text.length && text[k] === " ") {
+        k += 1;
+      }
+      if (k >= text.length) {
+        return isEof ? "yes" : "need-more";
+      }
+      return text[k] === "\t" || text[k] === "\r" || text[k] === "\n" ? "yes" : "no";
+    }
+    j += 1;
+  }
+  return isEof ? "no" : "need-more";
+}
+
+async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","): AsyncGenerator<string[]> {
+  const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  let fieldStartedQuoted = false;
+  let fieldClosedQuote = false;
+  let rowHadQuotedField = false;
+  let carry = "";
+  let seenFirstChunk = false;
+
+  const stream = createReadStream(filePath, { encoding: "utf8", highWaterMark: 256 * 1024 });
+
+  const processBuffer = function* (text: string, isEof: boolean): Generator<string[], string> {
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (inQuotes) {
+        if (ch === '"') {
+          if (i + 1 >= text.length && !isEof) {
+            return text.slice(i);
+          }
+          if (text[i + 1] === '"') {
+            field += '"';
+            i += 2;
+            continue;
+          }
+          inQuotes = false;
+          fieldClosedQuote = true;
+          i += 1;
+          continue;
+        }
+        field += ch;
+        i += 1;
+        continue;
+      }
+
+      if (fieldClosedQuote) {
+        if (ch === delimiter) {
+          row.push(field);
+          field = "";
+          fieldStartedQuoted = false;
+          fieldClosedQuote = false;
+          i += 1;
+          continue;
+        }
+        if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && i + 1 >= text.length && !isEof) {
+            return text.slice(i);
+          }
+          row.push(field);
+          field = "";
+          fieldStartedQuoted = false;
+          fieldClosedQuote = false;
+          if (rowHadQuotedField || !(row.length === 1 && row[0]!.trim() === "")) {
+            yield row;
+          }
+          row = [];
+          rowHadQuotedField = false;
+          if (ch === "\r" && text[i + 1] === "\n") {
+            i += 2;
+          } else {
+            i += 1;
+          }
+          continue;
+        }
+        if (ch === " " || (delimiter !== "\t" && ch === "\t")) {
+          i += 1;
+          continue;
+        }
+        throw new Error(`Malformed ${formatLabel}: unexpected character "${ch}" after closing quote`);
+      }
+
+      if (ch === '"') {
+        if (field.length === 0 && !fieldStartedQuoted) {
+          if (delimiter !== "\t") {
+            inQuotes = true;
+            fieldStartedQuoted = true;
+            rowHadQuotedField = true;
+            i += 1;
+            continue;
+          }
+          const tsvQuote = checkQuotedTsvFieldStart(text, i, isEof);
+          if (tsvQuote === "need-more" && text.length - i < MAX_TSV_QUOTE_LOOKAHEAD_CHARS) {
+            return text.slice(i);
+          }
+          if (tsvQuote === "yes") {
+            inQuotes = true;
+            fieldStartedQuoted = true;
+            rowHadQuotedField = true;
+            i += 1;
+            continue;
+          }
+          field += ch;
+          i += 1;
+          continue;
+        }
+        if (delimiter === "\t") {
+          field += ch;
+          i += 1;
+          continue;
+        }
+        throw new Error(`Malformed ${formatLabel}: unexpected quote inside unquoted field`);
+      }
+      if (ch === delimiter) {
+        row.push(field);
+        field = "";
+        fieldStartedQuoted = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && i + 1 >= text.length && !isEof) {
+          return text.slice(i);
+        }
+        row.push(field);
+        field = "";
+        fieldStartedQuoted = false;
+        if (rowHadQuotedField || !(row.length === 1 && row[0]!.trim() === "")) {
+          yield row;
+        }
+        row = [];
+        rowHadQuotedField = false;
+        if (ch === "\r" && text[i + 1] === "\n") {
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      field += ch;
+      i += 1;
+    }
+    return "";
+  };
+
+  for await (const rawChunk of stream) {
+    let chunk = typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
+    if (!seenFirstChunk) {
+      seenFirstChunk = true;
+      if (chunk.startsWith("\uFEFF")) {
+        chunk = chunk.slice(1);
+      }
+    }
+    const gen = processBuffer(carry + chunk, false);
+    while (true) {
+      const step = gen.next();
+      if (step.done) {
+        carry = step.value;
+        break;
+      }
+      yield step.value;
+    }
+  }
+
+  if (carry.length > 0) {
+    const gen = processBuffer(carry, true);
+    while (true) {
+      const step = gen.next();
+      if (step.done) {
+        break;
+      }
+      yield step.value;
+    }
+  }
+
+  if (inQuotes) {
+    throw new Error(`Malformed ${formatLabel}: unclosed quoted field`);
+  }
+  if (field.length > 0 || row.length > 0 || fieldStartedQuoted) {
+    row.push(field);
+    if (rowHadQuotedField || !(row.length === 1 && row[0]!.trim() === "")) {
+      yield row;
+    }
+  }
+}
+
 export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDataUnitOptions = {}): Promise<DataUnit> {
   const delimiter = options.delimiter ?? detectTabularDelimiter(filePath);
   const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
-  const [fileHash, content] = await Promise.all([sha256File(filePath), readFile(filePath, "utf8")]);
-  const records = parseCsvRecords(content, delimiter);
-  if (records.length === 0) {
-    throw new Error(`${formatLabel} file "${filePath}" is empty`);
-  }
+  const fileHash = await sha256File(filePath);
 
-  const rawHeader = records[0]!;
-  const headers = rawHeader.map((h) => h.trim());
-  const seenHeaders = new Set<string>();
-  for (const h of headers) {
-    if (h.length === 0) {
-      throw new Error(`${formatLabel} file "${filePath}" contains an empty header column`);
-    }
-    if (seenHeaders.has(h)) {
-      throw new Error(`${formatLabel} file "${filePath}" contains duplicate header column "${h}"`);
-    }
-    seenHeaders.add(h);
-  }
-
+  let headers: string[] | undefined;
   let unitColIndex = -1;
   let trimmedUnitColumn: string | undefined;
-  if (options.unitColumn !== undefined) {
-    trimmedUnitColumn = options.unitColumn.trim();
-    unitColIndex = headers.indexOf(trimmedUnitColumn);
-    if (unitColIndex === -1) {
-      throw new Error(
-        `Requested unitColumn "${trimmedUnitColumn}" not found in ${formatLabel} "${filePath}" (available: ${headers.join(", ")})`,
-      );
-    }
-  }
-
-  // Sort headers by Unicode code-unit order so reordered columns hash identically across locales.
-  const sortedColumnEntries = headers
-    .map((name, index) => ({ name, index }))
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-
+  let sortedColumnEntries: Array<{ name: string; index: number }> = [];
+  const maxRowFingerprints =
+    options.maxRowFingerprints !== undefined
+      ? Math.max(0, Math.floor(options.maxRowFingerprints))
+      : MAX_ROW_FINGERPRINT_KEYS;
   const unitIdSet = new Set<string>();
   const unitIds: string[] = [];
   const rowFingerprintCounts: Record<string, number> = {};
+  let distinctFingerprintCount = 0;
+  let rowFingerprintsTruncated = false;
+  let rowIdx = 0;
 
-  for (let rowIdx = 1; rowIdx < records.length; rowIdx += 1) {
-    const rec = records[rowIdx]!;
+  for await (const rec of streamCsvRecords(filePath, delimiter)) {
+    if (headers === undefined) {
+      headers = rec.map((h) => h.trim());
+      const seenHeaders = new Set<string>();
+      for (const h of headers) {
+        if (h.length === 0) {
+          throw new Error(`${formatLabel} file "${filePath}" contains an empty header column`);
+        }
+        if (seenHeaders.has(h)) {
+          throw new Error(`${formatLabel} file "${filePath}" contains duplicate header column "${h}"`);
+        }
+        seenHeaders.add(h);
+      }
+
+      if (options.unitColumn !== undefined) {
+        trimmedUnitColumn = options.unitColumn.trim();
+        unitColIndex = headers.indexOf(trimmedUnitColumn);
+        if (unitColIndex === -1) {
+          throw new Error(
+            `Requested unitColumn "${trimmedUnitColumn}" not found in ${formatLabel} "${filePath}" (available: ${headers.join(", ")})`,
+          );
+        }
+      }
+
+      // Sort headers by Unicode code-unit order so reordered columns hash identically across locales.
+      sortedColumnEntries = headers
+        .map((name, index) => ({ name, index }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      continue;
+    }
+
+    rowIdx += 1;
     if (rec.length !== headers.length) {
       throw new Error(
         `${formatLabel} file "${filePath}" row ${rowIdx + 1} has ${rec.length} columns; expected ${headers.length}`,
@@ -624,7 +965,18 @@ export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDa
     }
     const canonicalPairs: Array<[string, string]> = sortedColumnEntries.map(({ name, index }) => [name, rec[index]!]);
     const rowHash = sha256Text(JSON.stringify(canonicalPairs));
-    rowFingerprintCounts[rowHash] = (Object.hasOwn(rowFingerprintCounts, rowHash) ? rowFingerprintCounts[rowHash]! : 0) + 1;
+    if (Object.hasOwn(rowFingerprintCounts, rowHash)) {
+      rowFingerprintCounts[rowHash] = rowFingerprintCounts[rowHash]! + 1;
+    } else if (distinctFingerprintCount < maxRowFingerprints) {
+      rowFingerprintCounts[rowHash] = 1;
+      distinctFingerprintCount += 1;
+    } else {
+      rowFingerprintsTruncated = true;
+    }
+  }
+
+  if (headers === undefined) {
+    throw new Error(`${formatLabel} file "${filePath}" is empty`);
   }
 
   const dataUnit: DataUnit = {
@@ -636,6 +988,7 @@ export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDa
     derivedFromHashes: dedupeNonEmptyStrings(options.derivedFromHashes ?? []),
     cohortIds: dedupeNonEmptyStrings(options.cohortIds ?? []),
     rowFingerprintCounts,
+    ...(rowFingerprintsTruncated ? { rowFingerprintsTruncated: true } : {}),
   };
 
   return dataUnit;
@@ -681,6 +1034,9 @@ function validateDataUnit(unit: unknown, label: string): void {
     if (hash.length === 0 || typeof count !== "number" || !Number.isInteger(count) || count <= 0) {
       throw new Error(`${label}.rowFingerprintCounts["${hash}"] must be a positive integer`);
     }
+  }
+  if (unit.rowFingerprintsTruncated !== undefined && typeof unit.rowFingerprintsTruncated !== "boolean") {
+    throw new Error(`${label}.rowFingerprintsTruncated must be a boolean`);
   }
 }
 
@@ -1173,18 +1529,10 @@ export function getClaimQuestionIds(claim: Claim, primaryQuestionId = DEFAULT_QU
   return [primaryQuestionId];
 }
 
+export { isQuestionAnswerBasisStale, QUESTION_ANSWER_BASIS_PREFIX };
+
 export function computeQuestionAnswerBasis(evaluated: EvaluatedProject, questionId: string): string {
-  const questions = getNormalizedProjectQuestions(evaluated.project);
-  const primaryQuestionId = questions[0]?.id ?? DEFAULT_QUESTION_ID;
-  const entries: string[] = [];
-  for (const ev of evaluated.claims) {
-    if (ev.claim.retiredAt !== undefined) continue;
-    const qIds = getClaimQuestionIds(ev.claim, primaryQuestionId);
-    if (!qIds.includes(questionId)) continue;
-    entries.push(`${ev.claim.id}:${ev.primaryStatus}:${ev.claim.evidence.length}`);
-  }
-  entries.sort();
-  return sha256Text(entries.join("\n")).slice(0, 16);
+  return `${QUESTION_ANSWER_BASIS_PREFIX}${sha256Text(buildQuestionAnswerBasisInput(evaluated, questionId)).slice(0, 16)}`;
 }
 
 export function syncPrimaryQuestionMirrors(project: DraftProject): DraftProject {
@@ -1864,9 +2212,95 @@ async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> 
   await writeTextAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+async function writeTextAtomicIfChanged(filePath: string, content: string): Promise<boolean> {
+  try {
+    const existing = await readFile(filePath, "utf8");
+    if (existing === content) {
+      return false;
+    }
+  } catch (err) {
+    if (!isErrnoWithCode(err, "ENOENT")) throw err;
+  }
+  await writeTextAtomic(filePath, content);
+  return true;
+}
+
+async function persistCheckJsonAndFingerprints(projectDir: string, check: Check): Promise<void> {
+  const fp = check.dataUnit.rowFingerprintCounts;
+  const hasFingerprints = Object.keys(fp).length > 0;
+  const fpPath = await resolveSafeProjectPath(
+    projectDir,
+    `${CHECKS_DIR}/${check.id}/${ROW_FINGERPRINTS_FILE}`,
+    `check(${check.id}).rowFingerprints`,
+  );
+  const checkJsonPath = await resolveSafeProjectPath(
+    projectDir,
+    `${CHECKS_DIR}/${check.id}/${CHECK_FILE}`,
+    `check(${check.id})`,
+  );
+
+  if (hasFingerprints) {
+    await writeTextAtomicIfChanged(fpPath, `${JSON.stringify(fp)}\n`);
+  } else {
+    rowFingerprintsCache.delete(path.resolve(fpPath));
+    await rm(fpPath, { force: true });
+  }
+
+  const checkForDisk: Check = hasFingerprints
+    ? {
+        ...check,
+        dataUnit: {
+          ...check.dataUnit,
+          rowFingerprintCounts: {},
+        },
+      }
+    : check;
+  await writeTextAtomicIfChanged(checkJsonPath, `${JSON.stringify(checkForDisk, null, 2)}\n`);
+}
+
+/**
+ * Returns a lightweight EvaluatedProject copy with per-check rowFingerprintCounts cleared
+ * so HTTP/SSE payloads never serialize multi-MB row hash tables.
+ */
+export function stripRowFingerprintsForApi(evaluated: EvaluatedProject): EvaluatedProject {
+  let changed = false;
+  const strippedChecks: Record<string, Check> = {};
+  for (const [id, check] of Object.entries(evaluated.project.checks)) {
+    if (Object.keys(check.dataUnit.rowFingerprintCounts).length > 0) {
+      changed = true;
+      strippedChecks[id] = {
+        ...check,
+        dataUnit: {
+          ...check.dataUnit,
+          rowFingerprintCounts: {},
+        },
+      };
+    } else {
+      strippedChecks[id] = check;
+    }
+  }
+  if (!changed) {
+    return evaluated;
+  }
+  return {
+    ...evaluated,
+    project: {
+      ...evaluated.project,
+      checks: strippedChecks,
+    },
+  };
+}
+
 async function writeProjectFiles(projectDir: string, project: DraftProject): Promise<void> {
   await mkdir(path.join(projectDir, SOURCES_DIR), { recursive: true });
   await mkdir(path.join(projectDir, CHECKS_DIR), { recursive: true });
+
+  // Crash-safe order: write changed check files (and sidecar fingerprints) FIRST,
+  // then claims.json, then project.json LAST so a crash mid-save never leaves
+  // project.json referencing unwritten checks.
+  for (const check of Object.values(project.checks)) {
+    await persistCheckJsonAndFingerprints(projectDir, check);
+  }
 
   const meta: StoredProjectMetadata = {
     schemaVersion: project.schemaVersion,
@@ -1896,18 +2330,33 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
     trackedChanges: project.trackedChanges,
   };
 
-  const projectPath = await resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE);
   const claimsPath = await resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE);
-  await writeJsonAtomic(projectPath, meta);
-  await writeJsonAtomic(claimsPath, claimsDoc);
-
-  for (const check of Object.values(project.checks)) {
-    const checkJsonPath = await resolveSafeProjectPath(
-      projectDir,
-      `${CHECKS_DIR}/${check.id}/${CHECK_FILE}`,
-      `check(${check.id})`,
-    );
-    await writeJsonAtomic(checkJsonPath, check);
+  const projectPath = await resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE);
+  let previousClaimsRaw: string | undefined;
+  try {
+    previousClaimsRaw = await readFile(claimsPath, "utf8");
+  } catch (err) {
+    if (!isErrnoWithCode(err, "ENOENT")) throw err;
+  }
+  const nextClaimsRaw = `${JSON.stringify(claimsDoc, null, 2)}\n`;
+  let wroteClaims = false;
+  if (previousClaimsRaw !== nextClaimsRaw) {
+    await writeTextAtomic(claimsPath, nextClaimsRaw);
+    wroteClaims = true;
+  }
+  try {
+    await writeJsonAtomic(projectPath, meta);
+  } catch (err) {
+    // Restore previous claims.json if project.json failed so callers rolling back newly created
+    // check directories can never leave claims.json referencing deleted checks.
+    if (wroteClaims) {
+      if (previousClaimsRaw !== undefined) {
+        await writeTextAtomic(claimsPath, previousClaimsRaw).catch(() => {});
+      } else {
+        await rm(claimsPath, { force: true }).catch(() => {});
+      }
+    }
+    throw err;
   }
 }
 
@@ -2208,6 +2657,15 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
     if (check.id !== entry) {
       throw new Error(`Check folder "${entry}" does not match check.id "${String(check.id)}"`);
     }
+    const fpPath = await resolveSafeProjectPath(
+      projectDir,
+      `${CHECKS_DIR}/${entry}/${ROW_FINGERPRINTS_FILE}`,
+      `checks/${entry}/${ROW_FINGERPRINTS_FILE}`,
+    );
+    const parsedFp = await readRowFingerprintsCached(fpPath);
+    if (parsedFp !== undefined && isPlainObject(check.dataUnit)) {
+      check.dataUnit.rowFingerprintCounts = parsedFp;
+    }
     if (Object.hasOwn(checks, check.id)) {
       throw new Error(`Duplicate check ID "${check.id}"`);
     }
@@ -2273,12 +2731,7 @@ export async function writeCheckFiles(
     await mkdir(outDir, { recursive: true });
   }
 
-  const checkJsonPath = await resolveSafeProjectPath(
-    projectDir,
-    `${checkRelDir}/${CHECK_FILE}`,
-    `check(${check.id})`,
-  );
-  await writeJsonAtomic(checkJsonPath, check);
+  await persistCheckJsonAndFingerprints(projectDir, check);
 
   if (files?.script !== undefined) {
     const scriptRel = check.scriptPath ?? `${checkRelDir}/${DEFAULT_SCRIPT_FILE}`;
@@ -2390,6 +2843,7 @@ export async function readOnDiskCheckHashes(
   project: DraftProject,
 ): Promise<Record<string, OnDiskCheckHashes>> {
   const result: Record<string, OnDiskCheckHashes> = {};
+  const sourceHashMemo = new Map<string, Promise<string | undefined>>();
 
   for (const check of Object.values(project.checks)) {
     assertValidId(check.id, "check.id");
@@ -2407,11 +2861,16 @@ export async function readOnDiskCheckHashes(
     const sourceHashes: Record<string, string | undefined> = {};
     for (const src of sourceNames) {
       const safeSrc = assertSafeRelativePath(src, `check("${check.id}") sourceFile`);
-      sourceHashes[safeSrc] = await trySha256SafeProjectFile(
-        projectDir,
-        `${SOURCES_DIR}/${safeSrc}`,
-        `check("${check.id}").source("${safeSrc}")`,
-      );
+      let pending = sourceHashMemo.get(safeSrc);
+      if (pending === undefined) {
+        pending = trySha256SafeProjectFile(
+          projectDir,
+          `${SOURCES_DIR}/${safeSrc}`,
+          `check("${check.id}").source("${safeSrc}")`,
+        );
+        sourceHashMemo.set(safeSrc, pending);
+      }
+      sourceHashes[safeSrc] = await pending;
     }
 
     let scriptHash: string | undefined;

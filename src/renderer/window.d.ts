@@ -11,6 +11,8 @@ interface Window {
     chooseExportFolder?(): Promise<string | null>;
     /** Opens an exported repository directory in the OS file manager. */
     openExportFolder?(folderPath: string): Promise<void>;
+    /** Opens a validated http(s) URL in the user's default external browser. */
+    openExternalUrl?(url: string): Promise<void>;
   };
 }
 

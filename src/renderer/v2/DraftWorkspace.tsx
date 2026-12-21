@@ -56,7 +56,12 @@ import { readDroppedFiles } from "../dropped-files.ts";
 import { resolveInitialHomeChoice } from "../picker-state.ts";
 import { useAgentProgramSetup } from "../useAgentProgramSetup.ts";
 import { AutopilotPopover } from "./AutopilotPopover.tsx";
-import { DraftDocument, getClaimQuestionIds, isUntestedHypothesisTone } from "./DraftDocument.tsx";
+import {
+  DraftDocument,
+  getClaimQuestionIds,
+  isUntestedHypothesisTone,
+  openExternalUrlSafely,
+} from "./DraftDocument.tsx";
 import { EvidenceDrawer, type EvidenceDrawerTab } from "./EvidenceDrawer.tsx";
 import { FiguresGallery } from "./FiguresGallery.tsx";
 import {
@@ -92,6 +97,7 @@ import {
   testAllV2NextTests,
   triggerV2BreakIt,
   undoV2FullAuto,
+  updateV2CheckParams,
   updateV2Meta,
   updateV2SearchSettings,
 } from "./v2-api.ts";
@@ -157,6 +163,37 @@ function plainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
 }
 
 const SSE_RECONNECT_DELAY_MS = 2_500;
+
+export function formatFriendlyRunError(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") return "Something went wrong. Your previous findings are intact.";
+
+  if (
+    /did not produce\s+\S*\.json/i.test(trimmed) ||
+    /proposal\.json/i.test(trimmed) ||
+    /invalid json.*proposal/i.test(trimmed)
+  ) {
+    return "The run finished without producing usable results. Your previous findings are intact.";
+  }
+
+  if (/timed?\s*out|ETIMEDOUT/i.test(trimmed)) {
+    return "The run timed out before finishing. Your previous findings are intact.";
+  }
+
+  if (/failed to fetch|ECONNREFUSED|network\s*error/i.test(trimmed)) {
+    return "Could not reach the local server. Check that Deep Dive is still running and try again.";
+  }
+
+  if (/\b429\b|rate[- ]?limit|quota exceeded/i.test(trimmed)) {
+    return "The selected model provider is temporarily rate-limited. Wait a moment or switch models and try again.";
+  }
+
+  if (/agent run\s+["'][^"']+["']\s+(?:failed|exited)/i.test(trimmed)) {
+    return "The analysis run stopped unexpectedly. Your previous findings are intact.";
+  }
+
+  return trimmed;
+}
 
 function formatRemainingShort(deadlineAt: string | undefined, nowMs: number): string | undefined {
   if (deadlineAt === undefined) return undefined;
@@ -237,6 +274,36 @@ function formatWorkerDetail(worker: V2WorkerProgressItem): string {
   }
 }
 
+interface ActionErrorState {
+  message: string;
+  retry?: () => Promise<void>;
+}
+
+interface ServerErrorState {
+  key: string;
+  retry?: () => Promise<void>;
+}
+
+interface PendingRunRetry {
+  retry: () => Promise<void>;
+  startedAtRevision: number;
+  sawActiveRun: boolean;
+}
+
+function extractPlaceholderCheckIds(text: string | undefined): string[] {
+  if (text === undefined || !text.includes("{{")) return [];
+  const ids: string[] = [];
+  const pattern = /\{\{([^:{}]+):/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const id = match[1]?.trim();
+    if (id !== undefined && id !== "") {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 export function DraftWorkspace({
   projectId,
   runBarSlot,
@@ -245,7 +312,9 @@ export function DraftWorkspace({
 }: DraftWorkspaceProps) {
   const [state, setState] = useState<V2ProjectStateResponse>();
   const [loadError, setLoadError] = useState<string>();
-  const [actionError, setActionError] = useState<string>();
+  const [actionError, setActionError] = useState<ActionErrorState>();
+  const [serverError, setServerError] = useState<ServerErrorState>();
+  const [dismissedErrorKey, setDismissedErrorKey] = useState<string>();
   const [statusToast, setStatusToast] = useState<string>();
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("draft");
@@ -284,9 +353,16 @@ export function DraftWorkspace({
   const dragDepthRef = useRef(0);
   const askInputRef = useRef<HTMLInputElement>(null);
   const focusAnchorRef = useRef<HTMLDivElement>(null);
+  const allowWebSearchRef = useRef(false);
   const workspaceMainRef = useRef<HTMLDivElement>(null);
   const savedScrollTopRef = useRef(0);
   const lastInspectedClaimIdRef = useRef<string | undefined>(undefined);
+  const pendingRunRetryRef = useRef<PendingRunRetry | undefined>(undefined);
+  const prevLastErrorRef = useRef<string | undefined>(undefined);
+  const sawActiveRunSinceErrorRef = useRef(false);
+  const lightboxDialogRef = useRef<HTMLDivElement>(null);
+  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
+  const wasLightboxOpenRef = useRef(false);
 
   useEffect(() => {
     if (!isFocusOpen) return;
@@ -308,6 +384,24 @@ export function DraftWorkspace({
     };
   }, [isFocusOpen]);
 
+  const beginAction = useCallback((runRetry?: () => Promise<void>) => {
+    setActionError(undefined);
+    setServerError((prev) => (prev !== undefined ? { key: prev.key } : undefined));
+    pendingRunRetryRef.current =
+      runRetry !== undefined
+        ? {
+            retry: runRetry,
+            startedAtRevision: revisionRef.current,
+            sawActiveRun: false,
+          }
+        : undefined;
+  }, []);
+
+  const failAction = useCallback((message: string, retry?: () => Promise<void>) => {
+    pendingRunRetryRef.current = undefined;
+    setActionError(retry !== undefined ? { message, retry } : { message });
+  }, []);
+
   const adoptState = useCallback(
     (next: V2ProjectStateResponse) => {
       if (next.evaluated.project.id !== projectId) return;
@@ -315,6 +409,45 @@ export function DraftWorkspace({
       revisionRef.current = next.revision;
       setState(next);
       setLoadError(undefined);
+
+      const hasActiveRuns = next.activeRuns.length > 0;
+      if (hasActiveRuns) {
+        sawActiveRunSinceErrorRef.current = true;
+        if (pendingRunRetryRef.current !== undefined) {
+          pendingRunRetryRef.current.sawActiveRun = true;
+        }
+      }
+
+      const prevLastError = prevLastErrorRef.current;
+      prevLastErrorRef.current = next.lastError;
+      if (next.lastError === undefined) {
+        setServerError(undefined);
+        setDismissedErrorKey(undefined);
+        const pending = pendingRunRetryRef.current;
+        if (
+          !hasActiveRuns &&
+          pending !== undefined &&
+          (pending.sawActiveRun || next.revision > pending.startedAtRevision)
+        ) {
+          pendingRunRetryRef.current = undefined;
+        }
+      } else {
+        const isNewServerError =
+          prevLastError === undefined ||
+          prevLastError !== next.lastError ||
+          sawActiveRunSinceErrorRef.current;
+        if (isNewServerError) {
+          const retry = pendingRunRetryRef.current?.retry;
+          pendingRunRetryRef.current = undefined;
+          sawActiveRunSinceErrorRef.current = false;
+          setServerError({
+            key: `${next.revision}:${next.lastError}`,
+            ...(retry !== undefined ? { retry } : {}),
+          });
+          setDismissedErrorKey(undefined);
+        }
+      }
+
       const resolvedTitle = resolveTextWithLiveValues(
         next.evaluated.project.title,
         next.evaluated.project.checks,
@@ -331,6 +464,11 @@ export function DraftWorkspace({
     setState(undefined);
     setLoadError(undefined);
     setActionError(undefined);
+    setServerError(undefined);
+    setDismissedErrorKey(undefined);
+    pendingRunRetryRef.current = undefined;
+    prevLastErrorRef.current = undefined;
+    sawActiveRunSinceErrorRef.current = false;
     setStatusToast(undefined);
     setDrawerTarget(undefined);
     setLightboxCheckId(undefined);
@@ -487,6 +625,38 @@ export function DraftWorkspace({
 
   const activeLightboxFigure =
     activeLightboxIndex >= 0 ? lightboxFigures[activeLightboxIndex] : undefined;
+  const isLightboxOpen =
+    activeLightboxFigure !== undefined && activeLightboxFigure.figureUrl !== undefined;
+
+  const openFigureLightbox = useCallback((checkId: string) => {
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+      lightboxTriggerRef.current = document.activeElement;
+    }
+    setLightboxCheckId(checkId);
+  }, []);
+
+  useEffect(() => {
+    if (isLightboxOpen && !wasLightboxOpenRef.current) {
+      requestAnimationFrame(() => {
+        const dialog = lightboxDialogRef.current;
+        if (dialog === null) return;
+        const closeBtn = dialog.querySelector<HTMLElement>(
+          'button[aria-label="Close figure viewer"]',
+        );
+        const firstBtn = dialog.querySelector<HTMLElement>("button:not([disabled])");
+        (closeBtn ?? firstBtn ?? dialog).focus();
+      });
+    } else if (!isLightboxOpen && wasLightboxOpenRef.current) {
+      const trigger = lightboxTriggerRef.current;
+      lightboxTriggerRef.current = null;
+      if (trigger !== null && trigger.isConnected) {
+        requestAnimationFrame(() => {
+          trigger.focus({ preventScroll: true });
+        });
+      }
+    }
+    wasLightboxOpenRef.current = isLightboxOpen;
+  }, [isLightboxOpen]);
 
   useEffect(() => {
     if (lightboxCheckId === undefined) return;
@@ -495,6 +665,31 @@ export function DraftWorkspace({
         event.preventDefault();
         event.stopPropagation();
         setLightboxCheckId(undefined);
+      } else if (event.key === "Tab") {
+        const dialog = lightboxDialogRef.current;
+        if (dialog === null) return;
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       } else if (event.key === "ArrowLeft" && lightboxFigures.length > 1) {
         event.preventDefault();
         event.stopPropagation();
@@ -730,16 +925,52 @@ export function DraftWorkspace({
     if (activeAskClaimId === undefined || state === undefined) return undefined;
     const found = state.evaluated.claims.find((item) => item.claim.id === activeAskClaimId);
     if (found === undefined || found.claim.retiredAt !== undefined) return undefined;
+    if (activeQuestionId !== undefined) {
+      const qIds =
+        found.claim.questionIds && found.claim.questionIds.length > 0
+          ? found.claim.questionIds
+          : [primaryQuestionId];
+      if (!qIds.includes(activeQuestionId)) return undefined;
+    }
     return found;
-  }, [activeAskClaimId, state]);
+  }, [activeAskClaimId, activeQuestionId, primaryQuestionId, state]);
 
   useEffect(() => {
     if (focusedAskClaimId === undefined || state === undefined) return;
     const found = state.evaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
     if (found === undefined || found.claim.retiredAt !== undefined) {
       setFocusedAskClaimId(undefined);
+      return;
     }
-  }, [focusedAskClaimId, state]);
+    if (activeQuestionId !== undefined) {
+      const qIds =
+        found.claim.questionIds && found.claim.questionIds.length > 0
+          ? found.claim.questionIds
+          : [primaryQuestionId];
+      if (!qIds.includes(activeQuestionId)) {
+        setFocusedAskClaimId(undefined);
+      }
+    }
+  }, [focusedAskClaimId, activeQuestionId, primaryQuestionId, state]);
+
+  const handleSelectQuestionTab = useCallback(
+    (nextQuestionId: string | "all") => {
+      setSelectedQuestionId(nextQuestionId);
+      if (nextQuestionId !== "all" && state !== undefined) {
+        if (focusedAskClaimId !== undefined) {
+          const found = state.evaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
+          const qIds =
+            found?.claim.questionIds && found.claim.questionIds.length > 0
+              ? found.claim.questionIds
+              : [primaryQuestionId];
+          if (found === undefined || !qIds.includes(nextQuestionId)) {
+            setFocusedAskClaimId(undefined);
+          }
+        }
+      }
+    },
+    [focusedAskClaimId, primaryQuestionId, state],
+  );
 
   const { localSources, fetchedSources } = useMemo(() => {
     const local: V2SourceInfo[] = [];
@@ -788,18 +1019,18 @@ export function DraftWorkspace({
 
   async function handleChooseAgentProgram(nextChoice: AgentProgramChoice) {
     setLocalChoice(nextChoice);
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await updateV2Meta(projectId, { choice: nextChoice });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleAddSourcePaths(filePaths: string[]) {
     if (filePaths.length === 0) return;
-    setActionError(undefined);
+    beginAction();
     try {
       const result = await addV2Sources(projectId, filePaths);
       adoptState(result.state);
@@ -807,50 +1038,56 @@ export function DraftWorkspace({
         setRecentlyAddedFiles((prev) => [...new Set([...prev, ...result.addedFiles])]);
       }
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   function handleChooseFiles() {
     const choose = window.deepDive?.chooseFiles;
     if (typeof choose !== "function") {
-      setActionError("Open the desktop app to choose source files from disk.");
+      failAction("Open the desktop app to choose source files from disk.");
       return;
     }
+    beginAction();
     choose().then(
       (chosenPaths) => {
         if (chosenPaths.length > 0) void handleAddSourcePaths(chosenPaths);
       },
-      (err: Error) => setActionError(err.message),
+      (err: Error) => failAction(err.message),
     );
   }
 
-  async function handleReadNewFiles() {
-    if (recentlyAddedFiles.length === 0 || isReadingNewFiles) return;
+  async function runReadNewFiles(fileNames: string[]) {
+    if (fileNames.length === 0 || isReadingNewFiles) return;
     setIsReadingNewFiles(true);
-    setActionError(undefined);
+    const retry = () => runReadNewFiles(fileNames);
+    beginAction(retry);
     try {
-      const result = await readNewV2Sources(projectId, recentlyAddedFiles, effectiveChoice);
+      const result = await readNewV2Sources(projectId, fileNames, effectiveChoice);
       adoptState(result.state);
       setRecentlyAddedFiles([]);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     } finally {
       setIsReadingNewFiles(false);
     }
   }
 
+  async function handleReadNewFiles() {
+    await runReadNewFiles([...recentlyAddedFiles]);
+  }
+
   async function handleRemoveSource(sourceName: string) {
     setConfirmingRemoveSource((current) => (current === sourceName ? undefined : current));
     setRemovingSources((prev) => new Set(prev).add(sourceName));
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await removeV2Source(projectId, sourceName);
       adoptState(updated);
       setRecentlyAddedFiles((prev) => prev.filter((name) => name !== sourceName));
       setStatusToast(`Removed ${sourceName}.`);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     } finally {
       setRemovingSources((prev) => {
         const next = new Set(prev);
@@ -863,32 +1100,37 @@ export function DraftWorkspace({
   async function handleSearchPapers() {
     if (isSearchingPapers) return;
     setIsSearchingPapers(true);
-    setActionError(undefined);
+    const retry = () => handleSearchPapers();
+    beginAction(retry);
     try {
       const result = await searchV2Sources(projectId, {
         kind: "papers",
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(result.state);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     } finally {
       setIsSearchingPapers(false);
     }
   }
 
   async function handleSearchForClaim(claimId: string, kind: "papers" | "data" | "any" = "data") {
-    setActionError(undefined);
+    const retry = () => handleSearchForClaim(claimId, kind);
+    beginAction(retry);
     try {
+      const searchQuestionId = resolveQuestionIdForClaim(claimId);
       const result = await searchV2Sources(projectId, {
         claimId,
         kind,
         recommendOnly: true,
+        ...(searchQuestionId !== undefined ? { questionId: searchQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(result.state);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     }
   }
 
@@ -918,20 +1160,20 @@ export function DraftWorkspace({
     dragDepthRef.current = 0;
     setIsDragOver(false);
     const { sourcePaths, refusal } = readDroppedFiles(event.dataTransfer);
-    if (refusal !== undefined) setActionError(refusal);
+    if (refusal !== undefined) failAction(refusal);
     if (sourcePaths.length > 0) void handleAddSourcePaths(sourcePaths);
   }
 
   async function handleExport() {
     if (isExporting) return;
-    setActionError(undefined);
+    beginAction();
     const chooseFolder = window.deepDive?.chooseExportFolder;
     let destinationFolder: string | null = null;
     if (typeof chooseFolder === "function") {
       try {
         destinationFolder = await chooseFolder();
       } catch (err) {
-        setActionError((err as Error).message);
+        failAction((err as Error).message);
         return;
       }
     } else {
@@ -944,7 +1186,7 @@ export function DraftWorkspace({
       const result = await exportV2Project(projectId, destinationFolder.trim());
       setExportToast(result);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     } finally {
       setIsExporting(false);
     }
@@ -953,14 +1195,16 @@ export function DraftWorkspace({
   async function handleOpenExportFolder(folderPath: string) {
     const openFolder = window.deepDive?.openExportFolder;
     if (typeof openFolder !== "function") return;
+    beginAction();
     try {
       await openFolder(folderPath);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleUpdateMeta(patch: { title?: string; question?: string; scopeNotes?: string }) {
+    beginAction();
     const updated = await updateV2Meta(projectId, patch);
     adoptState(updated);
   }
@@ -968,7 +1212,8 @@ export function DraftWorkspace({
   async function handleSelectQuestion(question: string) {
     const trimmed = question.trim();
     if (trimmed === "") return;
-    setActionError(undefined);
+    const retry = () => handleSelectQuestion(trimmed);
+    beginAction(retry);
     try {
       const updated = await selectV2Question(projectId, {
         question: trimmed,
@@ -977,13 +1222,14 @@ export function DraftWorkspace({
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
       throw err;
     }
   }
 
   async function handleTestAllNextTests() {
-    setActionError(undefined);
+    const retry = () => handleTestAllNextTests();
+    beginAction(retry);
     try {
       const updated = await testAllV2NextTests(projectId, {
         ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
@@ -991,15 +1237,164 @@ export function DraftWorkspace({
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
       throw err;
+    }
+  }
+
+  async function handleRerunStaleChecks(claimId?: string) {
+    if (state === undefined) return;
+    beginAction();
+
+    const targetCheckIds: string[] = [];
+    const seen = new Set<string>();
+    const addIfRunnableTarget = (checkId: string) => {
+      if (seen.has(checkId)) return;
+      const check = state.evaluated.project.checks[checkId];
+      if (check === undefined || check.kind !== "data") return;
+      const isStale =
+        check.verdict === "stale" || state.evaluated.checkFreshness[checkId]?.isStale === true;
+      const isFailed = check.verdict === "failed";
+      if (isStale || isFailed) {
+        seen.add(checkId);
+        targetCheckIds.push(checkId);
+      }
+    };
+
+    const collectFromClaim = (target: (typeof state.evaluated.claims)[number]) => {
+      for (const link of target.claim.evidence) {
+        addIfRunnableTarget(link.checkId);
+      }
+      for (const broken of target.brokenValueRefs) {
+        for (const id of extractPlaceholderCheckIds(broken)) {
+          addIfRunnableTarget(id);
+        }
+      }
+      for (const id of extractPlaceholderCheckIds(target.claim.text)) {
+        addIfRunnableTarget(id);
+      }
+    };
+
+    if (claimId !== undefined) {
+      const target = state.evaluated.claims.find((item) => item.claim.id === claimId);
+      if (target !== undefined) {
+        collectFromClaim(target);
+      }
+    } else {
+      const filterByQuestion = projectQuestions.length >= 2 && effectiveSelectedQuestionId !== "all";
+      for (const item of state.evaluated.claims) {
+        if (item.claim.retiredAt !== undefined) continue;
+        if (
+          filterByQuestion &&
+          !getClaimQuestionIds(item.claim, primaryQuestionId).includes(effectiveSelectedQuestionId)
+        ) {
+          continue;
+        }
+        collectFromClaim(item);
+      }
+      const activeAnswerTexts: Array<string | undefined> =
+        effectiveSelectedQuestionId === "all"
+          ? projectQuestions.map((q) => q.answerSummary)
+          : [
+              activeQuestion?.answerSummary ??
+                state.answerSummary ??
+                state.evaluated.project.answerSummary,
+            ];
+      for (const answerText of activeAnswerTexts) {
+        for (const id of extractPlaceholderCheckIds(answerText)) {
+          addIfRunnableTarget(id);
+        }
+      }
+    }
+
+    if (targetCheckIds.length === 0) {
+      failAction(
+        claimId !== undefined
+          ? "No runnable stale or failed data checks are attached to this finding."
+          : "No runnable stale data checks need a rerun in this question.",
+      );
+      return;
+    }
+
+    let latestState: V2ProjectStateResponse | undefined;
+    let succeeded = 0;
+    let stillFailed = 0;
+    let stillStale = 0;
+    const stillFailedTitles: string[] = [];
+    const errors: string[] = [];
+    for (const checkId of targetCheckIds) {
+      try {
+        const res = await updateV2CheckParams(projectId, checkId, {});
+        latestState = res.state;
+        const returnedCheck = res.check;
+        const returnedIsStale =
+          returnedCheck.verdict === "stale" ||
+          res.state.evaluated.checkFreshness[checkId]?.isStale === true;
+        if (returnedCheck.verdict === "failed") {
+          stillFailed += 1;
+          stillFailedTitles.push(returnedCheck.title || checkId);
+        } else if (returnedIsStale) {
+          stillStale += 1;
+        } else {
+          succeeded += 1;
+        }
+      } catch (err) {
+        errors.push((err as Error).message);
+      }
+    }
+
+    if (latestState !== undefined) {
+      adoptState(latestState);
+    }
+    const retryRerun = () => handleRerunStaleChecks(claimId);
+    if (errors.length > 0 && stillFailed > 0) {
+      const totalFailed = errors.length + stillFailed;
+      failAction(
+        succeeded > 0
+          ? `Reran ${succeeded} ${succeeded === 1 ? "test" : "tests"}, but ${totalFailed} still failed (${errors[0]}).`
+          : `${totalFailed} test reruns failed (${errors[0]}).`,
+        retryRerun,
+      );
+    } else if (errors.length > 0) {
+      failAction(
+        succeeded > 0
+          ? `Reran ${succeeded} ${succeeded === 1 ? "test" : "tests"}, but ${errors.length} failed to run: ${errors[0]}`
+          : errors[0]!,
+        retryRerun,
+      );
+    } else if (stillFailed > 0) {
+      const detail = stillFailedTitles.length > 0 ? `: ${stillFailedTitles[0]}` : "";
+      failAction(
+        succeeded > 0
+          ? `Reran ${succeeded} ${succeeded === 1 ? "test" : "tests"}, but ${stillFailed} still failed${detail}.`
+          : stillFailed === 1
+            ? `Test rerun still failed${detail}.`
+            : `${stillFailed} test reruns still failed${detail}.`,
+        retryRerun,
+      );
+    } else if (stillStale > 0) {
+      failAction(
+        succeeded > 0
+          ? `Reran ${succeeded} ${succeeded === 1 ? "test" : "tests"}, but ${stillStale} still need a rerun.`
+          : stillStale === 1
+            ? "Reran test, but it still needs a rerun."
+            : `Reran ${stillStale} tests, but they still need a rerun.`,
+        retryRerun,
+      );
+    } else if (succeeded > 0) {
+      setStatusToast(
+        succeeded === 1
+          ? "Reran stale test and updated live."
+          : `Reran ${succeeded} stale tests and updated live.`,
+      );
     }
   }
 
   async function handleAddQuestion(text: string, startRun: boolean) {
     const trimmed = text.trim();
     if (trimmed === "") return;
-    setActionError(undefined);
+    const retry = startRun ? () => handleAddQuestion(trimmed, startRun) : undefined;
+    beginAction(retry);
     const beforeIds = new Set(projectQuestions.map((q) => q.id));
     try {
       const updated = await addV2ProjectQuestion(projectId, {
@@ -1016,13 +1411,13 @@ export function DraftWorkspace({
         setSelectedQuestionId(created.id);
       }
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
       throw err;
     }
   }
 
   async function handleEditQuestion(questionId: string, text: string) {
-    setActionError(undefined);
+    beginAction();
     const persistedQuestions = state?.questions ?? state?.evaluated.project.questions ?? [];
     const hasPersisted = persistedQuestions.some((q) => q.id === questionId);
     try {
@@ -1031,28 +1426,31 @@ export function DraftWorkspace({
         : await updateV2Meta(projectId, { question: text });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleRecommendSources() {
-    setActionError(undefined);
+    const retry = () => handleRecommendSources();
+    beginAction(retry);
     try {
       const { state: updated } = await searchV2Sources(projectId, {
         kind: "any",
         recommendOnly: true,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
       throw err;
     }
   }
 
   async function handleAddRecommendation(recId: string, analyze: boolean) {
-    setActionError(undefined);
+    beginAction();
+    const beforeRunIds = new Set((state?.activeRuns ?? []).map((run) => run.id));
     try {
       const res = await addV2Recommendation(projectId, recId, {
         analyze,
@@ -1060,28 +1458,30 @@ export function DraftWorkspace({
       });
       adoptState(res.state);
       if (res.ok) {
-        setStatusToast(analyze ? "Added source and started analysis." : "Added source to project.");
+        const analysisLaunched =
+          analyze && res.state.activeRuns.some((run) => !beforeRunIds.has(run.id));
+        setStatusToast(analysisLaunched ? "Added and started analysis" : "Added to sources");
       } else if (res.reason) {
         setStatusToast(`Could not download directly (${res.reason}). Use Open link instead.`);
       }
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleDismissRecommendation(recId: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await dismissV2Recommendation(projectId, recId);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleResolveQuestionSuggestion(action: V2QuestionSuggestionRequest["action"]) {
-    setActionError(undefined);
+    beginAction();
     const currentSuggestion = state?.questionSuggestion ?? state?.evaluated.project.questionSuggestion;
     const beforeIds = new Set(projectQuestions.map((q) => q.id));
     try {
@@ -1104,12 +1504,13 @@ export function DraftWorkspace({
         }
       }
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleEditClaim(claimId: string, text: string) {
+    beginAction();
     const updated = await editV2Claim(projectId, claimId, { text });
     adoptState(updated);
   }
@@ -1118,18 +1519,19 @@ export function DraftWorkspace({
     claimId: string,
     plannedTests: Array<{ id?: string; text: string; role?: PlannedTestRole }>,
   ) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await editV2Claim(projectId, claimId, { plannedTests });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleRunPlannedTests(claimId: string) {
-    setActionError(undefined);
+    const retry = () => handleRunPlannedTests(claimId);
+    beginAction(retry);
     try {
       const updated = await askV2Project(projectId, {
         prompt: "Run the planned tests for this hypothesis against the available files and record the results.",
@@ -1141,24 +1543,24 @@ export function DraftWorkspace({
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
       throw err;
     }
   }
 
   async function handlePinClaim(claimId: string, pinned: boolean) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await pinV2Claim(projectId, claimId, pinned);
       adoptState(updated);
       setStatusToast(pinned ? "Pinned finding." : "Unpinned finding.");
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleDismissClaim(claimId: string, reason?: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await dismissV2Claim(projectId, claimId, reason);
       adoptState(updated);
@@ -1169,13 +1571,13 @@ export function DraftWorkspace({
         closeDetailView();
       }
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleAddGuidance(text: string, claimId?: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await addV2Guidance(projectId, {
         text,
@@ -1183,65 +1585,93 @@ export function DraftWorkspace({
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleDeleteGuidance(guidanceId: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await deleteV2Guidance(projectId, guidanceId);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleAcceptChange(changeId: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await acceptV2Change(projectId, changeId);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleRejectChange(changeId: string, reason?: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await rejectV2Change(projectId, changeId, reason);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
+  }
+
+  function resolveQuestionIdForClaim(
+    claimId: string | undefined,
+    stateSnapshot: V2ProjectStateResponse | undefined = state,
+  ): string | undefined {
+    if (claimId === undefined) return activeQuestionId;
+    const targetClaim = stateSnapshot?.evaluated.claims.find((item) => item.claim.id === claimId);
+    if (targetClaim === undefined) {
+      // Newly created claim not yet in React state: fall back to activeQuestionId (or let the server derive from disk).
+      return activeQuestionId;
+    }
+    const targetQuestionIds =
+      targetClaim.claim.questionIds && targetClaim.claim.questionIds.length > 0
+        ? targetClaim.claim.questionIds
+        : [primaryQuestionId];
+    if (activeQuestionId !== undefined && targetQuestionIds.includes(activeQuestionId)) {
+      return activeQuestionId;
+    }
+    return targetQuestionIds[0];
   }
 
   async function handleChallengeClaim(claimId: string) {
-    setActionError(undefined);
+    const retry = () => handleChallengeClaim(claimId);
+    beginAction(retry);
     try {
-      const updated = await triggerV2BreakIt(projectId, claimId, { mode: "agent" });
+      const challengeQuestionId = resolveQuestionIdForClaim(claimId);
+      const updated = await triggerV2BreakIt(projectId, claimId, {
+        mode: "agent",
+        ...(challengeQuestionId !== undefined ? { questionId: challengeQuestionId } : {}),
+        ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+      });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     }
   }
 
-  async function handleTestClaim(claimId: string) {
-    setActionError(undefined);
+  async function handleTestClaim(claimId: string, explicitQuestionId?: string) {
+    const retry = () => handleTestClaim(claimId, explicitQuestionId);
+    beginAction(retry);
     try {
+      const testQuestionId = explicitQuestionId ?? resolveQuestionIdForClaim(claimId);
       const updated = await askV2Project(projectId, {
         prompt: "Test this hypothesis against the available files and record the result.",
         claimId,
         isHypothesis: true,
         allowWebSearch: false,
-        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+        ...(testQuestionId !== undefined ? { questionId: testQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     }
   }
 
@@ -1251,16 +1681,17 @@ export function DraftWorkspace({
   ) {
     const trimmed = text.trim();
     if (trimmed === "") return;
-    setActionError(undefined);
+    beginAction();
     try {
       if (options?.testImmediately === true) {
         if (options.explainsClaimId !== undefined) {
+          const explainQuestionId = resolveQuestionIdForClaim(options.explainsClaimId);
           const updated = await askV2Project(projectId, {
             prompt: trimmed,
             claimId: options.explainsClaimId,
             isHypothesis: true,
             allowWebSearch: false,
-            ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+            ...(explainQuestionId !== undefined ? { questionId: explainQuestionId } : {}),
             ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
           });
           adoptState(updated);
@@ -1274,7 +1705,8 @@ export function DraftWorkspace({
         adoptState(addedState);
         const created = addedState.evaluated.claims.find((item) => !beforeIds.has(item.claim.id));
         if (created !== undefined) {
-          await handleTestClaim(created.claim.id);
+          const createdQuestionId = resolveQuestionIdForClaim(created.claim.id, addedState);
+          await handleTestClaim(created.claim.id, createdQuestionId);
         } else {
           const tested = await askV2Project(projectId, {
             prompt: trimmed,
@@ -1294,23 +1726,25 @@ export function DraftWorkspace({
       adoptState(updated);
       setStatusToast("Added hypothesis.");
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     }
   }
 
   async function handleStartIntake() {
-    setActionError(undefined);
+    const retry = () => handleStartIntake();
+    beginAction(retry);
     try {
       const updated = await startV2Intake(projectId, effectiveChoice);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     }
   }
 
   async function handleStartDirectionGrill() {
-    setActionError(undefined);
+    const retry = () => handleStartDirectionGrill();
+    beginAction(retry);
     try {
       const updated = await startV2DirectionGrill(
         projectId,
@@ -1318,12 +1752,12 @@ export function DraftWorkspace({
       );
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     }
   }
 
   async function handleResolveDirectionGrill(req: Omit<V2ResolveDirectionRequest, "choice">) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await resolveV2DirectionGrill(projectId, {
         ...req,
@@ -1331,28 +1765,28 @@ export function DraftWorkspace({
       });
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleStopActiveRun(runId?: string) {
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await stopV2Run(projectId, runId);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
   async function handleToggleAllowWebSearch(nextAllowWebSearch: boolean) {
     setIsUpdatingSearchSettings(true);
-    setActionError(undefined);
+    beginAction();
     try {
       const updated = await updateV2SearchSettings(projectId, nextAllowWebSearch);
       adoptState(updated);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
       throw err;
     } finally {
       setIsUpdatingSearchSettings(false);
@@ -1361,6 +1795,8 @@ export function DraftWorkspace({
 
   async function handleStartAutopilot(config: V2AutopilotConfig) {
     setIsAutopilotBusy(true);
+    const retry = () => handleStartAutopilot(config);
+    beginAction(retry);
     try {
       const updated = await startV2Autopilot(projectId, {
         ...config,
@@ -1368,6 +1804,9 @@ export function DraftWorkspace({
       });
       adoptState(updated);
       setIsAutopilotOpen(false);
+    } catch (err) {
+      failAction((err as Error).message, retry);
+      throw err;
     } finally {
       setIsAutopilotBusy(false);
     }
@@ -1375,6 +1814,7 @@ export function DraftWorkspace({
 
   async function handleStopAutopilot() {
     setIsAutopilotBusy(true);
+    beginAction();
     try {
       const updated = await stopV2Autopilot(projectId);
       adoptState(updated);
@@ -1386,7 +1826,7 @@ export function DraftWorkspace({
   async function handleUndoFullAuto() {
     if (isUndoingFullAuto) return;
     setIsUndoingFullAuto(true);
-    setActionError(undefined);
+    beginAction();
     try {
       const result = await undoV2FullAuto(projectId);
       adoptState(result.state);
@@ -1397,7 +1837,7 @@ export function DraftWorkspace({
           : "Undid last run and restored the previous state.",
       );
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     } finally {
       setIsUndoingFullAuto(false);
     }
@@ -1418,35 +1858,51 @@ export function DraftWorkspace({
     }
   }
 
-  async function handleSubmitAsk(event: FormEvent) {
-    event.preventDefault();
-    const prompt = askPrompt.trim();
+  async function submitAskPrompt(
+    prompt: string,
+    targetQuestionId: string | undefined,
+    targetClaimId: string | undefined,
+    useWebSearch: boolean,
+    clearInputOnSuccess: boolean,
+  ) {
     if (prompt === "" || isSendingAsk) return;
     setIsSendingAsk(true);
-    setActionError(undefined);
+    const retry = () =>
+      submitAskPrompt(prompt, targetQuestionId, targetClaimId, useWebSearch && allowWebSearchRef.current, false);
+    beginAction(retry);
     try {
+      const resolvedTargetQuestionId = targetQuestionId ?? resolveQuestionIdForClaim(targetClaimId);
       const updated = await askV2Project(projectId, {
         prompt,
-        allowWebSearch,
-        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
-        ...(activeAskClaim !== undefined ? { claimId: activeAskClaim.claim.id } : {}),
+        allowWebSearch: useWebSearch,
+        ...(resolvedTargetQuestionId !== undefined ? { questionId: resolvedTargetQuestionId } : {}),
+        ...(targetClaimId !== undefined ? { claimId: targetClaimId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
-      setAskPrompt("");
+      if (clearInputOnSuccess) {
+        setAskPrompt("");
+      }
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message, retry);
     } finally {
       setIsSendingAsk(false);
     }
   }
 
+  async function handleSubmitAsk(event: FormEvent) {
+    event.preventDefault();
+    if (isUpdatingSearchSettings) return;
+    const prompt = askPrompt.trim();
+    await submitAskPrompt(prompt, activeQuestionId, activeAskClaim?.claim.id, allowWebSearch, true);
+  }
+
   async function handleOpenSourcePage(sourceFile: string, page: number) {
-    setActionError(undefined);
+    beginAction();
     try {
       await openV2SourcePage(projectId, sourceFile, page);
     } catch (err) {
-      setActionError((err as Error).message);
+      failAction((err as Error).message);
     }
   }
 
@@ -1497,6 +1953,7 @@ export function DraftWorkspace({
   const scopeNoteText = state?.evaluated.project.scopeNotes.trim() ?? "";
   const focusRuleCount = guidanceItems.length + (scopeNoteText !== "" ? 1 : 0);
   const allowWebSearch = state?.allowWebSearch ?? false;
+  allowWebSearchRef.current = allowWebSearch;
 
   const resolvedRunSummary = useMemo(() => {
     if (state === undefined) return undefined;
@@ -2005,6 +2462,23 @@ export function DraftWorkspace({
     ? `${baseStatusLabel.replace(/…+$/, "").trimEnd()} — ${resolvedPrimaryProgress}`
     : baseStatusLabel;
 
+  const activeServerErrorKey =
+    state.lastError !== undefined ? (serverError?.key ?? `${state.revision}:${state.lastError}`) : undefined;
+  const visibleLastError =
+    state.lastError !== undefined && activeServerErrorKey !== dismissedErrorKey
+      ? state.lastError
+      : undefined;
+  const rawBannerError = actionError?.message ?? visibleLastError;
+  const friendlyBannerError =
+    rawBannerError !== undefined ? formatFriendlyRunError(rawBannerError) : undefined;
+  const retryBannerAction =
+    actionError !== undefined
+      ? actionError.retry
+      : visibleLastError !== undefined
+        ? (serverError?.retry ??
+          (state.sources.length > 0 && !hasAnyDocumentContent ? () => handleStartIntake() : undefined))
+        : undefined;
+
   return (
     <div
       className="v2-workspace"
@@ -2024,20 +2498,41 @@ export function DraftWorkspace({
             </div>
           )}
 
-          {(actionError !== undefined || state.lastError !== undefined) && (
+          {friendlyBannerError !== undefined && (
             <div className="v2-error-banner" role="alert">
               <AlertTriangle size={14} strokeWidth={2} aria-hidden="true" />
-              <span className="v2-error-banner-text">{actionError ?? state.lastError}</span>
-              {actionError !== undefined && (
+              <span className="v2-error-banner-text">{friendlyBannerError}</span>
+              <div className="v2-error-banner-actions">
+                {!isRunningAnything && retryBannerAction !== undefined && (
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--ghost v2-btn--xs"
+                    onClick={() => {
+                      setActionError(undefined);
+                      if (visibleLastError !== undefined && activeServerErrorKey !== undefined) {
+                        setDismissedErrorKey(activeServerErrorKey);
+                      }
+                      void retryBannerAction().catch(() => {});
+                    }}
+                  >
+                    Retry
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="v2-icon-btn"
-                  onClick={() => setActionError(undefined)}
-                  aria-label="Dismiss error"
+                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                  onClick={() => {
+                    if (actionError !== undefined) {
+                      setActionError(undefined);
+                    }
+                    if (visibleLastError !== undefined && activeServerErrorKey !== undefined) {
+                      setDismissedErrorKey(activeServerErrorKey);
+                    }
+                  }}
                 >
-                  <X size={14} strokeWidth={2} aria-hidden="true" />
+                  Dismiss
                 </button>
-              )}
+              </div>
             </div>
           )}
 
@@ -2202,6 +2697,10 @@ export function DraftWorkspace({
                                     rel="noopener noreferrer"
                                     className="v2-source-row-link"
                                     title={safeUrl}
+                                    onClick={(event) => {
+                                      event.preventDefault();
+                                      openExternalUrlSafely(safeUrl);
+                                    }}
                                   >
                                     <span>{displayTitle}</span>
                                     <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
@@ -2290,7 +2789,7 @@ export function DraftWorkspace({
                                 <button
                                   type="button"
                                   className="v2-btn v2-btn--secondary v2-btn--xs"
-                                  onClick={() => void handleAddRecommendation(rec.id, false)}
+                                  onClick={() => void handleAddRecommendation(rec.id, false).catch(() => {})}
                                 >
                                   <Plus size={11} aria-hidden="true" />
                                   Add
@@ -2298,7 +2797,7 @@ export function DraftWorkspace({
                                 <button
                                   type="button"
                                   className="v2-btn v2-btn--secondary v2-btn--xs"
-                                  onClick={() => void handleAddRecommendation(rec.id, true)}
+                                  onClick={() => void handleAddRecommendation(rec.id, true).catch(() => {})}
                                 >
                                   Add &amp; analyze
                                 </button>
@@ -2310,6 +2809,10 @@ export function DraftWorkspace({
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="v2-btn v2-btn--ghost v2-btn--xs"
+                                onClick={(event) => {
+                                  event.preventDefault();
+                                  openExternalUrlSafely(rec.url);
+                                }}
                               >
                                 <ExternalLink size={11} aria-hidden="true" />
                                 Open
@@ -2556,7 +3059,7 @@ export function DraftWorkspace({
                 onClose={closeDetailView}
                 onSelectClaim={(nextClaimId) => openDetailView({ claimId: nextClaimId, tab: "evidence" })}
                 onOpenSourcesForData={handleOpenSourcesForData}
-                onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
+                onOpenFigureLightbox={openFigureLightbox}
                 onPinClaim={handlePinClaim}
                 onEditClaim={handleEditClaim}
                 onDismissClaim={handleDismissClaim}
@@ -2587,7 +3090,7 @@ export function DraftWorkspace({
                 selectedClaimId={focusedAskClaimId}
                 onUpdateMeta={handleUpdateMeta}
                 onSelectQuestion={handleSelectQuestion}
-                onSelectQuestionTab={setSelectedQuestionId}
+                onSelectQuestionTab={handleSelectQuestionTab}
                 onAddQuestion={handleAddQuestion}
                 onEditQuestion={handleEditQuestion}
                 onResolveQuestionSuggestion={handleResolveQuestionSuggestion}
@@ -2626,9 +3129,10 @@ export function DraftWorkspace({
                 }}
                 onChallengeClaim={handleChallengeClaim}
                 onTestClaim={handleTestClaim}
+                onRerunStaleChecks={handleRerunStaleChecks}
                 onTestAllNextTests={handleTestAllNextTests}
                 onSearchForClaim={handleSearchForClaim}
-                onOpenFigureLightbox={(checkId) => setLightboxCheckId(checkId)}
+                onOpenFigureLightbox={openFigureLightbox}
                 onStopRuns={handleStopRuns}
                 onAddHypothesis={handleAddHypothesis}
               />
@@ -2720,7 +3224,7 @@ export function DraftWorkspace({
                 onClick={() => void handleToggleAllowWebSearch(!allowWebSearch).catch(() => {})}
               >
                 <Globe size={13} strokeWidth={2} aria-hidden="true" />
-                <span>Web</span>
+                <span>{allowWebSearch ? "Web: On" : "Web: Off"}</span>
               </button>
               <div className="v2-hover-explain v2-hover-explain--top v2-hover-explain--right v2-hover-explain--compact" role="tooltip">
                 <p className="v2-hover-explain-body">
@@ -2731,7 +3235,7 @@ export function DraftWorkspace({
             <button
               type="submit"
               className="v2-btn v2-btn--primary v2-ask-send"
-              disabled={isRunningAnything || isSendingAsk || askPrompt.trim() === ""}
+              disabled={isRunningAnything || isSendingAsk || isUpdatingSearchSettings || askPrompt.trim() === ""}
               title={isRunningAnything ? "Wait for the current run to finish, or click Stop" : undefined}
             >
               {isSendingAsk ? (
@@ -2818,6 +3322,8 @@ export function DraftWorkspace({
         activeLightboxFigure.figureUrl !== undefined &&
         createPortal(
           <div
+            ref={lightboxDialogRef}
+            tabIndex={-1}
             className="v2-lightbox-backdrop"
             role="dialog"
             aria-modal="true"

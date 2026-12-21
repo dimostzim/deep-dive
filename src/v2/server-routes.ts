@@ -69,7 +69,7 @@ import {
   writePersistedBriefing,
 } from "./briefing.ts";
 import { parseCsvRecords, profileCsvFile, type CsvProfile } from "./csv-profile.ts";
-import { renderDraftMarkdown, resolveTextWithLiveValues } from "./draft-renderer.ts";
+import { renderDraftMarkdown, resolvePlainOutcomeTone, resolveTextWithLiveValues } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
 import { exportReproducibleBundle } from "./export-runner.ts";
 import {
@@ -101,13 +101,13 @@ import {
   addProjectQuestionToProject,
   assertSafeRelativePath,
   assertValidId,
-  computeQuestionAnswerBasis,
   createProjectFolder,
   DEFAULT_QUESTION_ID,
   detectTabularDelimiter,
   editProjectQuestionInProject,
   getClaimQuestionIds,
   getNormalizedProjectQuestions,
+  isQuestionAnswerBasisStale,
   isValidId,
   normalizeQuestionSuggestionKey,
   ProjectNotFoundError,
@@ -151,7 +151,9 @@ const API_HEADERS: Record<string, string> = {
   "Content-Security-Policy": "frame-ancestors 'none'",
 };
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_SOURCE_FILE_BYTES = 500 * 1024 * 1024;
 const SSE_HEARTBEAT_MS = 25_000;
+const SSE_PROGRESS_THROTTLE_MS = 250;
 const PROJECT_FILE = "project.json";
 const CLAIMS_FILE = "claims.json";
 const DRAFT_MD_FILE = "DRAFT.md";
@@ -412,6 +414,13 @@ async function validateExternalSourcePaths(sourcePaths: readonly string[]): Prom
     if (!info.isFile()) {
       throw new V2HttpError(400, `Source path "${rawPath}" must be a regular file, not a directory.`);
     }
+    if (info.size > MAX_SOURCE_FILE_BYTES) {
+      const sizeMiB = (info.size / (1024 * 1024)).toFixed(1);
+      throw new V2HttpError(
+        400,
+        `Source file "${path.basename(rawPath)}" is ${sizeMiB} MiB, which exceeds the 500 MiB single-file import limit.`,
+      );
+    }
     const basename = path.basename(rawPath);
     if (!isValidSourceBasename(basename)) {
       throw new V2HttpError(400, `Invalid source filename "${basename}".`);
@@ -559,6 +568,42 @@ function makeEmptyStatusCounts(): Record<ClaimPrimaryStatus, number> {
     observed: 0,
     untested: 0,
   };
+}
+
+function stripCheckRowFingerprints(check: Check): Check {
+  return {
+    ...check,
+    dataUnit: {
+      ...check.dataUnit,
+      rowFingerprintCounts: {},
+    },
+  };
+}
+
+function stripRowFingerprintsFromEvaluated(evaluated: EvaluatedProject): EvaluatedProject {
+  const strippedChecks: Record<string, Check> = {};
+  for (const [checkId, check] of Object.entries(evaluated.project.checks)) {
+    strippedChecks[checkId] = stripCheckRowFingerprints(check);
+  }
+  return {
+    ...evaluated,
+    project: {
+      ...evaluated.project,
+      checks: strippedChecks,
+    },
+  };
+}
+
+function computeRunnerStructuralSignature(runs: readonly V2ActiveRunReport[]): string {
+  if (runs.length === 0) return "";
+  return runs
+    .map((run) => {
+      const workerPart =
+        run.workers !== undefined ? run.workers.map((w) => `${w.id}:${w.status}`).join(",") : "";
+      return `${run.id}|${run.kind}|${workerPart}`;
+    })
+    .sort()
+    .join(";");
 }
 
 function generateNextClaimId(project: DraftProject): string {
@@ -737,6 +782,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
   const lastErrorByProject = new Map<string, string>();
   const choiceByProject = new Map<string, AgentProgramChoice>();
   const postProcessingRunsByProject = new Map<string, Map<string, V2ActiveRunReport>>();
+  const postProcessingAbortByProject = new Map<string, Map<string, AbortController>>();
+  const inFlightStateBuildByProject = new Map<string, { rev: number; promise: Promise<V2ProjectStateResponse> }>();
+  const lastProgressBroadcastAtByProject = new Map<string, number>();
+  const throttledEmitTimerByProject = new Map<string, ReturnType<typeof setTimeout>>();
+  const lastRunnerSignatureByProject = new Map<string, string>();
   const activeOutermostRunByProject = new Map<string, string>();
   const activeDirectionGrillByProject = new Map<
     string,
@@ -798,8 +848,53 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     await consumeAllOtherSnapshots(projectDir);
   }
 
-  const emitChanged = (projectId: string, options?: { bump?: boolean }): void => {
-    if (options?.bump !== false && !deletingProjects.has(projectId)) {
+  const clearThrottledEmit = (projectId: string): void => {
+    const existing = throttledEmitTimerByProject.get(projectId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      throttledEmitTimerByProject.delete(projectId);
+    }
+  };
+
+  const abortProjectPostProcessing = (projectId: string, runId?: string): void => {
+    const map = postProcessingAbortByProject.get(projectId);
+    if (!map) return;
+    if (runId !== undefined) {
+      map.get(runId)?.abort();
+      return;
+    }
+    for (const controller of map.values()) {
+      controller.abort();
+    }
+  };
+
+  const emitChanged = (projectId: string, emitOptions?: { bump?: boolean; throttle?: boolean }): void => {
+    const shouldBump = emitOptions?.bump !== false;
+    if (emitOptions?.throttle === true && !deletingProjects.has(projectId) && !isClosed) {
+      const now = Date.now();
+      const lastBroadcastAt = lastProgressBroadcastAtByProject.get(projectId) ?? 0;
+      const elapsed = now - lastBroadcastAt;
+      if (elapsed < SSE_PROGRESS_THROTTLE_MS) {
+        if (!throttledEmitTimerByProject.has(projectId)) {
+          const timer = setTimeout(() => {
+            throttledEmitTimerByProject.delete(projectId);
+            if (isClosed || deletingProjects.has(projectId)) return;
+            lastProgressBroadcastAtByProject.set(projectId, Date.now());
+            if (shouldBump) {
+              bumpProjectRevision(projectId);
+            }
+            events.emit("changed", projectId);
+          }, SSE_PROGRESS_THROTTLE_MS - elapsed);
+          timer.unref?.();
+          throttledEmitTimerByProject.set(projectId, timer);
+        }
+        return;
+      }
+    }
+
+    clearThrottledEmit(projectId);
+    lastProgressBroadcastAtByProject.set(projectId, Date.now());
+    if (shouldBump && !deletingProjects.has(projectId)) {
       bumpProjectRevision(projectId);
     }
     events.emit("changed", projectId);
@@ -829,7 +924,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
   agentRunner.on("changed", (projectId: string) => {
     if (deletingProjects.has(projectId)) return;
-    emitChanged(projectId);
+    const runnerRuns = agentRunner.listActiveRuns(projectId);
+    const sig = computeRunnerStructuralSignature(runnerRuns);
+    const prevSig = lastRunnerSignatureByProject.get(projectId);
+    lastRunnerSignatureByProject.set(projectId, sig);
+    const isProgressOnlyBurst = runnerRuns.length > 0 && prevSig === sig;
+    emitChanged(projectId, { throttle: isProgressOnlyBurst });
   });
 
   autopilot.on("changed", (projectId: string) => {
@@ -846,23 +946,29 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     projectId: string,
     projectDir: string,
     touchedClaimIds: ReadonlySet<string>,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (touchedClaimIds.size === 0 || deletingProjects.has(projectId)) return;
+    if (touchedClaimIds.size === 0 || deletingProjects.has(projectId) || signal?.aborted) return;
     const project = await readProject(projectDir);
+    if (signal?.aborted) return;
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
     const profileCache = new Map<string, CsvProfile | null>();
     let executedCount = 0;
 
     for (const evalClaim of evaluated.claims) {
-      if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId)) break;
+      if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId) || signal?.aborted) {
+        break;
+      }
       if (!touchedClaimIds.has(evalClaim.claim.id)) continue;
       if (evalClaim.claim.retiredAt !== undefined || evalClaim.claim.needsData !== undefined) continue;
       if (evalClaim.primaryStatus !== "observed" && evalClaim.primaryStatus !== "replicated") continue;
 
       const seenChecks = new Set<string>();
       for (const checkId of evalClaim.supportingCheckIds) {
-        if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId)) break;
+        if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId) || signal?.aborted) {
+          break;
+        }
         if (seenChecks.has(checkId)) continue;
         seenChecks.add(checkId);
         const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
@@ -884,7 +990,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
         const plannedList = planDeterministicBreakIts(design, profile);
         for (const planned of plannedList) {
-          if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId)) break;
+          if (executedCount >= MAX_AUTO_DETERMINISTIC_CHECKS_PER_RUN || deletingProjects.has(projectId) || signal?.aborted) {
+            break;
+          }
           let hashes: { scriptHash: string; paramsHash: string };
           try {
             hashes = computeDeterministicBreakItHashes(planned);
@@ -894,6 +1002,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
           // Dedup against latest on-disk checks linked to this claim by (scriptHash, paramsHash).
           const latestProject = await readProject(projectDir);
+          if (signal?.aborted) break;
           const latestClaim = latestProject.claims.find((c) => c.id === evalClaim.claim.id);
           if (!latestClaim || latestClaim.retiredAt !== undefined) break;
           const alreadyRan = latestClaim.evidence.some((link) => {
@@ -918,10 +1027,14 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
                 sourceFile: planned.sourceFile,
                 params: planned.params,
               },
-              { actor: "agent" },
+              {
+                actor: "agent",
+                ...(signal !== undefined ? { signal } : {}),
+              },
             );
             executedCount += 1;
           } catch {
+            if (signal?.aborted) break;
             // Best-effort automatic robustness: never abort the user run outcome if one deterministic test fails.
           }
         }
@@ -1034,9 +1147,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
 
         const effectiveChoice = choice ?? (await resolveProjectChoice(projectId, projectDir));
+        const latestSearchState = await readSearchState(projectDir);
+        if (latestSearchState.allowWebSearch !== true) return;
+        if (isClosed || deletingProjects.has(projectId)) return;
         const launched = await agentRunner.startSearchRun(projectId, projectDir, {
           recommendOnly: true,
           kind: "any",
+          requirePersistedWebSearch: true,
           ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
         });
         launchedRun = true;
@@ -1218,6 +1335,14 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         : {}),
     });
 
+    const postAbortController = new AbortController();
+    let abortMap = postProcessingAbortByProject.get(projectId);
+    if (!abortMap) {
+      abortMap = new Map();
+      postProcessingAbortByProject.set(projectId, abortMap);
+    }
+    abortMap.set(launched.runId, postAbortController);
+
     void trackProjectOp(projectId, async () => {
       let snapshotSettled = false;
       let shouldAutoRecommend = false;
@@ -1311,8 +1436,18 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
             }
           });
 
-          if (!deletingProjects.has(projectId) && touchedClaimIds.size > 0) {
-            await runAutoDeterministicRobustnessForClaims(projectId, projectDir, touchedClaimIds);
+          if (
+            !deletingProjects.has(projectId) &&
+            !postAbortController.signal.aborted &&
+            touchedClaimIds.size > 0 &&
+            outcome.ranPreSynthesisRobustness !== true
+          ) {
+            await runAutoDeterministicRobustnessForClaims(
+              projectId,
+              projectDir,
+              touchedClaimIds,
+              postAbortController.signal,
+            );
           }
 
           if (deletingProjects.has(projectId)) return;
@@ -1359,7 +1494,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
         if (outcome.error !== undefined) {
           lastErrorByProject.set(projectId, outcome.error);
-        } else if (!outcome.stopped) {
+        } else if (!outcome.stopped && !postAbortController.signal.aborted) {
           lastErrorByProject.delete(projectId);
           if (
             runOptions?.suppressAutoRecommend !== true &&
@@ -1376,8 +1511,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         lastErrorByProject.set(projectId, message);
         await settleSnapshot(undefined).catch(() => {});
       } finally {
-        if (shouldAutoRecommend && !deletingProjects.has(projectId) && !isClosed) {
+        if (shouldAutoRecommend && !postAbortController.signal.aborted && !deletingProjects.has(projectId) && !isClosed) {
           await maybeStartAutoRecommendations(projectId, projectDir);
+        }
+        const currentAbortMap = postProcessingAbortByProject.get(projectId);
+        currentAbortMap?.delete(launched.runId);
+        if (currentAbortMap && currentAbortMap.size === 0) {
+          postProcessingAbortByProject.delete(projectId);
         }
         const currentMap = postProcessingRunsByProject.get(projectId);
         currentMap?.delete(launched.runId);
@@ -1557,7 +1697,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     return saved;
   }
 
-  async function buildProjectState(projectId: string, projectDir: string): Promise<V2ProjectStateResponse> {
+  async function buildProjectStateUncached(projectId: string, projectDir: string): Promise<V2ProjectStateResponse> {
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       // Capture revision BEFORE reading disk so a slow read can never stamp a newer revision onto stale data.
@@ -1602,21 +1742,14 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const questions = getNormalizedProjectQuestions(project);
       const staleQuestionAnswerIds: string[] = [];
       for (const q of questions) {
-        if (
-          q.answerSummary !== undefined &&
-          q.answerSummary.trim() !== "" &&
-          q.answerBasis !== undefined &&
-          q.answerBasis !== ""
-        ) {
-          if (computeQuestionAnswerBasis(evaluated, q.id) !== q.answerBasis) {
-            staleQuestionAnswerIds.push(q.id);
-          }
+        if (isQuestionAnswerBasisStale(evaluated, q)) {
+          staleQuestionAnswerIds.push(q.id);
         }
       }
 
       return {
         revision: rev,
-        evaluated,
+        evaluated: stripRowFingerprintsFromEvaluated(evaluated),
         draftMarkdown,
         sources,
         figures,
@@ -1647,6 +1780,23 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     throw new V2HttpError(500, "Failed to read consistent project state.");
   }
 
+  function buildProjectState(projectId: string, projectDir: string): Promise<V2ProjectStateResponse> {
+    const rev = getProjectRevision(projectId);
+    const existing = inFlightStateBuildByProject.get(projectId);
+    if (existing !== undefined && existing.rev === rev) {
+      return existing.promise;
+    }
+    const promise = buildProjectStateUncached(projectId, projectDir);
+    inFlightStateBuildByProject.set(projectId, { rev, promise });
+    const cleanup = () => {
+      if (inFlightStateBuildByProject.get(projectId)?.promise === promise) {
+        inFlightStateBuildByProject.delete(projectId);
+      }
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
   async function listProjects(): Promise<V2ProjectSummary[]> {
     const boardsReal = await resolveBoardsReal();
     const entries = await readdir(boardsReal, { withFileTypes: true });
@@ -1664,7 +1814,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         (s) => !s.isSymbolicLink() && s.isFile(),
         () => false,
       );
-      if (!hasProjectJson || !hasClaimsJson) continue;
+      if (!hasProjectJson && !hasClaimsJson) continue;
 
       try {
         const project = await readProject(projectDir);
@@ -1675,8 +1825,13 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         const evaluated = evaluateProject(project, onDiskHashes);
         const liveClaims = evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
         const statusCounts = makeEmptyStatusCounts();
+        let findingCount = 0;
         for (const claim of liveClaims) {
           statusCounts[claim.primaryStatus] = (statusCounts[claim.primaryStatus] ?? 0) + 1;
+          const tone = resolvePlainOutcomeTone(claim, project.checks, evaluated.checkFreshness);
+          if (tone !== "not-tested" && tone !== "needs-data") {
+            findingCount += 1;
+          }
         }
         const hasActiveRun =
           listMergedActiveRuns(project.id).length > 0 || autopilot.readStatus(project.id).isRunning;
@@ -1686,6 +1841,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           title: resolveTextWithLiveValues(project.title, project.checks, liveTextOptions),
           question: resolveTextWithLiveValues(project.question, project.checks, liveTextOptions),
           claimCount: liveClaims.length,
+          findingCount,
           statusCounts,
           pendingChangeCount: evaluated.pendingChanges.length,
           sourceCount: sources.length,
@@ -1693,7 +1849,23 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           updatedAt: project.updatedAt,
         });
       } catch (err) {
-        console.warn(`Skipping unreadable v2 project folder "${entry.name}":`, err instanceof Error ? err.message : err);
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        console.warn(`Unreadable v2 project folder "${entry.name}":`, errorMessage);
+        const dirStat = await lstat(projectDir).catch(() => undefined);
+        const updatedAt = dirStat ? dirStat.mtime.toISOString() : new Date(0).toISOString();
+        summaries.push({
+          id: entry.name,
+          title: entry.name,
+          question: "",
+          claimCount: 0,
+          findingCount: 0,
+          statusCounts: makeEmptyStatusCounts(),
+          pendingChangeCount: 0,
+          sourceCount: 0,
+          hasActiveRun: false,
+          updatedAt,
+          loadError: errorMessage,
+        });
       }
     }
 
@@ -1812,6 +1984,8 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
       }
 
+      abortProjectPostProcessing(projectId);
+      clearThrottledEmit(projectId);
       await Promise.allSettled([autopilot.stop(projectId), agentRunner.stopProjectRuns(projectId)]);
 
       // Drain all tracked in-flight project operations before acquiring the lock and removing files.
@@ -1838,6 +2012,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         lastErrorByProject.delete(projectId);
         choiceByProject.delete(projectId);
         postProcessingRunsByProject.delete(projectId);
+        postProcessingAbortByProject.delete(projectId);
+        inFlightStateBuildByProject.delete(projectId);
+        lastProgressBroadcastAtByProject.delete(projectId);
+        lastRunnerSignatureByProject.delete(projectId);
         activeDirectionGrillByProject.delete(projectId);
         const activeToken = activeOutermostRunByProject.get(projectId);
         if (activeToken !== undefined) {
@@ -2301,7 +2479,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     }
 
     const detail: V2CheckDetailResponse = {
-      check,
+      check: stripCheckRowFingerprints(check),
       ...(script !== undefined ? { script } : {}),
       ...(params !== undefined ? { params } : {}),
       ...(check.result !== undefined ? { result: check.result } : {}),
@@ -2414,7 +2592,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const payload: V2UpdateParamsResponse = {
         state,
         diff: rerun.diff,
-        check: rerun.check,
+        check: stripCheckRowFingerprints(rerun.check),
       };
       sendJson(response, payload);
     });
@@ -2734,7 +2912,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       lastErrorByProject.delete(projectId);
       emitChanged(projectId);
       const state = await buildProjectState(projectId, projectDir);
-      sendJson(response, { state, check: result.check });
+      sendJson(response, { state, check: stripCheckRowFingerprints(result.check) });
     });
   }
 
@@ -3366,7 +3544,30 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           throw new V2HttpError(409, `Claim "${claimId}" is already retired.`);
         }
         const dismissedProject = dismissClaim(project, claimId, reason, "scientist");
-        const { answerSummary: _droppedAnswer, ...nextProject } = dismissedProject;
+        const normalizedQuestions = getNormalizedProjectQuestions(dismissedProject);
+        const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+        const affectedQuestionIds = new Set(getClaimQuestionIds(target, primaryQuestionId));
+        const liveClaimsAfter = dismissedProject.claims.filter((c) => c.retiredAt === undefined);
+        let nextProject: DraftProject;
+        if (dismissedProject.questions !== undefined && dismissedProject.questions.length > 0) {
+          const nextQuestions = normalizedQuestions.map((q) => {
+            const hasRemainingLive = liveClaimsAfter.some((c) =>
+              getClaimQuestionIds(c, primaryQuestionId).includes(q.id),
+            );
+            if (!affectedQuestionIds.has(q.id) && hasRemainingLive) {
+              return q;
+            }
+            const { answerSummary: _droppedAns, answerBasis: _droppedBasis, ...restQ } = q;
+            return restQ;
+          });
+          nextProject = syncPrimaryQuestionMirrors({
+            ...dismissedProject,
+            questions: nextQuestions,
+          });
+        } else {
+          const { answerSummary: _droppedAnswer, ...rest } = dismissedProject;
+          nextProject = rest;
+        }
         await writeProject(projectDir, nextProject);
         await invalidateUndoForScientistEdit(projectId, projectDir);
         await writeDraftMarkdownFile(projectDir, nextProject);
@@ -3764,6 +3965,10 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       if (req.claimId !== undefined && !isValidId(req.claimId)) {
         throw new V2HttpError(400, `Invalid claimId "${String(req.claimId)}".`);
       }
+      if (req.questionId !== undefined && (typeof req.questionId !== "string" || !isValidId(req.questionId.trim()))) {
+        throw new V2HttpError(400, `Invalid questionId "${String(req.questionId)}".`);
+      }
+      const requestedQuestionId = req.questionId?.trim();
       if (req.kind !== undefined && req.kind !== "papers" && req.kind !== "data" && req.kind !== "any") {
         throw new V2HttpError(400, `Invalid search kind "${String(req.kind)}".`);
       }
@@ -3775,15 +3980,56 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           ? validateAgentProgramChoice(req.choice, options.agentPrograms)
           : await resolveProjectChoice(projectId, projectDir);
 
+      let effectiveQuestionId = requestedQuestionId;
+      if (req.claimId !== undefined || requestedQuestionId !== undefined) {
+        const currentProject = await readProject(projectDir);
+        const normalizedQuestions = getNormalizedProjectQuestions(currentProject);
+        const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+        if (
+          requestedQuestionId !== undefined &&
+          !normalizedQuestions.some((q) => q.id === requestedQuestionId)
+        ) {
+          throw new V2HttpError(404, `Question "${requestedQuestionId}" not found.`);
+        }
+        if (req.claimId !== undefined) {
+          const targetClaim = currentProject.claims.find((c) => c.id === req.claimId);
+          if (!targetClaim) {
+            throw new V2HttpError(404, `Claim "${req.claimId}" not found.`);
+          }
+          if (targetClaim.retiredAt !== undefined) {
+            throw new V2HttpError(409, `Cannot search for retired claim "${req.claimId}".`);
+          }
+          const claimQuestionIds = getClaimQuestionIds(targetClaim, primaryQuestionId);
+          if (requestedQuestionId !== undefined) {
+            if (!claimQuestionIds.includes(requestedQuestionId)) {
+              throw new V2HttpError(
+                409,
+                `Claim "${req.claimId}" does not belong to question "${requestedQuestionId}".`,
+              );
+            }
+          } else {
+            effectiveQuestionId = claimQuestionIds[0];
+          }
+        }
+      }
+
+      const persistedWebSearch = (await readSearchState(projectDir)).allowWebSearch === true;
       lastErrorByProject.delete(projectId);
-      const launched = await launchTrackedUserRun(projectId, projectDir, "search", () =>
-        agentRunner.startSearchRun(projectId, projectDir, {
-          ...(req.query !== undefined && req.query.trim() !== "" ? { query: req.query.trim() } : {}),
-          ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
-          ...(req.kind !== undefined ? { kind: req.kind } : {}),
-          ...(req.recommendOnly === true ? { recommendOnly: true } : {}),
-          ...(choice !== undefined ? { choice } : {}),
-        }),
+      const searchOptions = {
+        ...(req.query !== undefined && req.query.trim() !== "" ? { query: req.query.trim() } : {}),
+        ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+        ...(effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : {}),
+        ...(req.kind !== undefined ? { kind: req.kind } : {}),
+        ...(req.recommendOnly === true ? { recommendOnly: true } : {}),
+        ...(persistedWebSearch ? { requirePersistedWebSearch: true } : {}),
+        ...(choice !== undefined ? { choice } : {}),
+      };
+      const launched = await launchTrackedUserRun(
+        projectId,
+        projectDir,
+        "search",
+        () => agentRunner.startSearchRun(projectId, projectDir, searchOptions),
+        effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : undefined,
       );
       emitChanged(projectId);
       const state = await buildProjectState(projectId, projectDir);
@@ -4029,6 +4275,14 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
       // Stored strictly in work/v2-search-state.json outside project.json so Undo stays valid.
       await setAllowWebSearch(projectDir, req.allowWebSearch);
+      if (req.allowWebSearch === false) {
+        autoRecommendPendingByProject.delete(projectId);
+        for (const run of listMergedActiveRuns(projectId)) {
+          if (run.kind === "search") {
+            await agentRunner.stopRun(projectId, run.id);
+          }
+        }
+      }
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir));
     });
@@ -4108,6 +4362,44 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
       const trimmedPrompt = req.prompt.trim();
 
+      let effectiveQuestionId = requestedQuestionId;
+      if (req.claimId !== undefined || requestedQuestionId !== undefined) {
+        const currentProject = await readProject(projectDir);
+        const normalizedQuestions = getNormalizedProjectQuestions(currentProject);
+        const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+        if (
+          requestedQuestionId !== undefined &&
+          !normalizedQuestions.some((q) => q.id === requestedQuestionId)
+        ) {
+          throw new V2HttpError(404, `Question "${requestedQuestionId}" not found.`);
+        }
+        if (req.claimId !== undefined) {
+          const targetClaim = currentProject.claims.find((c) => c.id === req.claimId);
+          if (!targetClaim) {
+            throw new V2HttpError(404, `Claim "${req.claimId}" not found.`);
+          }
+          if (targetClaim.retiredAt !== undefined) {
+            throw new V2HttpError(
+              409,
+              req.saveAsFocus === true
+                ? `Cannot attach guidance to retired claim "${req.claimId}".`
+                : `Cannot target retired claim "${req.claimId}".`,
+            );
+          }
+          const claimQuestionIds = getClaimQuestionIds(targetClaim, primaryQuestionId);
+          if (requestedQuestionId !== undefined) {
+            if (!claimQuestionIds.includes(requestedQuestionId)) {
+              throw new V2HttpError(
+                409,
+                `Claim "${req.claimId}" does not belong to question "${requestedQuestionId}".`,
+              );
+            }
+          } else {
+            effectiveQuestionId = claimQuestionIds[0];
+          }
+        }
+      }
+
       // Save as a persistent Focus chip without launching an agent run.
       if (req.saveAsFocus === true) {
         if (trimmedPrompt.length > MAX_NOTE_LENGTH) {
@@ -4121,6 +4413,14 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           if ((project.guidance ?? []).length >= 50) {
             throw new V2HttpError(400, "Project guidance list is limited to 50 notes; remove older notes first.");
           }
+          const normalizedQuestions = getNormalizedProjectQuestions(project);
+          const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+          if (
+            requestedQuestionId !== undefined &&
+            !normalizedQuestions.some((q) => q.id === requestedQuestionId)
+          ) {
+            throw new V2HttpError(404, `Question "${requestedQuestionId}" not found.`);
+          }
           if (req.claimId !== undefined) {
             const targetClaim = project.claims.find((c) => c.id === req.claimId);
             if (!targetClaim) {
@@ -4128,6 +4428,15 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
             }
             if (targetClaim.retiredAt !== undefined) {
               throw new V2HttpError(409, `Cannot attach guidance to retired claim "${req.claimId}".`);
+            }
+            if (
+              requestedQuestionId !== undefined &&
+              !getClaimQuestionIds(targetClaim, primaryQuestionId).includes(requestedQuestionId)
+            ) {
+              throw new V2HttpError(
+                409,
+                `Claim "${req.claimId}" does not belong to question "${requestedQuestionId}".`,
+              );
             }
           }
           const now = new Date().toISOString();
@@ -4167,29 +4476,46 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
       // Route explicit web-search prompts directly to the isolated two-turn search run
       // (empty-workspace Turn A with webAccess: true -> verified local Turn B with webAccess: false),
-      // unless the caller explicitly forced local-only (`allowWebSearch: false`).
+      // ONLY when persisted project web-search consent is enabled and the caller did not force local-only (`allowWebSearch: false`).
       // NEVER pass `webAccess: true` into any analysis worker mounting the user's `sources/`.
       const searchIntent =
         req.allowWebSearch !== false && req.kind !== "literature" && req.isHypothesis !== true
           ? detectAskWebSearchIntent(trimmedPrompt)
           : ({ isSearch: false } as const);
       if (searchIntent.isSearch) {
-        await launchTrackedUserRun(
-          projectId,
-          projectDir,
-          "search",
-          () =>
-            agentRunner.startSearchRun(projectId, projectDir, {
-              query: trimmedPrompt,
-              ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
-              kind: searchIntent.kind,
-              ...(choice !== undefined ? { choice } : {}),
-            }),
-          requestedQuestionId !== undefined ? { questionId: requestedQuestionId } : undefined,
-        );
-        emitChanged(projectId);
-        sendJson(response, await buildProjectState(projectId, projectDir), 202);
-        return;
+        const persistedWebSearch = (await readSearchState(projectDir)).allowWebSearch === true;
+        if (!persistedWebSearch) {
+          if (req.allowWebSearch === true) {
+            throw new V2HttpError(409, "Web search is turned off for this project.");
+          }
+          // When allowWebSearch was omitted and persisted consent is off, fall through to local-only ask.
+        } else {
+          const askSearchOptions = {
+            query: trimmedPrompt,
+            ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
+            ...(effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : {}),
+            kind: searchIntent.kind,
+            requirePersistedWebSearch: true,
+            ...(choice !== undefined ? { choice } : {}),
+          };
+          await launchTrackedUserRun(
+            projectId,
+            projectDir,
+            "search",
+            async () => {
+              // Re-check persisted web-search consent after undo-snapshot creation / source hashing
+              // so a concurrent Web OFF toggle immediately blocks launching Turn A web access.
+              if ((await readSearchState(projectDir)).allowWebSearch !== true) {
+                throw new V2HttpError(409, "Web search is turned off for this project.");
+              }
+              return agentRunner.startSearchRun(projectId, projectDir, askSearchOptions);
+            },
+            effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : undefined,
+          );
+          emitChanged(projectId);
+          sendJson(response, await buildProjectState(projectId, projectDir), 202);
+          return;
+        }
       }
 
       const isHypothesis = req.isHypothesis === true || detectHypothesisIntent(trimmedPrompt);
@@ -4203,20 +4529,20 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
                 ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
                 kind: "literature",
                 ...(isHypothesis ? { isHypothesis: true } : {}),
-                ...(requestedQuestionId !== undefined ? { questionId: requestedQuestionId } : {}),
+                ...(effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : {}),
                 ...(choice !== undefined ? { choice } : {}),
               })
             : agentRunner.startOrchestratedAskRun(projectId, projectDir, trimmedPrompt, {
                 ...(req.claimId !== undefined ? { claimId: req.claimId } : {}),
                 ...(req.kind !== undefined ? { kind: req.kind } : {}),
                 ...(isHypothesis ? { isHypothesis: true } : {}),
-                ...(requestedQuestionId !== undefined ? { questionId: requestedQuestionId } : {}),
+                ...(effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : {}),
                 ...(choice !== undefined ? { choice } : {}),
                 onWorkerIngested,
               }),
         {
           ...(req.allowWebSearch === false ? { suppressAutoRecommend: true } : {}),
-          ...(requestedQuestionId !== undefined ? { questionId: requestedQuestionId } : {}),
+          ...(effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : {}),
         },
       );
       emitChanged(projectId);
@@ -4326,14 +4652,16 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
 
         let hasExistingFindings = false;
+        let hasQuestion = false;
         await withProjectLock(projectDir, async () => {
           if (deletingProjects.has(projectId)) {
             throw new V2HttpError(409, `Project "${projectId}" is being deleted.`);
           }
           const project = await readProject(projectDir);
           hasExistingFindings = project.claims.some((c) => c.retiredAt === undefined);
+          hasQuestion = project.question.trim() !== "";
           // Match handleAddSources: adding a new source file to sources/ invalidates prior Undo snapshots.
-          if (wantsAnalyze && hasExistingFindings && reservedRunToken !== undefined) {
+          if (wantsAnalyze && reservedRunToken !== undefined) {
             await consumeAllOtherSnapshots(projectDir);
           } else {
             await invalidateUndoForScientistEdit(projectId, projectDir);
@@ -4342,22 +4670,42 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           bumpProjectRevision(projectId);
         });
 
-        if (wantsAnalyze && hasExistingFindings) {
+        if (wantsAnalyze) {
           lastErrorByProject.delete(projectId);
           handedOffToRun = true;
-          await launchTrackedUserRun(
-            projectId,
-            projectDir,
-            "read-new-sources",
-            ({ onWorkerIngested }) =>
-              agentRunner.startReadNewSourcesRun(projectId, projectDir, [result.relPath], {
-                ...(choice !== undefined ? { choice } : {}),
-                onWorkerIngested,
-              }),
-            reservedRunToken !== undefined ? { reservedRunToken } : undefined,
-          );
+          if (hasExistingFindings) {
+            await launchTrackedUserRun(
+              projectId,
+              projectDir,
+              "read-new-sources",
+              ({ onWorkerIngested }) =>
+                agentRunner.startReadNewSourcesRun(projectId, projectDir, [result.relPath], {
+                  ...(choice !== undefined ? { choice } : {}),
+                  onWorkerIngested,
+                }),
+              reservedRunToken !== undefined ? { reservedRunToken } : undefined,
+            );
+          } else if (hasQuestion) {
+            await launchTrackedUserRun(
+              projectId,
+              projectDir,
+              "intake",
+              ({ onWorkerIngested }) =>
+                agentRunner.startOrchestratedIntakeRun(projectId, projectDir, choice, {
+                  onWorkerIngested,
+                }),
+              reservedRunToken !== undefined ? { reservedRunToken } : undefined,
+            );
+          } else {
+            await launchDirectionGrillRun(
+              projectId,
+              projectDir,
+              choice,
+              reservedRunToken !== undefined ? { reservedRunToken } : undefined,
+            );
+          }
         }
-        emitChanged(projectId, { bump: wantsAnalyze && hasExistingFindings });
+        emitChanged(projectId, { bump: wantsAnalyze });
         const state = await buildProjectState(projectId, projectDir);
         sendJson(response, { ok: true, relPath: result.relPath, state }, 200);
       } finally {
@@ -4439,11 +4787,41 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         return;
       }
 
+      const normalizedQuestions = getNormalizedProjectQuestions(project);
+      const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+      const targetClaimQuestionIds = getClaimQuestionIds(targetClaim, primaryQuestionId);
+      let breakItQuestionId: string | undefined;
+      if (body.questionId !== undefined) {
+        if (typeof body.questionId !== "string" || !isValidId(body.questionId.trim())) {
+          throw new V2HttpError(400, `Invalid questionId "${String(body.questionId)}".`);
+        }
+        const requestedQId = body.questionId.trim();
+        if (!normalizedQuestions.some((q) => q.id === requestedQId)) {
+          throw new V2HttpError(404, `Question "${requestedQId}" not found.`);
+        }
+        if (!targetClaimQuestionIds.includes(requestedQId)) {
+          throw new V2HttpError(409, `Claim "${claimId}" does not belong to question "${requestedQId}".`);
+        }
+        breakItQuestionId = requestedQId;
+      } else {
+        breakItQuestionId = targetClaimQuestionIds[0];
+      }
+
       const choice =
-        body.choice !== undefined ? validateAgentProgramChoice(body.choice, options.agentPrograms) : undefined;
+        body.choice !== undefined
+          ? validateAgentProgramChoice(body.choice, options.agentPrograms)
+          : await resolveProjectChoice(projectId, projectDir);
       lastErrorByProject.delete(projectId);
-      await launchTrackedUserRun(projectId, projectDir, "break-it", ({ onWorkerIngested }) =>
-        agentRunner.startBreakItRun(projectId, projectDir, claimId, choice, { onWorkerIngested }),
+      await launchTrackedUserRun(
+        projectId,
+        projectDir,
+        "break-it",
+        ({ onWorkerIngested }) =>
+          agentRunner.startBreakItRun(projectId, projectDir, claimId, choice, {
+            onWorkerIngested,
+            ...(breakItQuestionId !== undefined ? { questionId: breakItQuestionId } : {}),
+          }),
+        breakItQuestionId !== undefined ? { questionId: breakItQuestionId } : undefined,
       );
       emitChanged(projectId);
       sendJson(response, await buildProjectState(projectId, projectDir), 202);
@@ -4461,8 +4839,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         if (!isValidId(runId)) {
           throw new V2HttpError(400, `Invalid run ID "${runId}".`);
         }
+        abortProjectPostProcessing(projectId, runId);
         await agentRunner.stopRun(projectId, runId);
       } else {
+        abortProjectPostProcessing(projectId);
+        autoRecommendPendingByProject.delete(projectId);
         await agentRunner.stopProjectRuns(projectId);
       }
       emitChanged(projectId);
@@ -4652,10 +5033,24 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         throw new V2HttpError(400, "tolerance must be a finite non-negative number.");
       }
 
-      const targetDir = await resolveValidatedExportTarget(projectId, projectDir, req.destinationFolder);
-      const exported = await exportReproducibleBundle(projectDir, targetDir, {
-        ...(req.tolerance !== undefined ? { tolerance: req.tolerance } : {}),
-      });
+      if (
+        activeOutermostRunByProject.has(projectId) ||
+        listMergedActiveRuns(projectId).length > 0 ||
+        autopilot.readStatus(projectId).isRunning
+      ) {
+        throw new V2HttpError(409, "Cannot export while an analysis run or autopilot session is active.");
+      }
+      const exportToken = `export-${randomBytes(4).toString("hex")}`;
+      activeOutermostRunByProject.set(projectId, exportToken);
+      let exported: Awaited<ReturnType<typeof exportReproducibleBundle>>;
+      try {
+        const targetDir = await resolveValidatedExportTarget(projectId, projectDir, req.destinationFolder);
+        exported = await exportReproducibleBundle(projectDir, targetDir, {
+          ...(req.tolerance !== undefined ? { tolerance: req.tolerance } : {}),
+        });
+      } finally {
+        releaseOutermostRun(projectId, exportToken);
+      }
 
       options.onExportCreated?.(exported.destDir);
       const payload: V2ExportResponse = {
@@ -5145,6 +5540,17 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
     async close(): Promise<void> {
       isClosed = true;
+      for (const timer of throttledEmitTimerByProject.values()) {
+        clearTimeout(timer);
+      }
+      throttledEmitTimerByProject.clear();
+      for (const abortMap of postProcessingAbortByProject.values()) {
+        for (const controller of abortMap.values()) {
+          controller.abort();
+        }
+      }
+      postProcessingAbortByProject.clear();
+      inFlightStateBuildByProject.clear();
       for (const conn of [...activeSseConnections]) {
         conn.close();
       }

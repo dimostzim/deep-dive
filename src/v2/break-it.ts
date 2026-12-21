@@ -51,6 +51,7 @@ export interface LabelPermutationParams {
   group_a: string;
   group_b: string;
   block_column?: string;
+  unit_column?: string;
   n_permutations?: number;
   alpha?: number;
   seed?: number;
@@ -212,6 +213,9 @@ export function buildLabelPermutationParams(params: LabelPermutationParams): Lab
   };
   if (params.block_column !== undefined) {
     built.block_column = assertNonEmptyString(params.block_column, "block_column");
+  }
+  if (params.unit_column !== undefined) {
+    built.unit_column = assertNonEmptyString(params.unit_column, "unit_column");
   }
   return built;
 }
@@ -1102,9 +1106,11 @@ def main() -> None:
 
     raw_rows = _read_csv_rows(csv_path, [id_col, *value_cols])
     raw_row_count = len(raw_rows)
+    non_id_cols = [c for c in raw_rows[0].keys() if c is not None and c != id_col]
 
     id_counts: collections.Counter[str] = collections.Counter()
     measurement_counts: collections.Counter[tuple[str, ...]] = collections.Counter()
+    full_non_id_counts: collections.Counter[tuple[str, ...]] = collections.Counter()
     for row in raw_rows:
         id_val = row[id_col].strip()
         if not id_val:
@@ -1112,23 +1118,113 @@ def main() -> None:
         id_counts[id_val] += 1
         m_key = tuple(_canonical_cell(row[c]) for c in value_cols)
         measurement_counts[m_key] += 1
+        full_key = tuple(_canonical_cell(row.get(c, "")) for c in non_id_cols)
+        full_non_id_counts[full_key] += 1
 
     unique_id_count = len(id_counts)
     duplicate_id_rows = raw_row_count - unique_id_count
-    exact_duplicate_rows = raw_row_count - len(measurement_counts)
+    distinct_measurement_count = len(measurement_counts)
+    exact_duplicate_rows = raw_row_count - distinct_measurement_count
+    full_row_duplicate_rows = raw_row_count - len(full_non_id_counts)
     inflation_ratio = raw_row_count / unique_id_count
     dup_id_frac = duplicate_id_rows / raw_row_count
     exact_dup_frac = exact_duplicate_rows / raw_row_count
-    observed_dup_fraction = max(dup_id_frac, exact_dup_frac)
+    full_row_dup_frac = full_row_duplicate_rows / raw_row_count
 
-    verdict = "fragile" if observed_dup_fraction > max_dup_fraction else "supports"
-    if verdict == "supports":
-        summary = f"No excess duplication detected: {unique_id_count}/{raw_row_count} unique IDs and {exact_duplicate_rows} exact duplicate measurement rows."
+    bool_tokens = {"true", "false", "yes", "no", "t", "f"}
+
+    def _is_numeric_cell(raw_val: str) -> bool:
+        text = (raw_val or "").strip()
+        if not text or "_" in text:
+            return False
+        try:
+            return decimal.Decimal(text).is_finite()
+        except decimal.InvalidOperation:
+            return False
+
+    def _is_binary_col(col_name: str) -> bool:
+        raw_vals = [(row.get(col_name, "") or "").strip() for row in raw_rows]
+        non_empty = [v for v in raw_vals if v != ""]
+        if not non_empty:
+            return False
+        if all(v.lower() in bool_tokens for v in non_empty):
+            return len({v.lower() for v in non_empty}) <= 2
+        if all(_is_numeric_cell(v) for v in non_empty):
+            canon_vals = {_canonical_cell(v) for v in non_empty}
+            # Require n >= 5 so a 2x-duplicated 1- or 2-row numeric table (n <= 4) still flags as fragile.
+            return len(non_empty) >= 5 and len(canon_vals) <= 2
+        return False
+
+    def _is_low_cardinality_col(col_name: str) -> bool:
+        if _is_binary_col(col_name):
+            return True
+        canon_vals = {_canonical_cell(row.get(col_name, "")) for row in raw_rows}
+        return raw_row_count >= 10 and len(canon_vals) <= 5
+
+    def _is_continuous_numeric_col(col_name: str) -> bool:
+        raw_vals = [(row.get(col_name, "") or "").strip() for row in raw_rows]
+        non_empty = [v for v in raw_vals if v != ""]
+        if not non_empty or not all(_is_numeric_cell(v) for v in non_empty):
+            return False
+        canon_vals = {_canonical_cell(v) for v in non_empty}
+        if len(canon_vals) <= 2:
+            return False
+        if raw_row_count >= 10 and len(canon_vals) <= 5:
+            return False
+        return True
+
+    primary_col_distinct_count = len({_canonical_cell(row[value_cols[0]]) for row in raw_rows})
+    primary_outcome_low_cardinality = _is_low_cardinality_col(value_cols[0])
+    is_low_cardinality = (
+        primary_outcome_low_cardinality
+        or (raw_row_count >= 10 and distinct_measurement_count <= 5)
+    )
+    has_continuous_non_id = any(_is_continuous_numeric_col(c) for c in non_id_cols)
+    has_continuous_value_col = any(_is_continuous_numeric_col(c) for c in value_cols)
+    full_row_check_informative = (
+        (has_continuous_non_id and len(full_non_id_counts) > 2)
+        or (len(non_id_cols) > len(value_cols) and len(full_non_id_counts) > 5)
+    )
+
+    if is_low_cardinality:
+        effective_measurement_dup_frac = full_row_dup_frac if full_row_check_informative else 0.0
+        observed_dup_fraction = max(dup_id_frac, effective_measurement_dup_frac)
+        if dup_id_frac > max_dup_fraction:
+            verdict = "fragile"
+            summary = (
+                f"Duplicate-row inflation detected: {duplicate_id_rows} duplicate ID rows out of "
+                f"{raw_row_count} (inflation {inflation_ratio:.2f}x)."
+            )
+        elif full_row_check_informative and full_row_dup_frac > max_dup_fraction:
+            verdict = "fragile"
+            summary = (
+                f"Duplicate-row inflation detected: {full_row_duplicate_rows} exact full-row duplicate "
+                f"measurements across all non-ID columns out of {raw_row_count}."
+            )
+        elif has_continuous_value_col and exact_dup_frac <= max_dup_fraction:
+            verdict = "supports"
+            summary = (
+                f"No excess duplication detected: {unique_id_count}/{raw_row_count} unique IDs and "
+                f"{exact_duplicate_rows} exact duplicate measurement rows across checked outcome and feature columns."
+            )
+        else:
+            verdict = "inconclusive"
+            reported_distinct = primary_col_distinct_count if primary_outcome_low_cardinality else distinct_measurement_count
+            summary = (
+                f"Inconclusive measurement-duplication audit: {unique_id_count}/{raw_row_count} unique IDs "
+                f"with no unit-ID or full-row duplicates, but checked outcome column(s) have low cardinality "
+                f"({reported_distinct} distinct values across {raw_row_count} rows)."
+            )
     else:
-        summary = (
-            f"Duplicate-row inflation detected: {duplicate_id_rows} duplicate ID rows and "
-            f"{exact_duplicate_rows} exact duplicate measurement rows out of {raw_row_count} (inflation {inflation_ratio:.2f}x)."
-        )
+        observed_dup_fraction = max(dup_id_frac, exact_dup_frac)
+        verdict = "fragile" if observed_dup_fraction > max_dup_fraction else "supports"
+        if verdict == "supports":
+            summary = f"No excess duplication detected: {unique_id_count}/{raw_row_count} unique IDs and {exact_duplicate_rows} exact duplicate measurement rows."
+        else:
+            summary = (
+                f"Duplicate-row inflation detected: {duplicate_id_rows} duplicate ID rows and "
+                f"{exact_duplicate_rows} exact duplicate measurement rows out of {raw_row_count} (inflation {inflation_ratio:.2f}x)."
+            )
 
     table_rows = [
         {"category": "raw_rows", "count": raw_row_count, "fraction_of_raw": 1.0},
@@ -1158,6 +1254,9 @@ def main() -> None:
         "details": {
             "duplicate_ids": sorted(k for k, v in id_counts.items() if v > 1),
             "value_columns": value_cols,
+            "is_low_cardinality_outcome": is_low_cardinality,
+            "distinct_measurement_count": distinct_measurement_count,
+            "full_row_duplicate_rows": full_row_duplicate_rows,
         },
     }
     svg = _render_dup_svg(table_rows, raw_row_count)
@@ -1185,7 +1284,7 @@ def _mean_diff(labels: list[str], values: list[float], group_a: str) -> float:
     return statistics.fmean(vals_a) - statistics.fmean(vals_b)
 
 
-def _render_perm_svg(perm_diffs: list[float], obs_diff: float, p_value: float, verdict: str) -> str:
+def _render_perm_svg(perm_diffs: list[float], obs_diff: float, p_value: float | None, verdict: str) -> str:
     width = 600
     height = 280
     left_pad = 48
@@ -1214,13 +1313,18 @@ def _render_perm_svg(perm_diffs: list[float], obs_diff: float, p_value: float, v
         return left_pad + ((v - lo) / (hi - lo)) * plot_w
 
     obs_x = x_pos(obs_diff)
-    obs_color = WONG_GREEN if verdict == "supports" else WONG_VERMILION
+    obs_color = WONG_GREEN if verdict == "supports" else (WONG_ORANGE if verdict == "inconclusive" else WONG_VERMILION)
     bin_w = plot_w / n_bins
+    title = (
+        f"Label permutation null distribution (p = {p_value:.4f})"
+        if p_value is not None
+        else "Label permutation inconclusive (incompatible unit/block design)"
+    )
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
         f'<rect width="{width}" height="{height}" fill="#FFFFFF"/>',
-        f'<text x="16" y="26" font-family="{FONT_SANS}" font-size="14" font-weight="600" fill="{INK_DARK}">Label permutation null distribution (p = {p_value:.4f})</text>',
+        f'<text x="16" y="26" font-family="{FONT_SANS}" font-size="14" font-weight="600" fill="{INK_DARK}">{xml_escape(title)}</text>',
     ]
     for i, count in enumerate(bins):
         bar_h = (count / max_bin) * plot_h if max_bin > 0 else 0.0
@@ -1250,6 +1354,7 @@ def main() -> None:
     group_a = str(_require_param(params, "group_a"))
     group_b = str(_require_param(params, "group_b"))
     block_col = params.get("block_column")
+    unit_col = params.get("unit_column")
     n_perm = int(params.get("n_permutations", 1000))
     alpha = float(params.get("alpha", 0.05))
     seed = int(params.get("seed", 42))
@@ -1261,11 +1366,14 @@ def main() -> None:
     req_cols = [cond_col, val_col]
     if block_col:
         req_cols.append(str(block_col))
+    if unit_col:
+        req_cols.append(str(unit_col))
     raw_rows = _read_csv_rows(csv_path, req_cols)
 
     labels: list[str] = []
     values: list[float] = []
     blocks: list[str] = []
+    units: list[str] = []
     for idx, row in enumerate(raw_rows, start=2):
         cond = row[cond_col].strip()
         if cond not in (group_a, group_b):
@@ -1274,6 +1382,11 @@ def main() -> None:
         values.append(_to_float(row[val_col], val_col, idx))
         if block_col:
             blocks.append(row[str(block_col)].strip())
+        if unit_col:
+            u_val = row[str(unit_col)].strip()
+            if not u_val:
+                _fail(f"empty value in unit_column {str(unit_col)!r} at row {idx}")
+            units.append(u_val)
 
     n_a = sum(1 for lbl in labels if lbl == group_a)
     n_b = sum(1 for lbl in labels if lbl == group_b)
@@ -1292,9 +1405,109 @@ def main() -> None:
             by_block[b].append(idx)
         block_indices = [by_block[k] for k in sorted(by_block.keys())]
 
+    permuted_by_unit = False
+    stratified_by_block = False
+    unit_permutation_mode: str | None = None
+    n_units: int | None = None
+    sorted_unit_groups: list[list[int]] = []
+    unit_base_labels: list[str] = []
+    unit_block_groups: list[list[int]] = []
+    if unit_col:
+        by_unit: dict[str, list[int]] = collections.defaultdict(list)
+        for idx, u in enumerate(units):
+            by_unit[u].append(idx)
+        n_units = len(by_unit)
+        if n_units < len(labels):
+            sorted_units = sorted(by_unit.keys())
+            sorted_unit_groups = [by_unit[u] for u in sorted_units]
+            if block_col:
+                spanning_units = [
+                    u for u, idxs in zip(sorted_units, sorted_unit_groups) if len({blocks[i] for i in idxs}) > 1
+                ]
+                if spanning_units:
+                    sample_units = ", ".join(spanning_units[:3])
+                    summary = (
+                        f"Inconclusive label permutation: incompatible unit/block design — "
+                        f"{len(spanning_units)} unit(s) in {str(unit_col)!r} span multiple blocks in "
+                        f"{str(block_col)!r} ({sample_units}), so unit-level permutation cannot preserve block stratification."
+                    )
+                    table_rows = [
+                        {"statistic": "observed_diff", "value": obs_diff},
+                        {"statistic": "spanning_unit_count", "value": len(spanning_units)},
+                    ]
+                    payload = {
+                        "verdict": "inconclusive",
+                        "summary": summary,
+                        "metrics": {
+                            "observed_diff": obs_diff,
+                            "alpha": alpha,
+                            "n_permutations": 0,
+                            "n_a": n_a,
+                            "n_b": n_b,
+                            "seed": seed,
+                            "spanning_unit_count": len(spanning_units),
+                        },
+                        "table": {
+                            "keyColumn": "statistic",
+                            "columns": ["statistic", "value"],
+                            "rows": table_rows,
+                        },
+                        "figurePath": "figure.svg",
+                        "details": {
+                            "stratified_by_block": False,
+                            "block_column": block_col,
+                            "permuted_by_unit": False,
+                            "unit_column": unit_col,
+                            "n_units": n_units,
+                            "unit_permutation_mode": None,
+                            "incompatible_unit_block": True,
+                            "spanning_units": spanning_units[:20],
+                        },
+                    }
+                    svg = _render_perm_svg([], obs_diff, None, "inconclusive")
+                    _write_outputs(pathlib.Path(args.out), payload, svg)
+                    return
+
+            permuted_by_unit = True
+            unit_has_single_label = all(len({labels[i] for i in idxs}) == 1 for idxs in sorted_unit_groups)
+            if unit_has_single_label:
+                unit_permutation_mode = "cluster"
+                unit_base_labels = [labels[idxs[0]] for idxs in sorted_unit_groups]
+                if block_col:
+                    by_ublock: dict[str, list[int]] = collections.defaultdict(list)
+                    for u_idx, idxs in enumerate(sorted_unit_groups):
+                        by_ublock[blocks[idxs[0]]].append(u_idx)
+                    unit_block_groups = [by_ublock[k] for k in sorted(by_ublock.keys())]
+                    stratified_by_block = True
+            else:
+                unit_permutation_mode = "within-unit"
+                # Every unit was verified strictly nested inside a single block when block_col is set.
+                stratified_by_block = bool(block_col)
+    if not permuted_by_unit and block_col:
+        stratified_by_block = True
+
     work_labels = list(labels)
     for _ in range(n_perm):
-        if block_col:
+        if permuted_by_unit and unit_permutation_mode == "cluster":
+            perm_unit_labels = list(unit_base_labels)
+            if unit_block_groups:
+                for u_idxs in unit_block_groups:
+                    sub = [unit_base_labels[u_i] for u_i in u_idxs]
+                    rng.shuffle(sub)
+                    for u_i, new_lbl in zip(u_idxs, sub):
+                        perm_unit_labels[u_i] = new_lbl
+            else:
+                rng.shuffle(perm_unit_labels)
+            for idxs, new_lbl in zip(sorted_unit_groups, perm_unit_labels):
+                for i in idxs:
+                    work_labels[i] = new_lbl
+        elif permuted_by_unit and unit_permutation_mode == "within-unit":
+            for idxs in sorted_unit_groups:
+                sub = [labels[i] for i in idxs]
+                rng.shuffle(sub)
+                for i, new_lbl in zip(idxs, sub):
+                    work_labels[i] = new_lbl
+        elif block_col:
             for idxs in block_indices:
                 sub = [labels[i] for i in idxs]
                 rng.shuffle(sub)
@@ -1348,8 +1561,12 @@ def main() -> None:
         },
         "figurePath": "figure.svg",
         "details": {
-            "stratified_by_block": bool(block_col),
+            "stratified_by_block": stratified_by_block,
             "block_column": block_col,
+            "permuted_by_unit": permuted_by_unit,
+            "unit_column": unit_col,
+            "n_units": n_units,
+            "unit_permutation_mode": unit_permutation_mode,
         },
     }
     svg = _render_perm_svg(perm_diffs, obs_diff, p_value, verdict)

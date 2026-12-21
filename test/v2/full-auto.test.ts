@@ -25,6 +25,7 @@ import {
 } from "../../src/v2/briefing.ts";
 import { evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
+import { setAllowWebSearch } from "../../src/v2/search-log.ts";
 import {
   consumeAllOtherSnapshots,
   createFullAutoSnapshot,
@@ -642,6 +643,7 @@ test("Full Auto runs end-to-end from raw CSV with zero human input: deterministi
       maxDurationMs: 60_000,
       maxRuns: 12,
       stopWhen: "separated",
+      crossProviderBreakIt: true,
     });
     const finalStatus = await autopilot.waitForCompletion("proj-fullauto");
 
@@ -1444,6 +1446,7 @@ test("F3 regressions (Astra M17, M18, Fable M4): mixed/data Full Auto runs searc
       sandboxMode: "workspace-only",
     });
     const m17Autopilot = new V2AutopilotController({ agentRunner: m17Runner });
+    await setAllowWebSearch(projADir, true);
     await m17Autopilot.start("proj-m17", projADir, {
       mode: "full-auto",
       scope: "all",
@@ -1552,6 +1555,7 @@ test("F3 regressions (Astra M17, M18, Fable M4): mixed/data Full Auto runs searc
       },
     });
 
+    await setAllowWebSearch(projBDir, true);
     await m18Autopilot.start("proj-m18", projBDir, {
       mode: "full-auto",
       scope: "all",
@@ -2096,6 +2100,757 @@ test("R3-B regressions: applyFullAutoPolicies accepts explanations listed before
       ],
     };
     assert.equal(classifyCompetingOutcome(evaluateProject(sciEliminatedProject)), "none-survived");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Full Auto defaults crossProviderBreakIt to false, honors mid-run Web OFF toggle, scopes to questionId, and prioritizes plannedTests", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-trackb-fullauto-"));
+  const cacheDir = path.join(root, "cache");
+  await mkdir(cacheDir, { recursive: true });
+
+  try {
+    const now = "2026-12-20T00:00:00.000Z";
+    const csvHash = createHash("sha256").update(MULTI_SITE_CSV).digest("hex");
+    const seedFreshDataCheck = async (projDir: string, checkId: string, summary: string): Promise<Check> => {
+      const scriptText = "# seeded test check\n";
+      const paramsText = JSON.stringify({ input_csv: "assay.csv" }, null, 2) + "\n";
+      const resultObj = { verdict: "supports" as const, summary, metrics: { mean_diff: 8.0 } };
+      const resultText = JSON.stringify(resultObj, null, 2) + "\n";
+      const checkDir = path.join(projDir, "checks", checkId);
+      await mkdir(path.join(checkDir, "out"), { recursive: true });
+      await writeFile(path.join(checkDir, "script.py"), scriptText, "utf8");
+      await writeFile(path.join(checkDir, "params.json"), paramsText, "utf8");
+      await writeFile(path.join(checkDir, "out", "result.json"), resultText, "utf8");
+      return {
+        id: checkId,
+        kind: "data",
+        title: `Primary check ${checkId}`,
+        role: "primary",
+        verdict: "supports",
+        summary,
+        dataUnit: {
+          unitKind: "global",
+          unitIds: ["S1", "S2"],
+          inputHashes: [csvHash],
+          derivedFromHashes: [],
+          cohortIds: [],
+          rowFingerprintCounts: {},
+        },
+        declaredInputs: ["assay.csv"],
+        scriptPath: `checks/${checkId}/script.py`,
+        paramsPath: `checks/${checkId}/params.json`,
+        outDir: `checks/${checkId}/out`,
+        result: resultObj,
+        lastRun: {
+          command: "python3",
+          args: ["script.py"],
+          pythonVersion: "3.12.0",
+          scriptHash: createHash("sha256").update(scriptText).digest("hex"),
+          paramsHash: createHash("sha256").update(paramsText).digest("hex"),
+          inputHashes: { "assay.csv": csvHash },
+          resultHash: createHash("sha256").update(resultText).digest("hex"),
+          exitCode: 0,
+          durationMs: 10,
+          ranAt: now,
+        },
+        authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+        createdAt: now,
+      };
+    };
+
+    // --- Part 1: Default crossProviderBreakIt is false (never silently switches to unselected provider) ---
+    const projDefaultProvider = path.join(root, "proj-default-provider");
+    await createProjectFolder(projDefaultProvider, {
+      id: "proj-default-provider",
+      title: "Default Break-It Provider",
+      question: "Does Compound X raise values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projDefaultProvider, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const chkMain1 = await seedFreshDataCheck(projDefaultProvider, "chk-main", "Supports effect.");
+    const base1 = await readProject(projDefaultProvider);
+    await writeProject(projDefaultProvider, {
+      ...base1,
+      checks: {
+        "chk-main": chkMain1,
+      },
+      claims: [
+        {
+          id: "claim-1",
+          text: "Compound X increases readout.",
+          evidence: [{ checkId: "chk-main", role: "primary" }],
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    let claudeCalls = 0;
+    let codexCalls = 0;
+    const claudeAgent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      claudeCalls += 1;
+      const staging = extractStagingDir(req);
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+    const codexAgent = createScriptedAgent("Codex", "gpt-5.4", async () => {
+      codexCalls += 1;
+      throw new Error("Codex must NOT be invoked when crossProviderBreakIt is omitted (defaults to false)");
+    });
+    const runner1 = new V2AgentRunner({
+      agentPrograms: [claudeAgent, codexAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const autopilot1 = new V2AutopilotController({ agentRunner: runner1 });
+    await autopilot1.start("proj-default-provider", projDefaultProvider, {
+      mode: "full-auto",
+      scope: "break-it",
+      maxDurationMs: 20_000,
+      maxRuns: 1,
+      stopWhen: "budget",
+    });
+    await autopilot1.waitForCompletion("proj-default-provider");
+    assert.ok(claudeCalls >= 1, "Expected selected provider (Claude) to handle Break-It by default");
+    assert.equal(codexCalls, 0, "Unselected provider (Codex) must NEVER run without explicit crossProviderBreakIt: true");
+
+    // --- Part 2: Mid-run Web toggle OFF immediately skips web search even when config.allowWebSearch: true ---
+    const projWebOff = path.join(root, "proj-web-off");
+    await createProjectFolder(projWebOff, {
+      id: "proj-web-off",
+      title: "Mid-Run Web Toggle Off",
+      question: "Does Compound Y generalize across cohorts?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projWebOff, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const chkObs2 = await seedFreshDataCheck(projWebOff, "chk-obs-1", "Observed increase.");
+    const base2 = await readProject(projWebOff);
+    await writeProject(projWebOff, {
+      ...base2,
+      checks: {
+        "chk-obs-1": chkObs2,
+      },
+      claims: [
+        {
+          id: "claim-obs",
+          text: "Compound Y increases readout.",
+          evidence: [{ checkId: "chk-obs-1", role: "primary" }],
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "hyp-needs-web",
+          text: "External cohort validates Compound Y.",
+          evidence: [],
+          needsData: "Needs independent external validation cohort CSV.",
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+    await setAllowWebSearch(projWebOff, true);
+
+    let sawWebSearchRun = false;
+    let firstLocalStepRan = false;
+    const webOffAgent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      const staging = extractStagingDir(req);
+      if (req.webAccess === true) {
+        sawWebSearchRun = true;
+        await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ fetch: [] }), "utf8");
+        return;
+      }
+      if (!firstLocalStepRan) {
+        firstLocalStepRan = true;
+        // User toggles Web OFF mid-run during the first local step!
+        await setAllowWebSearch(projWebOff, false);
+      }
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+    const runner2 = new V2AgentRunner({
+      agentPrograms: [webOffAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const autopilot2 = new V2AutopilotController({ agentRunner: runner2 });
+    await autopilot2.start("proj-web-off", projWebOff, {
+      mode: "full-auto",
+      scope: "all",
+      maxDurationMs: 20_000,
+      maxRuns: 6,
+      stopWhen: "budget",
+      allowWebSearch: true,
+    });
+    await autopilot2.waitForCompletion("proj-web-off");
+    assert.equal(firstLocalStepRan, true);
+    assert.equal(
+      sawWebSearchRun,
+      false,
+      "Full Auto must honor mid-run Web OFF toggle and skip searching even when config.allowWebSearch: true was passed at launch",
+    );
+
+    // --- Part 3: Scoping to questionId: "q-2" + prioritizing plannedTests ---
+    const projMultiQ = path.join(root, "proj-multi-q");
+    await createProjectFolder(projMultiQ, {
+      id: "proj-multi-q",
+      title: "Multi-Question Full Auto Scope & PlannedTests",
+      question: "Q1: Does treatment raise assay values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projMultiQ, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const chkQ1 = await seedFreshDataCheck(projMultiQ, "chk-q1", "Q1 effect.");
+    const base3 = await readProject(projMultiQ);
+    await writeProject(projMultiQ, {
+      ...base3,
+      questions: [
+        { id: "q-1", text: "Q1: Does treatment raise assay values?", createdAt: now, updatedAt: now },
+        { id: "q-2", text: "Q2: Does batch confound the treatment effect?", createdAt: now, updatedAt: now },
+      ],
+      checks: {
+        "chk-q1": chkQ1,
+      },
+      claims: [
+        {
+          id: "claim-q1-only",
+          text: "Q1 finding should be ignored when Full Auto targets q-2.",
+          evidence: [{ checkId: "chk-q1", role: "primary" }],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "hyp-q2-planned",
+          text: "Batch drives the apparent treatment increase.",
+          evidence: [],
+          questionIds: ["q-2"],
+          plannedTests: [{ id: "pt-q2-ctrl", text: "Check negative control within batch B1", role: "control" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const seenInstructions: string[] = [];
+    const q2Agent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      seenInstructions.push(req.instruction);
+      const staging = extractStagingDir(req);
+      const scriptsDir = path.join(staging, "scripts");
+      await mkdir(scriptsDir, { recursive: true });
+      if (req.instruction.includes("Check negative control within batch B1")) {
+        await writeFile(path.join(scriptsDir, "chk-q2-ctrl.py"), PASSING_AGENT_BREAKIT_SCRIPT, "utf8");
+        await writeFile(
+          path.join(staging, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-q2-ctrl",
+                kind: "data",
+                title: "Negative control within batch B1",
+                role: "control",
+                targetClaimIds: ["hyp-q2-planned"],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-q2-ctrl.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+    const runner3 = new V2AgentRunner({
+      agentPrograms: [q2Agent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const autopilot3 = new V2AutopilotController({ agentRunner: runner3 });
+    await autopilot3.start("proj-multi-q", projMultiQ, {
+      mode: "full-auto",
+      scope: "all",
+      questionId: "q-2",
+      maxDurationMs: 20_000,
+      maxRuns: 3,
+      stopWhen: "budget",
+    });
+    await autopilot3.waitForCompletion("proj-multi-q");
+
+    assert.ok(
+      seenInstructions.some((inst) => inst.includes("Check negative control within batch B1")),
+      "Full Auto with questionId: 'q-2' must prioritize pending plannedTests under q-2",
+    );
+    assert.ok(
+      !seenInstructions.some((inst) => inst.includes("stress-test") && inst.includes("claim-q1-only")),
+      "Full Auto scoped to q-2 must NOT launch Break-It stress-tests on q-1 claims",
+    );
+    const projQ2After = await readProject(projMultiQ);
+    const q1ClaimAfter = projQ2After.claims.find((c) => c.id === "claim-q1-only");
+    assert.equal(q1ClaimAfter?.evidence.length, 1, "Q1 claim must stay untouched when Full Auto is scoped to q-2");
+    const hypQ2After = projQ2After.claims.find((c) => c.id === "hyp-q2-planned");
+    assert.ok(hypQ2After);
+    assert.equal(hypQ2After.plannedTests, undefined, "Completed planned test should be checked off after verified check lands");
+    const ctrlLink = hypQ2After.evidence.find((e) => e.checkId.includes("chk-q2-ctrl"));
+    assert.ok(ctrlLink, "Expected planned test check to be attached to hyp-q2-planned");
+    assert.equal(ctrlLink.role, "control");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 2 Track R2-B: blank-question Full Auto intake succeeds without synthetic q-1 error and multi-question runs restrict existing claims to activeQuestionId", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r2b-fullauto-"));
+  const blankDir = path.join(root, "proj-blank");
+  const multiDir = path.join(root, "proj-multi");
+  const cacheDir = path.join(root, "cache");
+  try {
+    // 1. Astra #15: Blank-question Full Auto intake must omit questionId instead of passing synthetic "q-1".
+    await mkdir(path.join(blankDir, "sources"), { recursive: true });
+    await writeFile(path.join(blankDir, "sources", "cohort.csv"), MULTI_SITE_CSV, "utf8");
+    await createProjectFolder(blankDir, {
+      id: "proj-blank",
+      title: "Blank Question Project",
+      question: "",
+    });
+
+    let blankIntakeCalled = false;
+    const blankAgent = createScriptedAgent("BlankIntakeAgent", "blank-1", async (req) => {
+      blankIntakeCalled = true;
+      const stagingDir = extractStagingDir(req);
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          overviewSummary: "This dataset contains 12 multi-site assay measurements comparing treated and vehicle groups across three sites.",
+          suggestedQuestions: [
+            "Does treatment increase assay values consistently across all three sites?",
+            "Do batch differences explain variation in assay values?",
+            "Are site-level effects reversible across batches?",
+          ],
+          checks: [],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+    const blankRunner = new V2AgentRunner({
+      agentPrograms: [blankAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const blankAutopilot = new V2AutopilotController({ agentRunner: blankRunner });
+    await blankAutopilot.start("proj-blank", blankDir, {
+      mode: "full-auto",
+      scope: "all",
+      maxDurationMs: 20_000,
+      maxRuns: 2,
+      stopWhen: "budget",
+    });
+    const blankStatus = await blankAutopilot.waitForCompletion("proj-blank");
+    assert.equal(blankIntakeCalled, true, "Blank-question Full Auto must execute intake cleanly");
+    assert.ok(
+      !blankStatus.stopReason?.includes('Question "q-1" not found'),
+      `Blank-question Full Auto must not fail with unknown q-1 error (got ${String(blankStatus.stopReason)})`,
+    );
+    const blankAfter = await readProject(blankDir);
+    assert.equal(blankAfter.suggestedQuestions?.length, 3, "Blank-question intake should persist suggestedQuestions");
+    await blankRunner.close();
+
+    // 2. Astra #16: startPapersComparisonRun, startBreakItRun, startRivalsRun, and startLiteratureRun scope existing claims strictly to activeQuestionId.
+    await mkdir(path.join(multiDir, "sources"), { recursive: true });
+    await writeFile(path.join(multiDir, "sources", "notes.txt"), "Study A reports positive survival benefit in Q2.\n", "utf8");
+    await createProjectFolder(multiDir, {
+      id: "proj-multi",
+      title: "Multi Question Scope",
+      question: "Question 1 about toxicity?",
+      questions: [
+        { id: "q-1", text: "Question 1 about toxicity?", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" },
+        { id: "q-2", text: "Question 2 about survival?", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" },
+      ],
+      claims: [
+        {
+          id: "claim-q1",
+          text: "Toxicity rises in Q1.",
+          evidence: [],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "agent", agentProgram: "MultiAgent", model: "m-1" },
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: "claim-q2",
+          text: "Survival improves in Q2.",
+          evidence: [],
+          questionIds: ["q-2"],
+          authoredBy: { actor: "agent", agentProgram: "MultiAgent", model: "m-1" },
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+    });
+
+    const capturedPrompts: string[] = [];
+    let scopeRunIdx = 0;
+    const scopeAgent = createScriptedAgent("MultiScopeAgent", "m-1", async (req) => {
+      scopeRunIdx += 1;
+      capturedPrompts.push(req.instruction);
+      const stagingDir = extractStagingDir(req);
+      // Deliberately try to modify Q1 claim while scoped to Q2 (must be rejected) alongside a valid Q2 passage check.
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: `chk-q2-valid-${scopeRunIdx}`,
+              kind: "passage",
+              title: "Q2 passage",
+              role: "context",
+              targetClaimIds: ["claim-q2"],
+              verdict: "supports",
+              summary: "Notes support survival benefit.",
+              passage: {
+                sourceFile: "notes.txt",
+                page: 1,
+                quote: "positive survival benefit in Q2",
+              },
+            },
+          ],
+          changes: [
+            {
+              kind: "reword-claim",
+              claimId: "claim-q1",
+              proposedText: "Unauthorized Q1 edit from Q2 run.",
+              reason: "Should be blocked by active question scope",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+    const multiRunner = new V2AgentRunner({
+      agentPrograms: [scopeAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+
+    const papersLaunch = await multiRunner.startPapersComparisonRun("proj-multi", multiDir, { questionId: "q-2" });
+    const papersOutcome = await papersLaunch.done;
+    assert.ok(
+      papersOutcome.ingestion?.rejectedItems.some((item) => item.itemRef === "change:claim-q1"),
+      "startPapersComparisonRun(q-2) must reject edits to existing q-1 claims",
+    );
+    assert.ok(
+      !capturedPrompts[0]?.includes("claim-q1"),
+      "startPapersComparisonRun(q-2) prompt must exclude q-1 claims",
+    );
+
+    const litLaunch = await multiRunner.startLiteratureRun("proj-multi", multiDir, {
+      claimId: "claim-q2",
+      questionId: "q-2",
+    });
+    const litOutcome = await litLaunch.done;
+    assert.ok(
+      litOutcome.ingestion?.rejectedItems.some((item) => item.itemRef === "change:claim-q1"),
+      "startLiteratureRun(q-2) must reject edits to existing q-1 claims",
+    );
+
+    await assert.rejects(
+      () => multiRunner.startBreakItRun("proj-multi", multiDir, "claim-q1", undefined, { questionId: "q-2", parallel: false }),
+      /does not belong to question "q-2"/,
+    );
+    await assert.rejects(
+      () => multiRunner.startRivalsRun("proj-multi", multiDir, "claim-q1", undefined, { questionId: "q-2" }),
+      /does not belong to question "q-2"/,
+    );
+
+    await multiRunner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Round 3 Track R3-B: Q2 planned-test worker & Search Turn B strip/reject Q1 links via allowedExistingClaimIds", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r3b-q2scope-"));
+  const projDir = path.join(root, "proj-q2-guard");
+  const cacheDir = path.join(root, "cache");
+  const now = "2026-01-01T00:00:00.000Z";
+  try {
+    await createProjectFolder(projDir, {
+      id: "proj-q2-guard",
+      title: "Q2 Worker AllowedExistingClaimIds Guard",
+      question: "Q1: Does treatment raise assay values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projDir, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const csvHash = createHash("sha256").update(MULTI_SITE_CSV, "utf8").digest("hex");
+    const scriptText = "# seeded test check\n";
+    const paramsText = JSON.stringify({ input_csv: "assay.csv" }, null, 2) + "\n";
+    const resultObj = { verdict: "supports" as const, summary: "Q1 baseline check.", metrics: { mean_diff: 8.0 } };
+    const resultText = JSON.stringify(resultObj, null, 2) + "\n";
+    const checkDir = path.join(projDir, "checks", "chk-q1-seed");
+    await mkdir(path.join(checkDir, "out"), { recursive: true });
+    await writeFile(path.join(checkDir, "script.py"), scriptText, "utf8");
+    await writeFile(path.join(checkDir, "params.json"), paramsText, "utf8");
+    await writeFile(path.join(checkDir, "out", "result.json"), resultText, "utf8");
+    const chkQ1: Check = {
+      id: "chk-q1-seed",
+      kind: "data",
+      title: "Primary check chk-q1-seed",
+      role: "primary",
+      verdict: "supports",
+      summary: "Q1 baseline check.",
+      dataUnit: {
+        unitKind: "global",
+        unitIds: ["S1", "S2"],
+        inputHashes: [csvHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["assay.csv"],
+      scriptPath: "checks/chk-q1-seed/script.py",
+      paramsPath: "checks/chk-q1-seed/params.json",
+      outDir: "checks/chk-q1-seed/out",
+      result: resultObj,
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.12.0",
+        scriptHash: createHash("sha256").update(scriptText).digest("hex"),
+        paramsHash: createHash("sha256").update(paramsText).digest("hex"),
+        inputHashes: { "assay.csv": csvHash },
+        resultHash: createHash("sha256").update(resultText).digest("hex"),
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+      createdAt: now,
+    };
+    const base = await readProject(projDir);
+    await writeProject(projDir, {
+      ...base,
+      questions: [
+        { id: "q-1", text: "Q1: Does treatment raise assay values?", createdAt: now, updatedAt: now },
+        { id: "q-2", text: "Q2: Does batch confound the treatment effect?", createdAt: now, updatedAt: now },
+      ],
+      checks: {
+        "chk-q1-seed": chkQ1,
+      },
+      claims: [
+        {
+          id: "claim-q1-only",
+          text: "Q1 finding must remain untouched during Q2 runs.",
+          evidence: [{ checkId: "chk-q1-seed", role: "primary" }],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "hyp-q2-planned",
+          text: "Batch B1 drives the apparent treatment increase.",
+          evidence: [],
+          questionIds: ["q-2"],
+          plannedTests: [{ id: "pt-q2-ctrl", text: "Check negative control within batch B1", role: "control" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. Q2 planned-test worker emits targetLinks referencing BOTH hyp-q2-planned AND claim-q1-only,
+    //    plus a reword-claim targeting claim-q1-only. prepareTargetModeWorkerProposal must strip the Q1
+    //    link & change so the valid Q2 check lands cleanly while claim-q1-only stays completely untouched.
+    const q2LeakAgent = createScriptedAgent("Claude", "claude-sonnet-4-6", async (req) => {
+      const staging = extractStagingDir(req);
+      const scriptsDir = path.join(staging, "scripts");
+      await mkdir(scriptsDir, { recursive: true });
+      if (req.instruction.includes("Check negative control within batch B1")) {
+        await writeFile(path.join(scriptsDir, "chk-q2-dual.py"), PASSING_AGENT_BREAKIT_SCRIPT, "utf8");
+        await writeFile(
+          path.join(staging, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-q2-dual",
+                kind: "data",
+                title: "Negative control within batch B1",
+                role: "primary",
+                targetLinks: [
+                  { claimId: "hyp-q2-planned", role: "primary" },
+                  { claimId: "claim-q1-only", role: "primary" },
+                ],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-q2-dual.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [
+              {
+                kind: "reword-claim",
+                claimId: "claim-q1-only",
+                proposedText: "Unauthorized Q1 edit from Q2 planned-test worker.",
+                reason: "Should be stripped by Q2 allowedExistingClaimIds",
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      await writeFile(path.join(staging, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [q2LeakAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const autopilot = new V2AutopilotController({ agentRunner: runner });
+    await autopilot.start("proj-q2-guard", projDir, {
+      mode: "full-auto",
+      scope: "all",
+      questionId: "q-2",
+      maxDurationMs: 20_000,
+      maxRuns: 2,
+      stopWhen: "budget",
+    });
+    await autopilot.waitForCompletion("proj-q2-guard");
+
+    const afterPlanned = await readProject(projDir);
+    const q1AfterPlanned = afterPlanned.claims.find((c) => c.id === "claim-q1-only");
+    assert.ok(q1AfterPlanned);
+    assert.equal(q1AfterPlanned.evidence.length, 1, "Q1 claim must NOT receive check links from a Q2 planned-test worker");
+    assert.equal(q1AfterPlanned.text, "Q1 finding must remain untouched during Q2 runs.");
+    assert.equal(
+      afterPlanned.trackedChanges.some((ch) => ch.claimId === "claim-q1-only"),
+      false,
+      "Q1 claim must NOT receive tracked changes from a Q2 planned-test worker",
+    );
+    const q2AfterPlanned = afterPlanned.claims.find((c) => c.id === "hyp-q2-planned");
+    assert.ok(q2AfterPlanned);
+    const landedCtrl = q2AfterPlanned.evidence.find((e) => e.checkId.includes("chk-q2-dual"));
+    assert.ok(landedCtrl, "Valid Q2 planned-test check must still land after stripping Q1 link");
+    assert.equal(landedCtrl.role, "control");
+    assert.equal(q2AfterPlanned.plannedTests, undefined, "Completed Q2 planned test should be checked off");
+    await runner.close();
+
+    // 2. startSearchRun Turn B with questionId: "q-2" must reject links/edits targeting Q1 claims.
+    await setAllowWebSearch(projDir, true);
+    const fetchedCsvBytes = Buffer.from(`${MULTI_SITE_CSV}S13,SiteC,B2,treated,18.9\n`, "utf8");
+    const searchTurnBAgent = createScriptedAgent("SearchTurnBGuard", "m-1", async (req) => {
+      const staging = extractStagingDir(req);
+      const scriptsDir = path.join(staging, "scripts");
+      await mkdir(scriptsDir, { recursive: true });
+      if (req.webAccess === true) {
+        await writeFile(
+          path.join(staging, "proposal.json"),
+          JSON.stringify({
+            fetch: [
+              {
+                id: "cand-tbl",
+                kind: "table",
+                url: "https://example.org/batch_control.csv",
+                title: "Batch control table",
+                reason: "Verify batch control",
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      await writeFile(path.join(scriptsDir, "chk-q2-search-bad.py"), PASSING_AGENT_BREAKIT_SCRIPT, "utf8");
+      await writeFile(path.join(scriptsDir, "chk-q2-search-ok.py"), PASSING_AGENT_BREAKIT_SCRIPT, "utf8");
+      await writeFile(
+        path.join(staging, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-q2-search-ok",
+              kind: "data",
+              title: "Valid Q2 link from Q2 search Turn B",
+              role: "control",
+              targetClaimIds: ["hyp-q2-planned"],
+              declaredInputs: ["fetched/batch_control.csv"],
+              scriptFile: "scripts/chk-q2-search-ok.py",
+              params: { input_csv: "fetched/batch_control.csv" },
+            },
+            {
+              id: "chk-q2-search-bad",
+              kind: "data",
+              title: "Unauthorized Q1 link from Q2 search Turn B",
+              role: "control",
+              targetClaimIds: ["claim-q1-only"],
+              declaredInputs: ["fetched/batch_control.csv"],
+              scriptFile: "scripts/chk-q2-search-bad.py",
+              params: { input_csv: "fetched/batch_control.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "reword-claim",
+              claimId: "claim-q1-only",
+              proposedText: "Unauthorized Q1 edit from Q2 search Turn B.",
+              reason: "Should be rejected by Q2 allowedExistingClaimIds",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+    const searchRunner = new V2AgentRunner({
+      agentPrograms: [searchTurnBAgent],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const searchLaunch = await searchRunner.startSearchRun("proj-q2-guard", projDir, {
+      questionId: "q-2",
+      query: "batch control dataset",
+      kind: "data",
+      requirePersistedWebSearch: true,
+      downloadTableFn: async (url) => ({
+        ok: true,
+        finalUrl: url,
+        fileName: "batch_control.csv",
+        format: "csv",
+        bytes: fetchedCsvBytes,
+      }),
+    });
+    const searchOutcome = await searchLaunch.done;
+    assert.ok(
+      searchOutcome.ingestion?.rejectedItems.some((item) => item.itemRef === "check:chk-q2-search-bad"),
+      "Search Turn B scoped to q-2 must reject check links targeting q-1 claims",
+    );
+    assert.ok(
+      searchOutcome.ingestion?.rejectedItems.some((item) => item.itemRef === "change:claim-q1-only"),
+      "Search Turn B scoped to q-2 must reject edits targeting q-1 claims",
+    );
+    const afterSearch = await readProject(projDir);
+    const q1AfterSearch = afterSearch.claims.find((c) => c.id === "claim-q1-only");
+    assert.equal(q1AfterSearch?.evidence.length, 1, "Q1 claim must remain untouched after Q2 search Turn B");
+    await searchRunner.close();
   } finally {
     await rm(root, { recursive: true, force: true });
   }

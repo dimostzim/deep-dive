@@ -5,7 +5,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { constants } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +32,7 @@ import {
   createWorkerTaskPrompt,
   extractRejectedChangeNotes,
   scrubFocusNotesForWebSearch,
+  scrubQuestionForWebSearch,
   scrubTextForWebSearch,
   selectAdversarialProvider,
   type PdfPreviewSummary,
@@ -65,16 +66,21 @@ import {
   type NegativeControlParams,
   type SubgroupReversalParams,
 } from "./break-it.ts";
+import { planDeterministicBreakIts } from "./break-it-plan.ts";
 import { CheckAbortedError, PLOT_STYLE_FILE, publishStagedOutputDir } from "./check-runner.ts";
 import {
+  countCsvDataRowsStreaming,
   isTabularSourceFile,
+  MAX_CSV_PROFILE_FULL_BYTES,
   profileCsvBuffer,
   profileCsvFile,
+  profileCsvFileStreaming,
+  readCsvHeaderStreaming,
   validateCheckDesignAgainstCsv,
   type CsvProfile,
 } from "./csv-profile.ts";
 import { renderDraftMarkdown, sanitizeProgressMessage } from "./draft-renderer.ts";
-import { evaluateProject, predictionsOverlap } from "./evaluator.ts";
+import { effectiveVerdict, evaluateProject, predictionsOverlap } from "./evaluator.ts";
 import { parseValueRefs } from "./live-values.ts";
 import {
   isRateLimitError,
@@ -125,6 +131,7 @@ import {
   readProject,
   resolveSafeProjectPath,
   sanitizePlannedTests,
+  sha256Text,
   syncPrimaryQuestionMirrors,
   updateProjectMeta,
   validateCheck,
@@ -180,6 +187,7 @@ const SEARCH_BRIEF_FILE = "search-brief.json";
 const RUN_LOG_FILE = "run.log";
 const SOURCES_DIR = "sources";
 const CHECKS_DIR = "checks";
+const CLAIMS_FILE = "claims.json";
 const DRAFT_MD_FILE = "DRAFT.md";
 const CLOSE_STOP_TIMEOUT_MS = 10_000;
 const PDF_VERIFY_TIMEOUT_MS = 10_000;
@@ -360,6 +368,8 @@ export interface IngestAgentProposalOptions {
   deadlineMs?: number;
   /** When provided, rejects any proposed check link or tracked change targeting a claim outside this set. */
   authorizedClaimIds?: ReadonlySet<string>;
+  /** When provided, restricts links/edits on EXISTING claims to this set while still permitting new `add-claim` proposals. */
+  allowedExistingClaimIds?: ReadonlySet<string>;
   /** Hard cap on how many proposed data checks may execute during this ingestion. */
   maxCheckExecutions?: number;
   /** Shared atomic check-execution budget across concurrent parallel workers. */
@@ -380,6 +390,8 @@ export interface IngestAgentProposalResult {
   addedChangeIds: string[];
   executedCheckCount: number;
   rejectedItems: ProposalItemError[];
+  /** Local passage check IDs that failed verbatim verification and were downgraded to inconclusive. */
+  unverifiedPassageCheckIds?: string[];
   overviewSummary?: string;
   suggestedQuestions?: string[];
   answerSummary?: string;
@@ -417,6 +429,7 @@ export interface V2RunControlOptions {
   signal?: AbortSignal;
   deadlineMs?: number;
   authorizedClaimIds?: ReadonlySet<string>;
+  allowedExistingClaimIds?: ReadonlySet<string>;
   maxCheckExecutions?: number;
 }
 
@@ -445,6 +458,8 @@ export interface V2RunOutcome {
   keptFetchedFiles?: string[];
   searchSummary?: V2SearchRunSummary;
   directionBrief?: ProjectDirectionBrief;
+  /** True when pre-synthesis deterministic robustness already ran during this wave (so post-run hook should not run a second allowance). */
+  ranPreSynthesisRobustness?: boolean;
   error?: string;
 }
 
@@ -486,6 +501,7 @@ export interface StartLiteratureRunOptions extends V2RunControlOptions {
   claimId?: string;
   prompt?: string;
   choice?: AgentProgramChoice;
+  questionId?: string;
 }
 
 export interface StartReadNewSourcesRunOptions extends V2RunControlOptions {
@@ -495,6 +511,7 @@ export interface StartReadNewSourcesRunOptions extends V2RunControlOptions {
 
 export interface StartPapersComparisonRunOptions extends V2RunControlOptions {
   choice?: AgentProgramChoice;
+  questionId?: string;
 }
 
 export interface V2SearchSessionBudget extends FetchSessionBudget {}
@@ -502,6 +519,8 @@ export interface V2SearchSessionBudget extends FetchSessionBudget {}
 export interface StartSearchRunOptions extends V2RunControlOptions {
   query?: string;
   claimId?: string;
+  /** Active question ID when running in a multi-question project (defaults to Q1). */
+  questionId?: string;
   kind?: "papers" | "data" | "any";
   choice?: AgentProgramChoice;
   maxPapers?: number;
@@ -511,6 +530,8 @@ export interface StartSearchRunOptions extends V2RunControlOptions {
   sessionBudget?: V2SearchSessionBudget;
   /** When true, only runs Turn A discovery and persists recommendations without auto-downloading. */
   recommendOnly?: boolean;
+  /** When true, re-verifies persisted `allowWebSearch === true` before discovery, repair, and each download. */
+  requirePersistedWebSearch?: boolean;
   /** Permits loopback/private addresses; false by default, enabled only by local test fixtures. */
   allowPrivateAddresses?: boolean;
   /** Optional DNS lookup override for local SSRF tests without external DNS traffic. */
@@ -520,7 +541,13 @@ export interface StartSearchRunOptions extends V2RunControlOptions {
 }
 
 export interface StartBreakItRunOptions extends V2RunControlOptions {
-  /** When true (default when no explicit choice is passed), prefer a provider different from the claim author. */
+  /** Optional explicit provider choice (used if the positional `requestedChoice` argument is omitted). */
+  choice?: AgentProgramChoice;
+  /** Optional saved project fallback provider used when `requestedChoice` / `choice` is omitted or cross-provider fails. */
+  fallbackChoice?: AgentProgramChoice;
+  /** Active question ID when running in a multi-question project. */
+  questionId?: string;
+  /** When true, prefer a provider different from the claim author (defaults to false — uses the scientist's selected provider). */
   crossProvider?: boolean;
   /** When false, runs a single Break-It turn directly without stress-test orchestration. Defaults to true. */
   parallel?: boolean;
@@ -602,6 +629,26 @@ async function regenerateDraftMarkdown(projectDir: string, project: DraftProject
   const evaluated = evaluateProject(project, onDiskHashes, nowIso);
   const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
   await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
+  return evaluated;
+}
+
+/**
+ * Evaluates an already-committed project and refreshes derived `DRAFT.md` best-effort
+ * without letting a failed draft write roll back or corrupt committed evidence.
+ */
+async function regenerateDraftMarkdownBestEffort(
+  projectDir: string,
+  project: DraftProject,
+  nowIso?: string,
+): Promise<EvaluatedProject> {
+  const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+  const evaluated = evaluateProject(project, onDiskHashes, nowIso);
+  try {
+    const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
+    await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
+  } catch (err) {
+    console.warn("[v2/agent-runner] Failed to regenerate derived DRAFT.md after commit:", err);
+  }
   return evaluated;
 }
 
@@ -1041,20 +1088,259 @@ function resolveRunQuestionContext(
   };
 }
 
+const SEARCH_ATTEMPT_SANITIZED_VERSION = 2;
+
+function resolveAllowedExistingClaimIds(
+  project: DraftProject,
+  activeQuestionId: string,
+  requestedQuestionId: string | undefined,
+  callerAllowedExistingClaimIds: ReadonlySet<string> | undefined,
+): ReadonlySet<string> | undefined {
+  const questionScoped =
+    requestedQuestionId !== undefined
+      ? computeQuestionScopedExistingClaimIds(project, activeQuestionId)
+      : undefined;
+  if (callerAllowedExistingClaimIds === undefined) return questionScoped;
+  if (questionScoped === undefined) return callerAllowedExistingClaimIds;
+  const merged = new Set<string>();
+  for (const id of callerAllowedExistingClaimIds) {
+    if (questionScoped.has(id)) merged.add(id);
+  }
+  return merged;
+}
+
+function resolveTargetClaimQuestionScope(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  targetClaim: EvaluatedClaim | undefined,
+  requestedQuestionId: string | undefined,
+  callerAllowedExistingClaimIds: ReadonlySet<string> | undefined,
+): {
+  qCtx: ReturnType<typeof resolveRunQuestionContext>;
+  effectiveRequestedQuestionId: string | undefined;
+  allowedExistingClaimIds: ReadonlySet<string> | undefined;
+} {
+  const primaryQuestionId = getNormalizedProjectQuestions(project)[0]?.id ?? DEFAULT_QUESTION_ID;
+  const targetQuestionIds =
+    targetClaim !== undefined ? getClaimQuestionIds(targetClaim.claim, primaryQuestionId) : undefined;
+  const effectiveRequestedQuestionId = requestedQuestionId ?? targetQuestionIds?.[0];
+  const qCtx = resolveRunQuestionContext(project, evaluated, effectiveRequestedQuestionId);
+
+  let allowedExistingClaimIds: ReadonlySet<string> | undefined;
+  if (requestedQuestionId !== undefined) {
+    allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx.activeQuestionId,
+      requestedQuestionId,
+      callerAllowedExistingClaimIds,
+    );
+  } else if (targetQuestionIds !== undefined && targetQuestionIds.length > 0) {
+    const unionIds = new Set<string>();
+    for (const qId of targetQuestionIds) {
+      for (const id of computeQuestionScopedExistingClaimIds(project, qId)) {
+        unionIds.add(id);
+      }
+    }
+    if (callerAllowedExistingClaimIds !== undefined) {
+      const intersected = new Set<string>();
+      for (const id of callerAllowedExistingClaimIds) {
+        if (unionIds.has(id)) intersected.add(id);
+      }
+      allowedExistingClaimIds = intersected;
+    } else {
+      allowedExistingClaimIds = unionIds;
+    }
+  } else {
+    allowedExistingClaimIds = callerAllowedExistingClaimIds;
+  }
+
+  if (
+    targetClaim !== undefined &&
+    allowedExistingClaimIds !== undefined &&
+    !allowedExistingClaimIds.has(targetClaim.claim.id)
+  ) {
+    throw new Error(`Claim "${targetClaim.claim.id}" does not belong to question "${qCtx.activeQuestionId}"`);
+  }
+
+  return { qCtx, effectiveRequestedQuestionId, allowedExistingClaimIds };
+}
+
+function computeClaimSourceFingerprint(
+  evaluated: EvaluatedProject,
+  evalClaim: EvaluatedClaim,
+): string {
+  const linkedChecks = [...evalClaim.claim.evidence]
+    .map((ev) => {
+      const check = evaluated.project.checks[ev.checkId];
+      const freshness = Object.hasOwn(evaluated.checkFreshness, ev.checkId)
+        ? evaluated.checkFreshness[ev.checkId]
+        : undefined;
+      const sortedInputHashes = check?.lastRun?.inputHashes
+        ? Object.entries(check.lastRun.inputHashes).sort(([a], [b]) => a.localeCompare(b))
+        : [];
+      return {
+        checkId: ev.checkId,
+        role: ev.role,
+        direction: ev.direction ?? "",
+        predicts: ev.predicts ?? null,
+        verdict: check ? effectiveVerdict(check, ev) : "",
+        rawVerdict: check?.verdict ?? "",
+        isStale: freshness?.isStale === true,
+        staleReasons: freshness?.isStale === true ? [...freshness.reasons].sort() : [],
+        resultHash: check?.lastRun?.resultHash ?? "",
+        paramsHash: check?.lastRun?.paramsHash ?? "",
+        inputHashes: sortedInputHashes,
+        passageSourceHash: check?.passage?.sourceHash ?? "",
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.checkId.localeCompare(b.checkId) ||
+        a.role.localeCompare(b.role) ||
+        a.direction.localeCompare(b.direction),
+    );
+  const payload = JSON.stringify({
+    text: evalClaim.claim.text,
+    primaryStatus: evalClaim.primaryStatus,
+    retiredAt: evalClaim.claim.retiredAt ?? null,
+    linkedChecks,
+  });
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+function computeQuestionScopedExistingClaimIds(
+  project: DraftProject,
+  activeQuestionId: string,
+): ReadonlySet<string> {
+  const primaryQuestionId = getNormalizedProjectQuestions(project)[0]?.id ?? DEFAULT_QUESTION_ID;
+  const scopedIds = new Set<string>();
+  for (const claim of project.claims) {
+    if (claim.retiredAt !== undefined) continue;
+    if (getClaimQuestionIds(claim, primaryQuestionId).includes(activeQuestionId)) {
+      scopedIds.add(claim.id);
+    }
+  }
+  return scopedIds;
+}
+
+function filterProjectAndEvaluatedToQuestion(
+  project: DraftProject,
+  evaluated: EvaluatedProject,
+  activeQuestionId: string,
+  activeQuestionText: string,
+): { project: DraftProject; evaluated: EvaluatedProject } {
+  const primaryQuestionId = getNormalizedProjectQuestions(project)[0]?.id ?? DEFAULT_QUESTION_ID;
+  const scopedProject: DraftProject = {
+    ...project,
+    question: activeQuestionText,
+    claims: project.claims.filter((c) => getClaimQuestionIds(c, primaryQuestionId).includes(activeQuestionId)),
+  };
+  const scopedEvaluated: EvaluatedProject = {
+    ...evaluated,
+    project: scopedProject,
+    claims: evaluated.claims.filter((c) => getClaimQuestionIds(c.claim, primaryQuestionId).includes(activeQuestionId)),
+  };
+  return { project: scopedProject, evaluated: scopedEvaluated };
+}
+
+async function isCheckReferencedInClaimsOnDisk(projectDir: string, checkId: string): Promise<boolean> {
+  try {
+    const claimsPath = await resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE);
+    const raw = await readFile(claimsPath, "utf8");
+    const parsed = JSON.parse(raw) as {
+      claims?: Array<{ evidence?: Array<{ checkId?: unknown }> }>;
+      trackedChanges?: Array<{ proposedEvidence?: Array<{ checkId?: unknown }> }>;
+    };
+    if (Array.isArray(parsed.claims)) {
+      for (const claim of parsed.claims) {
+        if (Array.isArray(claim.evidence) && claim.evidence.some((e) => e?.checkId === checkId)) {
+          return true;
+        }
+      }
+    }
+    if (Array.isArray(parsed.trackedChanges)) {
+      for (const chg of parsed.trackedChanges) {
+        if (Array.isArray(chg.proposedEvidence) && chg.proposedEvidence.some((e) => e?.checkId === checkId)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    // Err on the side of preserving the check directory if claims.json cannot be read during error recovery.
+    return true;
+  }
+}
+
+interface PlannedTestSnapshot {
+  id: string;
+  text: string;
+  role: PlannedTestRole;
+}
+
 function didWorkerLandVerifiedCheckOnClaim(
   ingestion: IngestAgentProposalResult,
   targetClaimId: string,
+  expectedRole?: PlannedTestRole,
 ): boolean {
   if (ingestion.addedCheckIds.length === 0) return false;
   const addedCheckSet = new Set(ingestion.addedCheckIds);
+  const unverifiedPassageSet = new Set(ingestion.unverifiedPassageCheckIds ?? []);
   const targetClaim = ingestion.after.project.claims.find(
     (c) => c.id === targetClaimId && c.retiredAt === undefined,
   );
   if (!targetClaim) return false;
   return targetClaim.evidence.some((e) => {
     if (!addedCheckSet.has(e.checkId)) return false;
+    if (expectedRole !== undefined && e.role !== expectedRole) return false;
+    if (unverifiedPassageSet.has(e.checkId)) return false;
     const chk = ingestion.after.project.checks[e.checkId];
-    return chk !== undefined && chk.verdict !== "failed";
+    if (chk === undefined || chk.verdict === "failed" || chk.verdict === "stale") return false;
+    if (chk.kind === "passage") {
+      const passageVerified = (chk.passage as { verified?: boolean } | undefined)?.verified;
+      if (passageVerified === false) return false;
+      if (chk.summary.trim().endsWith("(unverified passage)")) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * Removes a completed planned test ONLY if the current on-disk `plannedTest` still matches
+ * the `{ id, text, role }` snapshot captured before the worker launched (protecting
+ * concurrent scientist edits to the planned test).
+ */
+async function removeCompletedPlannedTestIfUnchanged(
+  projectDir: string,
+  claimIdToUpdate: string,
+  snapshot: PlannedTestSnapshot,
+): Promise<void> {
+  await withProjectLock(projectDir, async () => {
+    const latest = await readProject(projectDir);
+    const idx = latest.claims.findIndex((c) => c.id === claimIdToUpdate && c.retiredAt === undefined);
+    if (idx === -1) return;
+    const target = latest.claims[idx]!;
+    if (!target.plannedTests || target.plannedTests.length === 0) return;
+    const current = target.plannedTests.find((pt) => pt.id === snapshot.id);
+    if (!current) return;
+    if (current.text.trim() !== snapshot.text.trim() || (current.role ?? "primary") !== snapshot.role) {
+      return;
+    }
+    const remaining = target.plannedTests.filter((pt) => pt.id !== snapshot.id);
+    const now = new Date().toISOString();
+    const { plannedTests: _old, ...rest } = target;
+    const nextClaim: Claim = {
+      ...rest,
+      ...(remaining.length > 0 ? { plannedTests: remaining } : {}),
+      updatedAt: now,
+    };
+    const nextProject: DraftProject = {
+      ...latest,
+      claims: latest.claims.map((c, i) => (i === idx ? nextClaim : c)),
+      updatedAt: now,
+    };
+    await writeProject(projectDir, nextProject);
+    await regenerateDraftMarkdownBestEffort(projectDir, nextProject, now);
   });
 }
 
@@ -1322,6 +1608,7 @@ async function prepareTargetModeWorkerProposal(
   stagingDir: string,
   targetClaimId: string,
   plannedRole: PlannedTestRole = "primary",
+  allowedExistingClaimIds?: ReadonlySet<string>,
 ): Promise<{ reportedNeedsData?: string }> {
   let proposalPath: string;
   try {
@@ -1368,6 +1655,12 @@ async function prepareTargetModeWorkerProposal(
         continue;
       }
 
+      if (kind !== "add-claim" && allowedExistingClaimIds !== undefined && claimId.length > 0 && !allowedExistingClaimIds.has(claimId)) {
+        // Strip edits targeting existing claims outside the active question scope.
+        modified = true;
+        continue;
+      }
+
       if (kind === "add-claim") {
         const explains =
           typeof rawChange.proposedExplainsClaimId === "string"
@@ -1394,13 +1687,26 @@ async function prepareTargetModeWorkerProposal(
     }
   }
 
+  const isDisallowedLinkTarget = (cid: string): boolean => {
+    if (droppedAddClaimIds.has(cid)) return true;
+    if (
+      allowedExistingClaimIds !== undefined &&
+      cid !== targetClaimId &&
+      !keptSideClaimIds.has(cid) &&
+      !allowedExistingClaimIds.has(cid)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   if (Array.isArray(parsed.checks)) {
     for (const rawCheck of parsed.checks) {
       if (!isPlainObject(rawCheck)) continue;
 
       if (Array.isArray(rawCheck.targetClaimIds)) {
         const filteredIds = rawCheck.targetClaimIds.filter(
-          (cid) => !(typeof cid === "string" && droppedAddClaimIds.has(cid.trim())),
+          (cid) => !(typeof cid === "string" && isDisallowedLinkTarget(cid.trim())),
         );
         if (filteredIds.length !== rawCheck.targetClaimIds.length) {
           rawCheck.targetClaimIds = filteredIds;
@@ -1413,7 +1719,7 @@ async function prepareTargetModeWorkerProposal(
             !(
               isPlainObject(link) &&
               typeof link.claimId === "string" &&
-              droppedAddClaimIds.has(link.claimId.trim())
+              isDisallowedLinkTarget(link.claimId.trim())
             ),
         );
         if (filteredLinks.length !== rawCheck.targetLinks.length) {
@@ -1441,7 +1747,57 @@ async function prepareTargetModeWorkerProposal(
       const linksTarget = existingIds.has(targetClaimId);
       const linksKeptSide = Array.from(existingIds).some((cid) => keptSideClaimIds.has(cid));
 
-      if (!linksTarget && !linksKeptSide) {
+      if (linksTarget) {
+        // Always enforce `plannedRole` on the link to `targetClaimId` (never let a planned
+        // `control` or `break-it` test slip through as `primary` even if the worker emitted a link).
+        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : plannedRole;
+        const nextLinks: Array<Record<string, unknown>> = [];
+        let linksChanged = false;
+        let sawTargetLink = false;
+
+        if (Array.isArray(rawCheck.targetLinks)) {
+          for (const link of rawCheck.targetLinks) {
+            if (!isPlainObject(link)) continue;
+            if (typeof link.claimId === "string" && link.claimId.trim() === targetClaimId) {
+              sawTargetLink = true;
+              if (link.role !== plannedRole) {
+                nextLinks.push({ ...link, claimId: targetClaimId, role: plannedRole });
+                linksChanged = true;
+              } else {
+                nextLinks.push(link);
+              }
+            } else {
+              nextLinks.push(link);
+            }
+          }
+        }
+        if (Array.isArray(rawCheck.targetClaimIds)) {
+          for (const cid of rawCheck.targetClaimIds) {
+            if (typeof cid !== "string" || cid.trim().length === 0) continue;
+            const trimmedCid = cid.trim();
+            if (trimmedCid === targetClaimId) {
+              if (!sawTargetLink) {
+                sawTargetLink = true;
+                nextLinks.push({ claimId: targetClaimId, role: plannedRole });
+                linksChanged = true;
+              }
+            } else if (!nextLinks.some((l) => typeof l.claimId === "string" && l.claimId.trim() === trimmedCid)) {
+              nextLinks.push({ claimId: trimmedCid, role: checkRole });
+              linksChanged = true;
+            }
+          }
+        }
+
+        if (linksChanged || rawCheck.targetClaimIds !== undefined) {
+          delete rawCheck.targetClaimIds;
+          rawCheck.targetLinks = nextLinks;
+          modified = true;
+        }
+        if (rawCheck.role !== plannedRole) {
+          rawCheck.role = plannedRole;
+          modified = true;
+        }
+      } else if (!linksKeptSide) {
         const nextLinks: Array<Record<string, unknown>> = [];
         const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : plannedRole;
         if (Array.isArray(rawCheck.targetLinks)) {
@@ -1458,7 +1814,7 @@ async function prepareTargetModeWorkerProposal(
         nextLinks.push({ claimId: targetClaimId, role: plannedRole });
         delete rawCheck.targetClaimIds;
         rawCheck.targetLinks = nextLinks;
-        if (rawCheck.role === "primary" && plannedRole !== "primary") {
+        if (rawCheck.role !== plannedRole) {
           rawCheck.role = plannedRole;
         }
         modified = true;
@@ -2111,10 +2467,79 @@ function summarizeCsvBuffer(buffer: Buffer, delimiter: "," | "\t" = ","): string
   return `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
 }
 
+const QUICK_INSPECT_HEAD_BYTES = 64 * 1024;
+const MAX_QUICK_HASH_BYTES = 64 * 1024 * 1024;
+const MAX_SOURCE_INSPECT_CACHE_ENTRIES = 2048;
+const MAX_CSV_PROFILE_CACHE_ENTRIES = 1024;
+const MAX_TEXT_PASSAGE_VERIFY_BYTES = 16 * 1024 * 1024;
+
+interface CachedQuickSourceEntry {
+  sizeBytes: number;
+  kind: V2SourceInfo["kind"];
+  sha256?: string;
+  summary: string;
+  columns?: string[];
+}
+
+const quickSourceInspectCache = new Map<string, CachedQuickSourceEntry>();
+const csvProfileCache = new Map<string, CsvProfile>();
+
+function putBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+async function readBoundedFileHead(fullPath: string, maxBytes: number): Promise<Buffer> {
+  if (maxBytes <= 0) return Buffer.alloc(0);
+  const handle = await open(fullPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let totalRead = 0;
+    while (totalRead < maxBytes) {
+      const { bytesRead } = await handle.read(buf, totalRead, maxBytes - totalRead, totalRead);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+    }
+    return totalRead === maxBytes ? buf : buf.subarray(0, totalRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function hashFileStreaming(fullPath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(fullPath);
+    stream.on("data", (chunk: Buffer | string) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+function formatByteSizeLabel(sizeBytes: number): string {
+  if (sizeBytes >= 1024 * 1024 * 1024) {
+    return `${(sizeBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+  if (sizeBytes >= 1024 * 1024) {
+    return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (sizeBytes >= 1024) {
+    return `${(sizeBytes / 1024).toFixed(1)} KB`;
+  }
+  return `${sizeBytes} B`;
+}
+
 /**
- * Inspects `sources/` inside `projectDir` quickly, returning metadata, SHA-256 hashes,
- * origin (`local` | `fetched`), `fetchedMeta`, and concise per-file summaries
+ * Inspects `sources/` inside `projectDir` quickly, returning metadata, SHA-256 hashes (for files
+ * up to 64 MiB), origin (`local` | `fetched`), `fetchedMeta`, and concise per-file summaries
  * (e.g. "CSV · 144 rows · 7 cols", "TSV · 42 rows · 5 cols", or "PDF").
+ * Caches per-file disk metadata by `(resolvedPath, mtimeMs, size)` and reads only a bounded 64 KiB
+ * head slice so huge/multi-GiB files never throw `ERR_FS_FILE_TOO_LARGE`.
  */
 export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceInfo[]> {
   const sourcesReal = await resolveValidatedSourcesDir(projectDir);
@@ -2139,42 +2564,118 @@ export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceI
 
   const results: V2SourceInfo[] = [];
   for (const { relPath: relName, fullPath } of collected) {
-    const [fileStat, buffer] = await Promise.all([stat(fullPath), readFile(fullPath)]);
-    const sha256 = createHash("sha256").update(buffer).digest("hex");
     const ext = path.extname(relName).toLowerCase();
     const kind: V2SourceInfo["kind"] =
       ext === ".pdf" ? "pdf" : ext === ".csv" ? "csv" : ext === ".tsv" ? "tsv" : "other";
-    let summary: string;
-    let columns: string[] | undefined;
-    if (isTabularSourceFile(relName)) {
-      const formatLabel = kind === "tsv" ? "TSV" : "CSV";
-      const delimiter: "," | "\t" = kind === "tsv" ? "\t" : ",";
-      try {
-        const profile = profileCsvBuffer(relName, buffer, delimiter);
-        columns = profile.columns.map((c) => c.name);
-        const colCount = profile.columns.length;
-        const rowCount = profile.rowCount;
-        summary = `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
-      } catch {
-        summary = summarizeCsvBuffer(buffer, delimiter);
-      }
-    } else if (kind === "pdf") {
-      summary = "PDF";
-    } else {
-      summary = ext.length > 1 ? ext.slice(1).toUpperCase() : "File";
-    }
     const fetchedMeta = fetchedByRelPath.get(relName);
     const origin: "local" | "fetched" = fetchedMeta !== undefined || isFetchedSourcePath(relName) ? "fetched" : "local";
-    results.push({
-      name: relName,
-      sizeBytes: fileStat.size,
-      kind,
-      sha256,
-      summary,
-      ...(columns !== undefined ? { columns } : {}),
-      origin,
-      ...(fetchedMeta !== undefined ? { fetchedMeta } : {}),
-    });
+
+    try {
+      const fileStat = await stat(fullPath);
+      const cacheKey = `${fullPath}\0${fileStat.mtimeMs}\0${fileStat.size}`;
+      let cached = quickSourceInspectCache.get(cacheKey);
+      if (cached === undefined) {
+        const isSmallFile = fileStat.size <= QUICK_INSPECT_HEAD_BYTES;
+        const readLimit = Math.min(fileStat.size, QUICK_INSPECT_HEAD_BYTES);
+        const headBuffer = await readBoundedFileHead(fullPath, readLimit);
+
+        let sha256: string | undefined;
+        if (isSmallFile) {
+          sha256 = createHash("sha256").update(headBuffer).digest("hex");
+        } else if (fileStat.size <= MAX_QUICK_HASH_BYTES) {
+          sha256 = await hashFileStreaming(fullPath);
+        }
+
+        let summary: string;
+        let columns: string[] | undefined;
+        if (isTabularSourceFile(relName)) {
+          const formatLabel = kind === "tsv" ? "TSV" : "CSV";
+          const delimiter: "," | "\t" = kind === "tsv" ? "\t" : ",";
+          if (isSmallFile) {
+            try {
+              const profile = profileCsvBuffer(relName, headBuffer, delimiter);
+              columns = profile.columns.map((c) => c.name);
+              const colCount = profile.columns.length;
+              const rowCount = profile.rowCount;
+              summary = `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
+            } catch {
+              try {
+                const parsedHeaders = await readCsvHeaderStreaming(fullPath, relName, delimiter);
+                columns = parsedHeaders.length > 0 ? parsedHeaders : undefined;
+              } catch {
+                columns = undefined;
+              }
+              summary = summarizeCsvBuffer(headBuffer, delimiter);
+            }
+          } else {
+            // Parse the header row and stream exact row counts independently so a quoted multiline
+            // field crossing the 64 KiB boundary in data rows never drops column names or row counts.
+            try {
+              const parsedHeaders = await readCsvHeaderStreaming(fullPath, relName, delimiter);
+              columns = parsedHeaders.length > 0 ? parsedHeaders : undefined;
+            } catch {
+              columns = undefined;
+            }
+            let rowCount: number | undefined;
+            if (fileStat.size <= MAX_QUICK_HASH_BYTES) {
+              try {
+                rowCount = await countCsvDataRowsStreaming(fullPath, delimiter);
+              } catch {
+                rowCount = undefined;
+              }
+            }
+            if (columns !== undefined && rowCount !== undefined) {
+              const colCount = columns.length;
+              summary = `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
+            } else if (columns !== undefined) {
+              const colCount = columns.length;
+              summary = `${formatLabel} · ${colCount} ${colCount === 1 ? "col" : "cols"} · ${formatByteSizeLabel(fileStat.size)}`;
+            } else if (rowCount !== undefined) {
+              summary = `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${formatByteSizeLabel(fileStat.size)}`;
+            } else {
+              summary = `${formatLabel} · ${formatByteSizeLabel(fileStat.size)}`;
+            }
+          }
+        } else if (kind === "pdf") {
+          summary = "PDF";
+        } else {
+          summary = ext.length > 1 ? ext.slice(1).toUpperCase() : "File";
+        }
+
+        cached = {
+          sizeBytes: fileStat.size,
+          kind,
+          ...(sha256 !== undefined ? { sha256 } : {}),
+          summary,
+          ...(columns !== undefined ? { columns } : {}),
+        };
+        putBoundedCacheEntry(quickSourceInspectCache, cacheKey, cached, MAX_SOURCE_INSPECT_CACHE_ENTRIES);
+      }
+
+      results.push({
+        name: relName,
+        sizeBytes: cached.sizeBytes,
+        kind: cached.kind,
+        ...(cached.sha256 !== undefined ? { sha256: cached.sha256 } : {}),
+        summary: cached.summary,
+        ...(cached.columns !== undefined ? { columns: [...cached.columns] } : {}),
+        origin,
+        ...(fetchedMeta !== undefined ? { fetchedMeta } : {}),
+      });
+    } catch (err) {
+      if (isErrnoWithCode(err, "ENOENT")) {
+        continue;
+      }
+      const fallbackLabel = kind === "pdf" ? "PDF" : ext.length > 1 ? ext.slice(1).toUpperCase() : "File";
+      results.push({
+        name: relName,
+        sizeBytes: 0,
+        kind,
+        summary: `${fallbackLabel} (unreadable)`,
+        origin,
+        ...(fetchedMeta !== undefined ? { fetchedMeta } : {}),
+      });
+    }
   }
 
   return results;
@@ -2193,9 +2694,21 @@ async function profileProjectCsvSources(sourcesRootDir: string): Promise<{
     if (!isTabularSourceFile(src.name)) continue;
     try {
       const fullPath = await verifySourceRegularFile(sourcesRootDir, src.name, `source table "${src.name}"`);
-      const profile = await profileCsvFile(fullPath, src.name);
-      profiles.push(profile);
-      byName.set(src.name, profile);
+      const fileStat = await stat(fullPath);
+      const cacheKey = `${fullPath}\0${fileStat.mtimeMs}\0${fileStat.size}`;
+      let profile = csvProfileCache.get(cacheKey);
+      if (profile === undefined) {
+        const delimiter: "," | "\t" = src.kind === "tsv" ? "\t" : ",";
+        if (fileStat.size <= MAX_CSV_PROFILE_FULL_BYTES) {
+          profile = await profileCsvFile(fullPath, src.name, delimiter);
+        } else {
+          profile = await profileCsvFileStreaming(fullPath, src.name, delimiter);
+        }
+        putBoundedCacheEntry(csvProfileCache, cacheKey, profile, MAX_CSV_PROFILE_CACHE_ENTRIES);
+      }
+      const resolvedProfile = profile.fileName === src.name ? profile : { ...profile, fileName: src.name };
+      profiles.push(resolvedProfile);
+      byName.set(src.name, resolvedProfile);
     } catch (err) {
       errorsByName.set(src.name, err instanceof Error ? err.message : String(err));
     }
@@ -2278,11 +2791,17 @@ const STARTS_WITH_SIGNED_DIGIT = /^[+\-\u00b1]?\d/;
 const ENDS_WITH_DIGIT = /\d$/;
 const NUMERIC_PREFIX_PATTERN = /(?:[\d.]|\d,|\d[eE][+-]?|[+\-\u00b1]\s*)$/;
 const NUMERIC_SUFFIX_PATTERN = /^(?:[\d.]|,\d|[eE][+-]?\d|\s*%)/;
+const STARTS_WITH_LETTER = /^\p{L}/u;
+const ENDS_WITH_LETTER = /\p{L}$/u;
+const WORD_CHAR_BEFORE_PATTERN = /[\p{L}\p{N}_]$/u;
+const WORD_CHAR_AFTER_PATTERN = /^[\p{L}\p{N}_]/u;
 
 export function includesWithNumericBoundaries(haystack: string, needle: string): boolean {
   if (needle.length === 0) return false;
   const checkStart = STARTS_WITH_SIGNED_DIGIT.test(needle);
   const checkEnd = ENDS_WITH_DIGIT.test(needle);
+  const checkAlphaStart = STARTS_WITH_LETTER.test(needle);
+  const checkAlphaEnd = ENDS_WITH_LETTER.test(needle);
 
   let fromIndex = 0;
   while (fromIndex <= haystack.length - needle.length) {
@@ -2292,8 +2811,12 @@ export function includesWithNumericBoundaries(haystack: string, needle: string):
     const prefix = idx > 0 ? haystack.slice(0, idx) : "";
     const suffix = idx + needle.length < haystack.length ? haystack.slice(idx + needle.length) : "";
 
-    const startOk = !checkStart || prefix.length === 0 || !NUMERIC_PREFIX_PATTERN.test(prefix);
-    const endOk = !checkEnd || suffix.length === 0 || !NUMERIC_SUFFIX_PATTERN.test(suffix);
+    const startOk =
+      (!checkStart || prefix.length === 0 || !NUMERIC_PREFIX_PATTERN.test(prefix)) &&
+      (!checkAlphaStart || prefix.length === 0 || !WORD_CHAR_BEFORE_PATTERN.test(prefix));
+    const endOk =
+      (!checkEnd || suffix.length === 0 || !NUMERIC_SUFFIX_PATTERN.test(suffix)) &&
+      (!checkAlphaEnd || suffix.length === 0 || !WORD_CHAR_AFTER_PATTERN.test(suffix));
 
     if (startOk && endOk) {
       return true;
@@ -2418,6 +2941,58 @@ async function verifyPdfPassage(
   }
 
   return { verified: false, reason: `quote not found on page ${page}` };
+}
+
+async function verifyTextPassage(
+  sourceFullPath: string,
+  quote: string,
+): Promise<{ verified: boolean; reason?: string }> {
+  let fileStat;
+  try {
+    fileStat = await stat(sourceFullPath);
+  } catch (err) {
+    return {
+      verified: false,
+      reason: `could not stat source file: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (fileStat.size > MAX_TEXT_PASSAGE_VERIFY_BYTES) {
+    return {
+      verified: false,
+      reason: `source file exceeds ${MAX_TEXT_PASSAGE_VERIFY_BYTES} byte limit for text passage verification`,
+    };
+  }
+
+  let rawBuffer: Buffer;
+  try {
+    rawBuffer = await readFile(sourceFullPath);
+  } catch (err) {
+    return {
+      verified: false,
+      reason: `could not read source file: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (rawBuffer.includes(0)) {
+    return { verified: false, reason: "source file appears to be binary rather than text" };
+  }
+
+  const fileText = rawBuffer.toString("utf8");
+  const normFile = normalizePassageText(fileText);
+  const normQuote = normalizePassageText(quote);
+  if (normQuote.length === 0) {
+    return { verified: false, reason: "passage quote is empty after normalization" };
+  }
+  if (includesWithNumericBoundaries(normFile, normQuote)) {
+    return { verified: true };
+  }
+
+  const wordFile = normalizePassageWords(fileText);
+  const wordQuote = normalizePassageWords(quote);
+  if (wordQuote.length >= 8 && includesWithNumericBoundaries(wordFile, wordQuote)) {
+    return { verified: true };
+  }
+
+  return { verified: false, reason: `quote not found in "${path.basename(sourceFullPath)}"` };
 }
 
 /**
@@ -2730,6 +3305,7 @@ interface ProposalValidationResult {
 
 interface ValidateProposalOptions {
   authorizedClaimIds?: ReadonlySet<string>;
+  allowedExistingClaimIds?: ReadonlySet<string>;
   allowPublishedValueDataChecks?: boolean;
   stagedFetchedSources?: ReadonlyMap<string, StagedFetchedSourceEntry>;
 }
@@ -2741,7 +3317,12 @@ async function validateProposalDocument(
   rawDoc: unknown,
   options: ValidateProposalOptions = {},
 ): Promise<ProposalValidationResult> {
-  const { authorizedClaimIds, allowPublishedValueDataChecks = false, stagedFetchedSources } = options;
+  const {
+    authorizedClaimIds,
+    allowedExistingClaimIds,
+    allowPublishedValueDataChecks = false,
+    stagedFetchedSources,
+  } = options;
   if (!isPlainObject(rawDoc)) {
     return {
       validChecks: [],
@@ -2910,6 +3491,9 @@ async function validateProposalDocument(
           if (authorizedClaimIds !== undefined && !authorizedClaimIds.has(claimId)) {
             throw new Error(`proposal.checks[${i}] targets claim "${claimId}" outside authorized scope`);
           }
+          if (isExisting && allowedExistingClaimIds !== undefined && !allowedExistingClaimIds.has(claimId)) {
+            throw new Error(`proposal.checks[${i}] targets existing claim "${claimId}" outside active question scope`);
+          }
           if (seenTargets.has(claimId)) {
             throw new Error(`proposal.checks[${i}] contains duplicate targetLinks claimId "${claimId}"`);
           }
@@ -2980,6 +3564,9 @@ async function validateProposalDocument(
           }
           if (authorizedClaimIds !== undefined && !authorizedClaimIds.has(claimId)) {
             throw new Error(`proposal.checks[${i}] targets claim "${claimId}" outside authorized scope`);
+          }
+          if (isExisting && allowedExistingClaimIds !== undefined && !allowedExistingClaimIds.has(claimId)) {
+            throw new Error(`proposal.checks[${i}] targets existing claim "${claimId}" outside active question scope`);
           }
           if (seenTargets.has(claimId)) {
             throw new Error(`proposal.checks[${i}] contains duplicate targetClaimId "${claimId}"`);
@@ -3221,6 +3808,9 @@ async function validateProposalDocument(
       if (authorizedClaimIds !== undefined && !authorizedClaimIds.has(claimId)) {
         throw new Error(`proposal.changes[${i}] targets claim "${claimId}" outside authorized scope`);
       }
+      if (kind !== "add-claim" && allowedExistingClaimIds !== undefined && !allowedExistingClaimIds.has(claimId)) {
+        throw new Error(`proposal.changes[${i}] targets existing claim "${claimId}" outside active question scope`);
+      }
       const reason = assertNonEmptyString(raw.reason, `proposal.changes[${i}].reason`);
       const id = raw.id !== undefined ? assertValidId(raw.id, `proposal.changes[${i}].id`) : undefined;
       if (id !== undefined && seenChangeIds.has(id)) {
@@ -3336,6 +3926,26 @@ async function validateProposalDocument(
       if (proposedMechanismColumn !== undefined && proposedNeedsData !== undefined && proposedNeedsData !== "") {
         throw new Error(
           `proposal.changes[${i}] ("${claimId}") cannot specify both proposedMechanismColumn and proposedNeedsData`,
+        );
+      }
+      if (
+        allowedExistingClaimIds !== undefined &&
+        proposedExplainsClaimId !== undefined &&
+        existingClaimsById.has(proposedExplainsClaimId) &&
+        !allowedExistingClaimIds.has(proposedExplainsClaimId)
+      ) {
+        throw new Error(
+          `proposal.changes[${i}] references explainsClaimId "${proposedExplainsClaimId}" outside active question scope`,
+        );
+      }
+      if (
+        allowedExistingClaimIds !== undefined &&
+        proposedRefinedFrom !== undefined &&
+        existingClaimsById.has(proposedRefinedFrom) &&
+        !allowedExistingClaimIds.has(proposedRefinedFrom)
+      ) {
+        throw new Error(
+          `proposal.changes[${i}] references refinedFrom "${proposedRefinedFrom}" outside active question scope`,
         );
       }
 
@@ -4022,6 +4632,9 @@ async function preflightValidateProposal(
       parsed,
       {
         ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+        ...(options.allowedExistingClaimIds !== undefined
+          ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+          : {}),
         ...(options.allowPublishedValueDataChecks !== undefined
           ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
           : {}),
@@ -4250,6 +4863,9 @@ export async function ingestAgentProposal(
     parsed,
     {
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+      ...(options.allowedExistingClaimIds !== undefined
+        ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+        : {}),
       ...(options.allowPublishedValueDataChecks !== undefined
         ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
         : {}),
@@ -4394,27 +5010,28 @@ export async function ingestAgentProposal(
         let verdict = spec.verdict;
         let summary = spec.summary;
         let verified = true;
-        if (spec.passage.sourceFile.toLowerCase().endsWith(".pdf")) {
-          const pdfFullPath = await verifySourceRegularFile(
-            sourcesRootDir,
-            spec.passage.sourceFile,
-            `passage("${spec.id}").sourceFile`,
-          );
-          const verification = await verifyPdfPassage(pdfFullPath, spec.passage.page, spec.passage.quote, {
-            ...(options.pdfToolsFolder !== undefined ? { pdfToolsFolder: options.pdfToolsFolder } : {}),
-            ...(options.signal !== undefined ? { signal: options.signal } : {}),
-          });
-          if (!verification.verified) {
-            if (isFetchedPassage) {
-              throw new Error(
-                `Unverified passage in fetched PDF "${spec.passage.sourceFile}" (page ${spec.passage.page}): ${verification.reason ?? "quote not found"}`,
-              );
-            }
-            verified = false;
-            verdict = "inconclusive";
-            if (!summary.endsWith(" (unverified passage)")) {
-              summary = `${summary} (unverified passage)`;
-            }
+        const sourceFullPath = await verifySourceRegularFile(
+          sourcesRootDir,
+          spec.passage.sourceFile,
+          `passage("${spec.id}").sourceFile`,
+        );
+        const isPdfPassage = spec.passage.sourceFile.toLowerCase().endsWith(".pdf");
+        const verification = isPdfPassage
+          ? await verifyPdfPassage(sourceFullPath, spec.passage.page, spec.passage.quote, {
+              ...(options.pdfToolsFolder !== undefined ? { pdfToolsFolder: options.pdfToolsFolder } : {}),
+              ...(options.signal !== undefined ? { signal: options.signal } : {}),
+            })
+          : await verifyTextPassage(sourceFullPath, spec.passage.quote);
+        if (!verification.verified) {
+          if (isFetchedPassage) {
+            throw new Error(
+              `Unverified passage in ${isPdfPassage ? "fetched PDF" : "fetched source"} "${spec.passage.sourceFile}" (page ${spec.passage.page}): ${verification.reason ?? "quote not found"}`,
+            );
+          }
+          verified = false;
+          verdict = "inconclusive";
+          if (!summary.endsWith(" (unverified passage)")) {
+            summary = `${summary} (unverified passage)`;
           }
         }
 
@@ -4663,6 +5280,7 @@ export async function ingestAgentProposal(
         `outDir(${item.spec.id})`,
       );
       let createdCheckDir = false;
+      let writeProjectStarted = false;
       try {
         await writeCheckFiles(projectDir, committedCheck, {
           script: execResult.scriptText,
@@ -4670,14 +5288,20 @@ export async function ingestAgentProposal(
         });
         createdCheckDir = true;
         await publishStagedOutputDir(outFull, execResult.outputFiles);
+        writeProjectStarted = true;
         await writeProject(projectDir, nextProject);
-        return await regenerateDraftMarkdown(projectDir, nextProject, now);
       } catch (err) {
         if (createdCheckDir) {
-          await rm(checkDirFull, { recursive: true, force: true }).catch(() => {});
+          const keepCommittedDir =
+            writeProjectStarted && (await isCheckReferencedInClaimsOnDisk(projectDir, item.spec.id));
+          if (!keepCommittedDir) {
+            await rm(checkDirFull, { recursive: true, force: true }).catch(() => {});
+          }
         }
         throw err;
       }
+      // Refresh derived DRAFT.md AFTER commit succeeds so a failed draft write never deletes committed evidence.
+      return await regenerateDraftMarkdownBestEffort(projectDir, nextProject, now);
     });
 
     executedCheckCount += 1;
@@ -4861,16 +5485,19 @@ export async function ingestAgentProposal(
         }
       }
       await writeProject(projectDir, nextProject);
-      return await regenerateDraftMarkdown(projectDir, nextProject, now);
+      return await regenerateDraftMarkdownBestEffort(projectDir, nextProject, now);
     });
   }
 
   if (after === undefined) {
     const latestProject = await readProject(projectDir);
-    after = await regenerateDraftMarkdown(projectDir, latestProject, now);
+    after = await regenerateDraftMarkdownBestEffort(projectDir, latestProject, now);
   }
 
   const keptFetchedFiles = Array.from(promotedByOriginalRelPath.values()).map((r) => r.relPath);
+  const unverifiedPassageCheckIds = preparedPassageSpecs
+    .filter((item) => !item.verified)
+    .map((item) => item.spec.id);
   const diff = computeBriefingDiff(before, after);
   return {
     before,
@@ -4880,6 +5507,7 @@ export async function ingestAgentProposal(
     addedChangeIds,
     executedCheckCount,
     rejectedItems,
+    ...(unverifiedPassageCheckIds.length > 0 ? { unverifiedPassageCheckIds } : {}),
     ...(effectiveOverviewSummary !== undefined ? { overviewSummary: effectiveOverviewSummary } : {}),
     ...(finalSuggestedQuestions !== undefined ? { suggestedQuestions: finalSuggestedQuestions } : {}),
     ...(persistedAnswerSummary !== undefined ? { answerSummary: persistedAnswerSummary } : {}),
@@ -5126,19 +5754,25 @@ export async function runDeterministicBreakIt(
       `outDir(${checkId})`,
     );
     let createdCheckDir = false;
+    let writeProjectStarted = false;
     try {
       await writeCheckFiles(projectDir, finalCheck, { script: execResult.scriptText, params });
       createdCheckDir = true;
       await publishStagedOutputDir(outFull, execResult.outputFiles);
+      writeProjectStarted = true;
       await writeProject(projectDir, nextProject);
-      const evaluated = await regenerateDraftMarkdown(projectDir, nextProject, now);
-      return { evaluated, check: finalCheck };
     } catch (err) {
       if (createdCheckDir) {
-        await rm(checkDirFull, { recursive: true, force: true }).catch(() => {});
+        const keepCommittedDir =
+          writeProjectStarted && (await isCheckReferencedInClaimsOnDisk(projectDir, checkId));
+        if (!keepCommittedDir) {
+          await rm(checkDirFull, { recursive: true, force: true }).catch(() => {});
+        }
       }
       throw err;
     }
+    const evaluated = await regenerateDraftMarkdownBestEffort(projectDir, nextProject, now);
+    return { evaluated, check: finalCheck };
   });
 
   const diff = computeBriefingDiff(before, after);
@@ -5552,9 +6186,10 @@ export class V2AgentRunner extends EventEmitter {
     requestedChoice?: AgentProgramChoice,
     options?: StartBreakItRunOptions,
   ): { program: AgentProgram; choice: AgentProgramChoice; note: string; isCrossProvider: boolean } {
-    const useCrossProvider = options?.crossProvider ?? (requestedChoice === undefined);
-    if (!useCrossProvider && requestedChoice !== undefined) {
-      const resolved = this.resolveProgramChoice(requestedChoice);
+    const effectiveRequestedChoice = requestedChoice ?? options?.choice ?? options?.fallbackChoice;
+    const useCrossProvider = options?.crossProvider === true;
+    if (!useCrossProvider) {
+      const resolved = this.resolveProgramChoice(effectiveRequestedChoice);
       const sameProvider =
         claimAuthor.agentProgram !== undefined &&
         claimAuthor.agentProgram.trim().toLowerCase() === resolved.program.name.toLowerCase();
@@ -5562,8 +6197,8 @@ export class V2AgentRunner extends EventEmitter {
         ...resolved,
         isCrossProvider: !sameProvider,
         note: sameProvider
-          ? `Explicitly selected ${resolved.program.name} (same provider as claim author).`
-          : `Explicitly selected ${resolved.program.name} for adversarial review.`,
+          ? `Selected ${resolved.program.name} (same provider as claim author).`
+          : `Selected ${resolved.program.name} for adversarial review.`,
       };
     }
 
@@ -5577,14 +6212,14 @@ export class V2AgentRunner extends EventEmitter {
     }
 
     const preserveRequestedModel =
-      requestedChoice !== undefined &&
-      requestedChoice.agentProgram.trim().toLowerCase() === matchedProgram.name.toLowerCase();
+      effectiveRequestedChoice !== undefined &&
+      effectiveRequestedChoice.agentProgram.trim().toLowerCase() === matchedProgram.name.toLowerCase();
 
     const model = preserveRequestedModel
-      ? requestedChoice.model.trim() || matchedProgram.defaultChoice.model
+      ? effectiveRequestedChoice.model.trim() || matchedProgram.defaultChoice.model
       : matchedProgram.defaultChoice.model;
     const effort = preserveRequestedModel
-      ? (requestedChoice.effort ?? matchedProgram.defaultChoice.effort)
+      ? (effectiveRequestedChoice.effort ?? matchedProgram.defaultChoice.effort)
       : matchedProgram.defaultChoice.effort;
 
     return {
@@ -6124,6 +6759,12 @@ export class V2AgentRunner extends EventEmitter {
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const isBlankQuestionIntake = sources.length > 0 && qCtx.activeQuestionText.length === 0;
+    const allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx.activeQuestionId,
+      options?.questionId,
+      options?.allowedExistingClaimIds,
+    );
 
     return this.launchRun({
       projectId,
@@ -6133,9 +6774,11 @@ export class V2AgentRunner extends EventEmitter {
       program,
       choice,
       webAccess: false,
+      requireFigure: requireFigureForRun,
       isBlankQuestionIntake,
       expectedQuestion: qCtx.activeQuestionText,
       ...(options?.questionId !== undefined ? { questionId: qCtx.activeQuestionId } : {}),
+      ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -6349,6 +6992,13 @@ export class V2AgentRunner extends EventEmitter {
       deadlineTimer.unref?.();
     }
 
+    const allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx.activeQuestionId,
+      options?.questionId,
+      options?.allowedExistingClaimIds,
+    );
+
     const runIngestOptionsBase = {
       pythonsFolder: this.pythonsFolder,
       uvPath: this.uvPath,
@@ -6361,6 +7011,7 @@ export class V2AgentRunner extends EventEmitter {
       questionId: qCtx.activeQuestionId,
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+      ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
     };
 
     const runSingleFallbackIntake = async (): Promise<V2RunOutcome> => {
@@ -6878,24 +7529,36 @@ export class V2AgentRunner extends EventEmitter {
         allAddedChangeIds.length >= 2 &&
         (options?.deadlineMs === undefined || Date.now() < options.deadlineMs);
 
+      let ranPreSynthesisRobustness = false;
       if (canRunSynthesis) {
-        report.progress = "Synthesizing findings across workers…";
-        this.emit("changed", projectId);
-        const synthResult = await this.runWaveSynthesisPass({
-          projectDir,
-          questionAtLaunch,
-          activeQuestionId: qCtx.activeQuestionId,
-          program,
-          choice,
-          workerSummaries,
-          createSubWorkspace,
-          liveAgentRuns,
-          isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
+        await this.runAutoRobustnessBeforeSynthesis(projectDir, allAddedCheckIds, allAddedChangeIds, {
+          signal: waveAbortController.signal,
+          ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+          onStart: () => {
+            report.progress = "Running automatic robustness checks…";
+            this.emit("changed", projectId);
+          },
         });
-        if (synthResult.answerSummary !== undefined) {
-          mergedAnswerSummary = synthResult.answerSummary;
+        ranPreSynthesisRobustness = true;
+        if (!tracked.stopped && !waveAbortController.signal.aborted) {
+          report.progress = "Synthesizing findings across workers…";
+          this.emit("changed", projectId);
+          const synthResult = await this.runWaveSynthesisPass({
+            projectDir,
+            questionAtLaunch,
+            activeQuestionId: qCtx.activeQuestionId,
+            program,
+            choice,
+            workerSummaries,
+            createSubWorkspace,
+            liveAgentRuns,
+            isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
+          });
+          if (synthResult.answerSummary !== undefined) {
+            mergedAnswerSummary = synthResult.answerSummary;
+          }
+          allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
-        allAddedChangeIds.push(...synthResult.addedChangeIds);
       }
 
       if (tracked.stopped || waveAbortController.signal.aborted) {
@@ -6906,6 +7569,7 @@ export class V2AgentRunner extends EventEmitter {
           model: choice.model,
           stopped: true,
           executedCheckCount: totalExecutedChecks,
+          ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
         };
       }
 
@@ -6933,6 +7597,7 @@ export class V2AgentRunner extends EventEmitter {
         stopped: false,
         ingestion: mergedIngestion,
         executedCheckCount: totalExecutedChecks,
+        ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
       };
     })().finally(async () => {
       if (deadlineTimer !== undefined) {
@@ -6982,7 +7647,6 @@ export class V2AgentRunner extends EventEmitter {
     const project = await readProject(projectDir);
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
-    const qCtx = resolveRunQuestionContext(project, evaluated, options.questionId);
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
       profileProjectCsvSources(projectDir),
@@ -7004,21 +7668,48 @@ export class V2AgentRunner extends EventEmitter {
       targetClaim = found;
     }
 
+    const { qCtx, effectiveRequestedQuestionId, allowedExistingClaimIds } = resolveTargetClaimQuestionScope(
+      project,
+      evaluated,
+      targetClaim,
+      options.questionId,
+      options.allowedExistingClaimIds,
+    );
+    const restrictExistingClaimsToActiveQuestion = effectiveRequestedQuestionId !== undefined && kind === "literature";
+    const scopedPromptTarget = restrictExistingClaimsToActiveQuestion
+      ? filterProjectAndEvaluatedToQuestion(project, evaluated, qCtx.activeQuestionId, qCtx.activeQuestionText)
+      : { project, evaluated };
+
     const promptContext = {
       csvProfiles,
       guidance,
       rejectedNotes,
       ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
-      ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
-      ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+      ...(qCtx.otherQuestions.length > 0 && !restrictExistingClaimsToActiveQuestion
+        ? { otherQuestions: qCtx.otherQuestions }
+        : {}),
+      ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0 && !restrictExistingClaimsToActiveQuestion
         ? { reusableChecks: qCtx.reusableChecks }
         : {}),
       ...(targetClaim !== undefined ? { targetClaim } : {}),
     };
     const taskPrompt =
       options.isHypothesis === true
-        ? createHypothesisPrompt(trimmedPrompt, project, evaluated, sources, promptContext)
-        : createAskPrompt(trimmedPrompt, kind, project, evaluated, sources, promptContext);
+        ? createHypothesisPrompt(
+            trimmedPrompt,
+            scopedPromptTarget.project,
+            scopedPromptTarget.evaluated,
+            sources,
+            promptContext,
+          )
+        : createAskPrompt(
+            trimmedPrompt,
+            kind,
+            scopedPromptTarget.project,
+            scopedPromptTarget.evaluated,
+            sources,
+            promptContext,
+          );
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
 
@@ -7031,8 +7722,10 @@ export class V2AgentRunner extends EventEmitter {
       program,
       choice,
       webAccess: false,
+      requireFigure: requireFigureForRun,
       expectedQuestion: qCtx.activeQuestionText,
       questionId: qCtx.activeQuestionId,
+      ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -7046,6 +7739,139 @@ export class V2AgentRunner extends EventEmitter {
           requireFigure: requireFigureForRun,
         }),
     });
+  }
+
+  /**
+   * Best-effort automatic deterministic robustness pass run BEFORE Answer synthesis so that
+   * synthesized Answers reflect final robustness statuses (`fragile` / `observed` / `contradicted`)
+   * rather than pre-robustness snapshots (`H7`). Deduplicates by `(scriptHash, paramsHash)` so
+   * post-run hooks never execute duplicate checks.
+   */
+  private async runAutoRobustnessBeforeSynthesis(
+    projectDir: string,
+    addedCheckIds: readonly string[],
+    addedChangeIds: readonly string[],
+    options: {
+      signal?: AbortSignal;
+      deadlineMs?: number;
+      onStart?: () => void;
+    } = {},
+  ): Promise<void> {
+    if (options.signal?.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+      return;
+    }
+    const project = await readProject(projectDir);
+    const addedCheckSet = new Set(addedCheckIds);
+    const addedChangeSet = new Set(addedChangeIds);
+    const touchedClaimIds = new Set<string>();
+    for (const chg of project.trackedChanges) {
+      if (addedChangeSet.has(chg.id) && (chg.kind === "add-claim" || chg.kind === "reword-claim")) {
+        touchedClaimIds.add(chg.claimId);
+      }
+    }
+    for (const claim of project.claims) {
+      if (claim.retiredAt !== undefined) continue;
+      if (claim.evidence.some((e) => addedCheckSet.has(e.checkId))) {
+        touchedClaimIds.add(claim.id);
+      }
+    }
+    if (touchedClaimIds.size === 0) return;
+
+    const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
+    const evaluated = evaluateProject(project, onDiskHashes);
+    const profileCache = new Map<string, CsvProfile | null>();
+    const MAX_AUTO_ROBUSTNESS_CHECKS = 6;
+    let executedCount = 0;
+    let notifiedStart = false;
+
+    for (const evalClaim of evaluated.claims) {
+      if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
+      if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
+      if (!touchedClaimIds.has(evalClaim.claim.id)) continue;
+      if (evalClaim.claim.retiredAt !== undefined || evalClaim.claim.needsData !== undefined) continue;
+      if (evalClaim.primaryStatus !== "observed" && evalClaim.primaryStatus !== "replicated") continue;
+
+      const seenChecks = new Set<string>();
+      for (const checkId of evalClaim.supportingCheckIds) {
+        if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
+        if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
+        if (seenChecks.has(checkId)) continue;
+        seenChecks.add(checkId);
+        const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
+        if (!check || check.kind !== "data" || check.design === undefined) continue;
+
+        const design = check.design;
+        let profile = profileCache.get(design.input_csv);
+        if (profile === undefined) {
+          try {
+            const safeRel = assertSafeRelativePath(design.input_csv, "design.input_csv");
+            const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, "design.input_csv");
+            profile = await profileCsvFile(fullPath, safeRel);
+          } catch {
+            profile = null;
+          }
+          profileCache.set(design.input_csv, profile);
+        }
+        if (profile === null) continue;
+
+        const plannedList = planDeterministicBreakIts(design, profile);
+        for (const planned of plannedList) {
+          if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
+          if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
+          let scriptHash: string;
+          let paramsHash: string;
+          try {
+            const built = buildValidatedDeterministicBreakItParams(planned.kind, planned.params, planned.sourceFile);
+            scriptHash = sha256Text(createBreakItScript(planned.kind));
+            paramsHash = sha256Text(`${JSON.stringify(built.params, null, 2)}\n`);
+          } catch {
+            continue;
+          }
+
+          const latestProject = await readProject(projectDir);
+          const latestClaim = latestProject.claims.find((c) => c.id === evalClaim.claim.id);
+          if (!latestClaim || latestClaim.retiredAt !== undefined) break;
+          const alreadyRan = latestClaim.evidence.some((link) => {
+            const linked = Object.hasOwn(latestProject.checks, link.checkId)
+              ? latestProject.checks[link.checkId]
+              : undefined;
+            return (
+              linked?.lastRun !== undefined &&
+              linked.lastRun.scriptHash === scriptHash &&
+              linked.lastRun.paramsHash === paramsHash
+            );
+          });
+          if (alreadyRan) continue;
+
+          if (!notifiedStart) {
+            notifiedStart = true;
+            options.onStart?.();
+          }
+
+          try {
+            await this.runDeterministicBreakIt(
+              projectDir,
+              evalClaim.claim.id,
+              {
+                mode: "deterministic",
+                deterministicKind: planned.kind,
+                sourceFile: planned.sourceFile,
+                params: planned.params,
+              },
+              {
+                actor: "agent",
+                ...(options.signal !== undefined ? { signal: options.signal } : {}),
+                ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+              },
+            );
+            executedCount += 1;
+          } catch (err) {
+            if (err instanceof CheckAbortedError || options.signal?.aborted) return;
+            // Best-effort automatic robustness: never abort synthesis if one deterministic test fails.
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -7076,7 +7902,19 @@ export class V2AgentRunner extends EventEmitter {
       const latestProject = await readProject(params.projectDir);
       const latestHashes = await readOnDiskCheckHashes(params.projectDir, latestProject);
       const latestEval = evaluateProject(latestProject, latestHashes);
+      const sourceClaimFingerprints = new Map<string, string>();
+      for (const evalClaim of latestEval.claims) {
+        if (evalClaim.claim.retiredAt !== undefined) continue;
+        sourceClaimFingerprints.set(
+          evalClaim.claim.id,
+          computeClaimSourceFingerprint(latestEval, evalClaim),
+        );
+      }
       const normalizedAtStart = getNormalizedProjectQuestions(latestProject);
+      const inputBasisByQuestion = new Map<string, string>();
+      for (const q of normalizedAtStart) {
+        inputBasisByQuestion.set(q.id, computeQuestionAnswerBasis(latestEval, q.id));
+      }
       const activeQuestionAtStart =
         (params.activeQuestionId !== undefined
           ? normalizedAtStart.find((q) => q.id === params.activeQuestionId)
@@ -7291,6 +8129,12 @@ export class V2AgentRunner extends EventEmitter {
           const currentActiveQ = currentQuestions.find((q) => q.id === activeQuestionId);
           const currentActiveText = (currentActiveQ?.text ?? current.question).trim();
           if (currentActiveText !== params.questionAtLaunch.trim()) return;
+          const preWriteHashes = await readOnDiskCheckHashes(params.projectDir, current);
+          const preWriteEval = evaluateProject(current, preWriteHashes);
+          const preWriteBasisByQuestion = new Map<string, string>();
+          for (const q of currentQuestions) {
+            preWriteBasisByQuestion.set(q.id, computeQuestionAnswerBasis(preWriteEval, q.id));
+          }
           const now = new Date().toISOString();
 
           let validQuestionSuggestion: QuestionSuggestion | undefined;
@@ -7326,16 +8170,29 @@ export class V2AgentRunner extends EventEmitter {
             model: params.choice.model,
           };
 
-          // Apply valid cross-question links onto live Findings (deduplicated).
+          // Apply valid cross-question links onto live Findings (deduplicated), rejecting any source
+          // Finding whose text, status, retirement, or linked checks changed concurrently during synthesis.
           const otherQuestionIdSet = new Set(
             currentQuestions.filter((q) => q.id !== activeQuestionId).map((q) => q.id),
           );
+          const preWriteEvalClaimById = new Map(preWriteEval.claims.map((c) => [c.claim.id, c]));
           const crossLinkedQuestionIds = new Set<string>();
+          const rejectedCrossLinkQuestionIds = new Set<string>();
           if (candidateCrossLinks.length > 0 && otherQuestionIdSet.size > 0) {
             const additionsByClaim = new Map<string, string[]>();
-            const liveClaimIdSet = new Set(updated.claims.filter((c) => c.retiredAt === undefined).map((c) => c.id));
             for (const link of candidateCrossLinks) {
-              if (!liveClaimIdSet.has(link.claimId) || !otherQuestionIdSet.has(link.questionId)) continue;
+              if (!otherQuestionIdSet.has(link.questionId)) continue;
+              const expectedFingerprint = sourceClaimFingerprints.get(link.claimId);
+              const liveEvalClaim = preWriteEvalClaimById.get(link.claimId);
+              if (
+                expectedFingerprint === undefined ||
+                liveEvalClaim === undefined ||
+                liveEvalClaim.claim.retiredAt !== undefined ||
+                computeClaimSourceFingerprint(preWriteEval, liveEvalClaim) !== expectedFingerprint
+              ) {
+                rejectedCrossLinkQuestionIds.add(link.questionId);
+                continue;
+              }
               const arr = additionsByClaim.get(link.claimId) ?? [];
               if (!arr.includes(link.questionId)) {
                 arr.push(link.questionId);
@@ -7481,15 +8338,25 @@ export class V2AgentRunner extends EventEmitter {
             };
           }
 
-          // Update answerSummary + answerBasis for the active Question and any other Question that gained a cross-linked Finding.
+          // Update answerSummary + answerBasis for the active Question and any other Question that gained a
+          // fresh cross-linked Finding without concurrent basis drift or rejected cross-links.
           const answersToUpdate = new Map<string, string>();
           if (validSummary !== undefined) {
             answersToUpdate.set(activeQuestionId, validSummary);
           }
           for (const [otherQId, otherSummary] of candidateOtherAnswers) {
-            if (crossLinkedQuestionIds.has(otherQId)) {
-              answersToUpdate.set(otherQId, otherSummary);
+            if (!crossLinkedQuestionIds.has(otherQId)) continue;
+            if (rejectedCrossLinkQuestionIds.has(otherQId)) continue;
+            const otherInputBasis = inputBasisByQuestion.get(otherQId);
+            const otherPreWriteBasis = preWriteBasisByQuestion.get(otherQId);
+            if (
+              otherInputBasis !== undefined &&
+              otherPreWriteBasis !== undefined &&
+              otherInputBasis !== otherPreWriteBasis
+            ) {
+              continue;
             }
+            answersToUpdate.set(otherQId, otherSummary);
           }
 
           if (answersToUpdate.size > 0) {
@@ -7500,10 +8367,14 @@ export class V2AgentRunner extends EventEmitter {
               const nextQuestions = baseQuestions.map((q) => {
                 const nextAns = answersToUpdate.get(q.id);
                 if (nextAns === undefined) return q;
+                const inputBasis = inputBasisByQuestion.get(q.id);
+                const preWriteBasis = preWriteBasisByQuestion.get(q.id);
+                const changedConcurrently =
+                  inputBasis !== undefined && preWriteBasis !== undefined && inputBasis !== preWriteBasis;
                 return {
                   ...q,
                   answerSummary: nextAns,
-                  answerBasis: computeQuestionAnswerBasis(postEval, q.id),
+                  answerBasis: changedConcurrently ? inputBasis : computeQuestionAnswerBasis(postEval, q.id),
                   updatedAt: now,
                 };
               });
@@ -7571,14 +8442,6 @@ export class V2AgentRunner extends EventEmitter {
 
     const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
     const beforeEval = evaluateProject(project, beforeHashes);
-    const qCtx = resolveRunQuestionContext(project, beforeEval, options.questionId);
-    const guidance = project.guidance ?? [];
-    const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
-    const { program, choice } = this.resolveProgramChoice(options.choice);
-    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
-    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
-    const sourcesSummaryText = `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}`;
-    const questionAtLaunch = qCtx.activeQuestionText;
 
     let targetClaim: EvaluatedClaim | undefined;
     if (options.claimId !== undefined) {
@@ -7592,6 +8455,21 @@ export class V2AgentRunner extends EventEmitter {
       }
       targetClaim = found;
     }
+
+    const { qCtx, effectiveRequestedQuestionId, allowedExistingClaimIds } = resolveTargetClaimQuestionScope(
+      project,
+      beforeEval,
+      targetClaim,
+      options.questionId,
+      options.allowedExistingClaimIds,
+    );
+    const guidance = project.guidance ?? [];
+    const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
+    const { program, choice } = this.resolveProgramChoice(options.choice);
+    const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
+    const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
+    const sourcesSummaryText = `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}`;
+    const questionAtLaunch = qCtx.activeQuestionText;
 
     const runId = generateValidId("orchestrate");
     const scratchParent = this.scratchRootFolder ?? tmpdir();
@@ -7618,21 +8496,24 @@ export class V2AgentRunner extends EventEmitter {
     };
 
     interface TargetedWorkstream extends V2WorkstreamSpec {
-      plannedTestId?: string;
+      plannedTestSnapshot?: PlannedTestSnapshot;
     }
 
     const existingPlannedTests = targetClaim?.claim.plannedTests ?? [];
     const directPlannedWorkstreams: TargetedWorkstream[] | undefined =
       targetClaim !== undefined && existingPlannedTests.length > 0
-        ? existingPlannedTests.map((pt, idx) => ({
-            id: isValidId(pt.id) ? pt.id : `plan-${idx + 1}`,
-            title: pt.text.slice(0, 80),
-            goal: pt.text,
-            kind: hasLocalDataSources ? ("mixed" as const) : ("papers" as const),
-            estimatedSpeed: idx === 0 ? ("fast" as const) : ("medium" as const),
-            role: pt.role ?? ("primary" as const),
-            plannedTestId: pt.id,
-          }))
+        ? existingPlannedTests.map((pt, idx) => {
+            const role: PlannedTestRole = pt.role ?? "primary";
+            return {
+              id: isValidId(pt.id) ? pt.id : `plan-${idx + 1}`,
+              title: pt.text.slice(0, 80),
+              goal: pt.text,
+              kind: hasLocalDataSources ? ("mixed" as const) : ("papers" as const),
+              estimatedSpeed: idx === 0 ? ("fast" as const) : ("medium" as const),
+              role,
+              plannedTestSnapshot: { id: pt.id, text: pt.text, role },
+            };
+          })
         : undefined;
 
     const report: V2ActiveRunReport = {
@@ -7770,31 +8651,10 @@ export class V2AgentRunner extends EventEmitter {
       }, remaining);
     }
 
-    const removeCompletedPlannedTest = async (claimIdToUpdate: string, plannedTestId: string): Promise<void> => {
-      await withProjectLock(projectDir, async () => {
-        const latest = await readProject(projectDir);
-        const idx = latest.claims.findIndex((c) => c.id === claimIdToUpdate && c.retiredAt === undefined);
-        if (idx === -1) return;
-        const target = latest.claims[idx]!;
-        if (!target.plannedTests || target.plannedTests.length === 0) return;
-        const remaining = target.plannedTests.filter((pt) => pt.id !== plannedTestId);
-        if (remaining.length === target.plannedTests.length) return;
-        const now = new Date().toISOString();
-        const { plannedTests: _old, ...rest } = target;
-        const nextClaim: Claim = {
-          ...rest,
-          ...(remaining.length > 0 ? { plannedTests: remaining } : {}),
-          updatedAt: now,
-        };
-        const nextProject: DraftProject = {
-          ...latest,
-          claims: latest.claims.map((c, i) => (i === idx ? nextClaim : c)),
-          updatedAt: now,
-        };
-        await writeProject(projectDir, nextProject);
-        await regenerateDraftMarkdown(projectDir, nextProject, now);
-      });
-    };
+    const removeCompletedPlannedTest = (
+      claimIdToUpdate: string,
+      snapshot: PlannedTestSnapshot,
+    ): Promise<void> => removeCompletedPlannedTestIfUnchanged(projectDir, claimIdToUpdate, snapshot);
 
     const runSingleWorker = async (): Promise<V2RunOutcome> => {
       const promptContext = {
@@ -7869,19 +8729,26 @@ export class V2AgentRunner extends EventEmitter {
       }
       const targetPrep =
         targetClaim !== undefined
-          ? await prepareTargetModeWorkerProposal(ws.stagingDir, targetClaim.claim.id, "primary")
+          ? await prepareTargetModeWorkerProposal(
+              ws.stagingDir,
+              targetClaim.claim.id,
+              "primary",
+              allowedExistingClaimIds,
+            )
           : {};
       const ingestion = await ingestAgentProposal(projectDir, runId, author, {
         stagingDir: ws.stagingDir,
         pythonsFolder: this.pythonsFolder,
         uvPath: this.uvPath,
         sandboxMode: this.sandboxMode,
+        requireFigure: requireFigureForRun,
         ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
         ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         signal: waveAbortController.signal,
         ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
         ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+        ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
         ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
         ...(options.allowPublishedValueDataChecks !== undefined
           ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
@@ -7963,19 +8830,26 @@ export class V2AgentRunner extends EventEmitter {
         if ((planResult.kind === "direct-proposal" || isDirectProposalObject) && plannerWs !== undefined) {
           const directTargetPrep =
             targetClaim !== undefined
-              ? await prepareTargetModeWorkerProposal(plannerWs.stagingDir, targetClaim.claim.id, "primary")
+              ? await prepareTargetModeWorkerProposal(
+                  plannerWs.stagingDir,
+                  targetClaim.claim.id,
+                  "primary",
+                  allowedExistingClaimIds,
+                )
               : {};
           const ingestion = await ingestAgentProposal(projectDir, runId, author, {
             stagingDir: plannerWs.stagingDir,
             pythonsFolder: this.pythonsFolder,
             uvPath: this.uvPath,
             sandboxMode: this.sandboxMode,
+            requireFigure: requireFigureForRun,
             ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
             ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
             ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
             signal: waveAbortController.signal,
             ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
             ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+            ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
             ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
             expectedQuestion: questionAtLaunch,
             questionId: qCtx.activeQuestionId,
@@ -8020,13 +8894,26 @@ export class V2AgentRunner extends EventEmitter {
             "plannedTests",
           );
           for (let i = 0; i < workstreams.length; i += 1) {
-            workstreams[i]!.plannedTestId = generatedPlannedTests[i]!.id;
-            workstreams[i]!.role = generatedPlannedTests[i]!.role ?? "primary";
+            const gen = generatedPlannedTests[i]!;
+            const genRole: PlannedTestRole = gen.role ?? "primary";
+            workstreams[i]!.plannedTestSnapshot = { id: gen.id, text: gen.text, role: genRole };
+            workstreams[i]!.role = genRole;
           }
+          let persistedPlannedTests = false;
           await withProjectLock(projectDir, async () => {
             const latest = await readProject(projectDir);
             const idx = latest.claims.findIndex((c) => c.id === targetClaim.claim.id && c.retiredAt === undefined);
             if (idx === -1) return;
+            const currentClaim = latest.claims[idx]!;
+            const latestPrimaryQId = getNormalizedProjectQuestions(latest)[0]?.id ?? DEFAULT_QUESTION_ID;
+            if (
+              effectiveRequestedQuestionId !== undefined &&
+              !getClaimQuestionIds(currentClaim, latestPrimaryQId).includes(qCtx.activeQuestionId)
+            ) {
+              return;
+            }
+            // Preserve planned tests concurrently added by the scientist while planning was in flight.
+            if ((currentClaim.plannedTests?.length ?? 0) > 0) return;
             const now = new Date().toISOString();
             const nextClaims = latest.claims.map((c, i) =>
               i === idx ? { ...c, plannedTests: generatedPlannedTests, updatedAt: now } : c,
@@ -8034,7 +8921,13 @@ export class V2AgentRunner extends EventEmitter {
             const nextProject: DraftProject = { ...latest, claims: nextClaims, updatedAt: now };
             await writeProject(projectDir, nextProject);
             await regenerateDraftMarkdown(projectDir, nextProject, now);
+            persistedPlannedTests = true;
           });
+          if (!persistedPlannedTests) {
+            for (const ws of workstreams) {
+              delete ws.plannedTestSnapshot;
+            }
+          }
         }
       }
 
@@ -8155,7 +9048,12 @@ export class V2AgentRunner extends EventEmitter {
             await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
             const targetPrep =
               targetClaim !== undefined
-                ? await prepareTargetModeWorkerProposal(workerWs.stagingDir, targetClaim.claim.id, plannedRole)
+                ? await prepareTargetModeWorkerProposal(
+                    workerWs.stagingDir,
+                    targetClaim.claim.id,
+                    plannedRole,
+                    allowedExistingClaimIds,
+                  )
                 : {};
 
             updateWorkerState(ws.id, { progress: "Validating and running checks…" });
@@ -8164,12 +9062,14 @@ export class V2AgentRunner extends EventEmitter {
               pythonsFolder: this.pythonsFolder,
               uvPath: this.uvPath,
               sandboxMode: this.sandboxMode,
+              requireFigure: ws.kind === "papers" ? false : requireFigureForRun,
               ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
               ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
               ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
               signal: waveAbortController.signal,
               ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+              ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
               sharedCheckBudget,
               expectedQuestion: questionAtLaunch,
               questionId: qCtx.activeQuestionId,
@@ -8186,10 +9086,10 @@ export class V2AgentRunner extends EventEmitter {
 
             if (
               targetClaim !== undefined &&
-              ws.plannedTestId !== undefined &&
-              didWorkerLandVerifiedCheckOnClaim(ingestion, targetClaim.claim.id)
+              ws.plannedTestSnapshot !== undefined &&
+              didWorkerLandVerifiedCheckOnClaim(ingestion, targetClaim.claim.id, ws.plannedTestSnapshot.role)
             ) {
-              await removeCompletedPlannedTest(targetClaim.claim.id, ws.plannedTestId);
+              await removeCompletedPlannedTest(targetClaim.claim.id, ws.plannedTestSnapshot);
             }
 
             if (!tracked.stopped && !waveAbortController.signal.aborted) {
@@ -8265,29 +9165,41 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
-      // Stage 3: Final synthesis turn after parallel Ask/Test workers finish.
+      // Stage 3: Final synthesis turn after parallel Ask/Test workers (and any automatic robustness checks) finish.
       let synthesizedAnswerSummary: string | undefined;
+      let ranPreSynthesisRobustness = false;
       if (
         !tracked.stopped &&
         !waveAbortController.signal.aborted &&
         (options.deadlineMs === undefined || Date.now() < options.deadlineMs)
       ) {
-        report.progress = "Synthesizing results…";
-        this.emit("changed", projectId);
-        const synthResult = await this.runWaveSynthesisPass({
-          projectDir,
-          questionAtLaunch,
-          activeQuestionId: qCtx.activeQuestionId,
-          program,
-          choice,
-          workerSummaries,
-          createSubWorkspace,
-          liveAgentRuns,
-          isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
-          ...(targetClaim !== undefined ? { targetClaimId: targetClaim.claim.id } : {}),
+        await this.runAutoRobustnessBeforeSynthesis(projectDir, allAddedCheckIds, allAddedChangeIds, {
+          signal: waveAbortController.signal,
+          ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+          onStart: () => {
+            report.progress = "Running automatic robustness checks…";
+            this.emit("changed", projectId);
+          },
         });
-        synthesizedAnswerSummary = synthResult.answerSummary;
-        allAddedChangeIds.push(...synthResult.addedChangeIds);
+        ranPreSynthesisRobustness = true;
+        if (!tracked.stopped && !waveAbortController.signal.aborted) {
+          report.progress = "Synthesizing results…";
+          this.emit("changed", projectId);
+          const synthResult = await this.runWaveSynthesisPass({
+            projectDir,
+            questionAtLaunch,
+            activeQuestionId: qCtx.activeQuestionId,
+            program,
+            choice,
+            workerSummaries,
+            createSubWorkspace,
+            liveAgentRuns,
+            isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
+            ...(targetClaim !== undefined ? { targetClaimId: targetClaim.claim.id } : {}),
+          });
+          synthesizedAnswerSummary = synthResult.answerSummary;
+          allAddedChangeIds.push(...synthResult.addedChangeIds);
+        }
       }
 
       const finalProject = await readProject(projectDir);
@@ -8303,6 +9215,7 @@ export class V2AgentRunner extends EventEmitter {
         model: choice.model,
         stopped: tracked.stopped || waveAbortController.signal.aborted,
         executedCheckCount: totalExecutedChecks,
+        ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
         ingestion: {
           before: beforeEval,
           after: finalEval,
@@ -8373,6 +9286,12 @@ export class V2AgentRunner extends EventEmitter {
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const sourceNames = sources.map((s) => s.name);
     const sourcesSummaryText = `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}`;
+    const allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx.activeQuestionId,
+      options.questionId,
+      options.allowedExistingClaimIds,
+    );
 
     const targetClaims: EvaluatedClaim[] = [];
     const seen = new Set<string>();
@@ -8392,7 +9311,7 @@ export class V2AgentRunner extends EventEmitter {
     interface ParallelNextTestWorkItem {
       workerId: string;
       claim: EvaluatedClaim;
-      plannedTestId?: string;
+      plannedTestSnapshot?: PlannedTestSnapshot;
       role: PlannedTestRole;
       ws: V2WorkstreamSpec;
     }
@@ -8409,7 +9328,7 @@ export class V2AgentRunner extends EventEmitter {
           workItems.push({
             workerId,
             claim: target,
-            plannedTestId: pt.id,
+            plannedTestSnapshot: { id: pt.id, text: pt.text, role },
             role,
             ws: {
               id: workerId,
@@ -8599,7 +9518,12 @@ export class V2AgentRunner extends EventEmitter {
             }
 
             await deduplicateWorkerStagedProposal(stagingDir, wid, reservedCheckIds, reservedClaimIds);
-            const targetPrep = await prepareTargetModeWorkerProposal(stagingDir, cid, item.role);
+            const targetPrep = await prepareTargetModeWorkerProposal(
+              stagingDir,
+              cid,
+              item.role,
+              allowedExistingClaimIds,
+            );
 
             updateWorkerState(wid, { progress: "Validating check…" });
             const ingestion = await ingestAgentProposal(projectDir, subRunId, author, {
@@ -8607,12 +9531,14 @@ export class V2AgentRunner extends EventEmitter {
               pythonsFolder: this.pythonsFolder,
               uvPath: this.uvPath,
               sandboxMode: this.sandboxMode,
+              requireFigure: item.ws.kind === "papers" ? false : requireFigureForRun,
               ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
               ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
               ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
               signal: waveAbortController.signal,
               ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+              ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
               sharedCheckBudget,
               expectedQuestion: qCtx.activeQuestionText,
               questionId: qCtx.activeQuestionId,
@@ -8622,31 +9548,13 @@ export class V2AgentRunner extends EventEmitter {
               await persistTargetNeedsDataIfUnverified(projectDir, cid, targetPrep.reportedNeedsData, ingestion);
             }
 
-            // Only remove THIS specific planned test when THIS worker landed a verified check linked to `cid`.
-            if (item.plannedTestId !== undefined && didWorkerLandVerifiedCheckOnClaim(ingestion, cid)) {
-              await withProjectLock(projectDir, async () => {
-                const latest = await readProject(projectDir);
-                const cIdx = latest.claims.findIndex((c) => c.id === cid && c.retiredAt === undefined);
-                if (cIdx === -1) return;
-                const currentClaim = latest.claims[cIdx]!;
-                if (!currentClaim.plannedTests || currentClaim.plannedTests.length === 0) return;
-                const remaining = currentClaim.plannedTests.filter((pt) => pt.id !== item.plannedTestId);
-                if (remaining.length === currentClaim.plannedTests.length) return;
-                const now = new Date().toISOString();
-                const { plannedTests: _cleared, ...rest } = currentClaim;
-                const nextClaim: Claim = {
-                  ...rest,
-                  ...(remaining.length > 0 ? { plannedTests: remaining } : {}),
-                  updatedAt: now,
-                };
-                const nextProject: DraftProject = {
-                  ...latest,
-                  claims: latest.claims.map((c, i) => (i === cIdx ? nextClaim : c)),
-                  updatedAt: now,
-                };
-                await writeProject(projectDir, nextProject);
-                await regenerateDraftMarkdown(projectDir, nextProject, now);
-              });
+            // Only remove THIS specific planned test when THIS worker landed a verified check linked to `cid`
+            // with the expected role AND the on-disk planned test text/role has not been edited concurrently.
+            if (
+              item.plannedTestSnapshot !== undefined &&
+              didWorkerLandVerifiedCheckOnClaim(ingestion, cid, item.plannedTestSnapshot.role)
+            ) {
+              await removeCompletedPlannedTestIfUnchanged(projectDir, cid, item.plannedTestSnapshot);
             }
 
             if (!tracked.stopped && !waveAbortController.signal.aborted) {
@@ -8779,10 +9687,14 @@ export class V2AgentRunner extends EventEmitter {
     return this.startAskRun(projectId, projectDir, options.prompt ?? defaultPrompt, {
       ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
       kind: "literature",
+      ...(options.questionId !== undefined ? { questionId: options.questionId } : {}),
       ...(options.choice !== undefined ? { choice: options.choice } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+      ...(options.allowedExistingClaimIds !== undefined
+        ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+        : {}),
       ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
     });
   }
@@ -8837,10 +9749,14 @@ export class V2AgentRunner extends EventEmitter {
         program,
         choice,
         webAccess: false,
+        requireFigure: requireFigureForRun,
         expectedQuestion: project.question,
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
         ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
         ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+        ...(options.allowedExistingClaimIds !== undefined
+          ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+          : {}),
         ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
         buildPrompt: (stagingRelDir) =>
           buildStagingProtocolInstructions(stagingRelDir, taskPrompt, undefined, {
@@ -9025,6 +9941,9 @@ export class V2AgentRunner extends EventEmitter {
               signal: waveAbortController.signal,
               ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+              ...(options.allowedExistingClaimIds !== undefined
+                ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+                : {}),
               sharedCheckBudget,
               expectedQuestion: project.question,
             });
@@ -9100,25 +10019,37 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       let synthesizedAnswerSummary: string | undefined;
+      let ranPreSynthesisRobustness = false;
       if (
         !tracked.stopped &&
         !waveAbortController.signal.aborted &&
         (options.deadlineMs === undefined || Date.now() < options.deadlineMs)
       ) {
-        report.progress = "Synthesizing updates across new sources…";
-        this.emit("changed", projectId);
-        const synthResult = await this.runWaveSynthesisPass({
-          projectDir,
-          questionAtLaunch,
-          program,
-          choice,
-          workerSummaries,
-          createSubWorkspace,
-          liveAgentRuns,
-          isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
+        await this.runAutoRobustnessBeforeSynthesis(projectDir, allAddedCheckIds, allAddedChangeIds, {
+          signal: waveAbortController.signal,
+          ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+          onStart: () => {
+            report.progress = "Running automatic robustness checks…";
+            this.emit("changed", projectId);
+          },
         });
-        synthesizedAnswerSummary = synthResult.answerSummary;
-        allAddedChangeIds.push(...synthResult.addedChangeIds);
+        ranPreSynthesisRobustness = true;
+        if (!tracked.stopped && !waveAbortController.signal.aborted) {
+          report.progress = "Synthesizing updates across new sources…";
+          this.emit("changed", projectId);
+          const synthResult = await this.runWaveSynthesisPass({
+            projectDir,
+            questionAtLaunch,
+            program,
+            choice,
+            workerSummaries,
+            createSubWorkspace,
+            liveAgentRuns,
+            isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
+          });
+          synthesizedAnswerSummary = synthResult.answerSummary;
+          allAddedChangeIds.push(...synthResult.addedChangeIds);
+        }
       }
 
       const finalProject = await readProject(projectDir);
@@ -9133,6 +10064,7 @@ export class V2AgentRunner extends EventEmitter {
         model: choice.model,
         stopped: tracked.stopped || waveAbortController.signal.aborted,
         executedCheckCount: totalExecutedChecks,
+        ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
         ingestion: {
           before: evaluated,
           after: finalEval,
@@ -9181,14 +10113,26 @@ export class V2AgentRunner extends EventEmitter {
     const project = await readProject(projectDir);
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
+    const qCtx = resolveRunQuestionContext(project, evaluated, options.questionId);
     const sources = await inspectSourcesQuick(projectDir);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
+    const allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx.activeQuestionId,
+      options.questionId,
+      options.allowedExistingClaimIds,
+    );
+    const scopedPrompt =
+      options.questionId !== undefined
+        ? filterProjectAndEvaluatedToQuestion(project, evaluated, qCtx.activeQuestionId, qCtx.activeQuestionText)
+        : { project, evaluated };
 
-    const taskPrompt = createPapersComparisonPrompt(project, evaluated, sources, {
+    const taskPrompt = createPapersComparisonPrompt(scopedPrompt.project, scopedPrompt.evaluated, sources, {
       guidance,
       rejectedNotes,
+      ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
     });
 
     return this.launchRun({
@@ -9199,7 +10143,10 @@ export class V2AgentRunner extends EventEmitter {
       program,
       choice,
       webAccess: false,
-      expectedQuestion: project.question,
+      requireFigure: false,
+      expectedQuestion: qCtx.activeQuestionText,
+      ...(options.questionId !== undefined ? { questionId: qCtx.activeQuestionId } : {}),
+      ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -9233,6 +10180,45 @@ export class V2AgentRunner extends EventEmitter {
     if (target.claim.retiredAt !== undefined) {
       throw new Error(`Cannot run Break-It on retired claim "${safeClaimId}"`);
     }
+    const primaryQuestionId = getNormalizedProjectQuestions(project)[0]?.id ?? DEFAULT_QUESTION_ID;
+    const targetQuestionIds = getClaimQuestionIds(target.claim, primaryQuestionId);
+    const effectiveQuestionId = options?.questionId ?? targetQuestionIds[0];
+    const qCtx =
+      effectiveQuestionId !== undefined ? resolveRunQuestionContext(project, evaluated, effectiveQuestionId) : undefined;
+    let allowedExistingClaimIds: ReadonlySet<string> | undefined;
+    if (options?.questionId !== undefined) {
+      allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+        project,
+        qCtx?.activeQuestionId ?? DEFAULT_QUESTION_ID,
+        options.questionId,
+        options.allowedExistingClaimIds,
+      );
+    } else if (targetQuestionIds.length > 0) {
+      // Even when callers omit questionId, scope Break-It to claims sharing at least one question
+      // with the target claim so a Q1 Stress-test cannot mutate unrelated Q2 claims.
+      const unionIds = new Set<string>();
+      for (const qId of targetQuestionIds) {
+        for (const id of computeQuestionScopedExistingClaimIds(project, qId)) {
+          unionIds.add(id);
+        }
+      }
+      if (options?.allowedExistingClaimIds !== undefined) {
+        const intersected = new Set<string>();
+        for (const id of options.allowedExistingClaimIds) {
+          if (unionIds.has(id)) intersected.add(id);
+        }
+        allowedExistingClaimIds = intersected;
+      } else {
+        allowedExistingClaimIds = unionIds;
+      }
+    } else {
+      allowedExistingClaimIds = options?.allowedExistingClaimIds;
+    }
+    if (allowedExistingClaimIds !== undefined && !allowedExistingClaimIds.has(safeClaimId)) {
+      throw new Error(`Claim "${safeClaimId}" does not belong to question "${qCtx?.activeQuestionId ?? DEFAULT_QUESTION_ID}"`);
+    }
+    const expectedQuestion = qCtx?.activeQuestionText ?? project.question;
+    const scopedQuestionId = qCtx?.activeQuestionId;
 
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
@@ -9240,17 +10226,18 @@ export class V2AgentRunner extends EventEmitter {
     ]);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
-    const resolved = this.resolveBreakItChoice(target.claim.authoredBy, requestedChoice, options);
+    const effectiveRequestedChoice = requestedChoice ?? options?.choice ?? options?.fallbackChoice;
+    const resolved = this.resolveBreakItChoice(target.claim.authoredBy, effectiveRequestedChoice, options);
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
     const sourceNames = sources.map((s) => s.name);
     const sourcesSummaryText = `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}`;
 
     const fallback =
-      requestedChoice !== undefined &&
+      effectiveRequestedChoice !== undefined &&
       resolved.isCrossProvider &&
-      requestedChoice.agentProgram.trim().toLowerCase() !== resolved.program.name.toLowerCase()
-        ? this.resolveProgramChoice(requestedChoice)
+      effectiveRequestedChoice.agentProgram.trim().toLowerCase() !== resolved.program.name.toLowerCase()
+        ? this.resolveProgramChoice(effectiveRequestedChoice)
         : undefined;
 
     if (options?.parallel === false) {
@@ -9268,7 +10255,10 @@ export class V2AgentRunner extends EventEmitter {
         program: resolved.program,
         choice: resolved.choice,
         webAccess: false,
-        expectedQuestion: project.question,
+        requireFigure: requireFigureForRun,
+        expectedQuestion,
+        ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
+        ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
         ...(options?.signal !== undefined ? { signal: options.signal } : {}),
         ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
         ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -9310,7 +10300,10 @@ export class V2AgentRunner extends EventEmitter {
           program: fallback.program,
           choice: fallback.choice,
           webAccess: false,
-          expectedQuestion: project.question,
+          requireFigure: requireFigureForRun,
+          expectedQuestion,
+          ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
+          ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
           ...(options?.signal !== undefined ? { signal: options.signal } : {}),
           ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
           ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -9539,8 +10532,10 @@ export class V2AgentRunner extends EventEmitter {
             signal: waveAbortController.signal,
             ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
             ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+            ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
             ...(options?.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
-            expectedQuestion: project.question,
+            expectedQuestion,
+            ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
           });
           await options?.onWorkerIngested?.(ingestion);
           return {
@@ -9670,7 +10665,12 @@ export class V2AgentRunner extends EventEmitter {
               }
 
               await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
-              await prepareTargetModeWorkerProposal(workerWs.stagingDir, safeClaimId, stressRole);
+              await prepareTargetModeWorkerProposal(
+                workerWs.stagingDir,
+                safeClaimId,
+                stressRole,
+                allowedExistingClaimIds,
+              );
 
               updateWorkerState(ws.id, { progress: "Validating stress test…" });
               const ingestion = await ingestAgentProposal(projectDir, workerRunId, author, {
@@ -9687,8 +10687,10 @@ export class V2AgentRunner extends EventEmitter {
                 ...(options?.authorizedClaimIds !== undefined
                   ? { authorizedClaimIds: options.authorizedClaimIds }
                   : {}),
+                ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
                 sharedCheckBudget,
-                expectedQuestion: project.question,
+                expectedQuestion,
+                ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
               });
               if (!tracked.stopped && !waveAbortController.signal.aborted) {
                 await options?.onWorkerIngested?.(ingestion);
@@ -9869,8 +10871,10 @@ export class V2AgentRunner extends EventEmitter {
         signal: waveAbortController.signal,
         ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
         ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+        ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
         ...(options?.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
-        expectedQuestion: project.question,
+        expectedQuestion,
+        ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
       });
       await options?.onWorkerIngested?.(ingestion);
       return {
@@ -9934,12 +10938,14 @@ export class V2AgentRunner extends EventEmitter {
     projectDir: string,
     claimId: string,
     requestedChoice?: AgentProgramChoice,
-    options?: V2RunControlOptions,
+    options?: V2RunControlOptions & { questionId?: string },
   ): Promise<V2LaunchedRun> {
     const safeClaimId = assertValidId(claimId, "claimId");
     const project = await readProject(projectDir);
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
+    const qCtx =
+      options?.questionId !== undefined ? resolveRunQuestionContext(project, evaluated, options.questionId) : undefined;
     const target = evaluated.claims.find((c) => c.claim.id === safeClaimId);
     if (!target) {
       throw new Error(`Claim "${safeClaimId}" not found in project "${project.id}"`);
@@ -9952,6 +10958,15 @@ export class V2AgentRunner extends EventEmitter {
         `Cannot generate rival explanations for claim "${safeClaimId}" because it already explains "${target.claim.explainsClaimId}"`,
       );
     }
+    const allowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx?.activeQuestionId ?? DEFAULT_QUESTION_ID,
+      options?.questionId,
+      options?.allowedExistingClaimIds,
+    );
+    if (allowedExistingClaimIds !== undefined && !allowedExistingClaimIds.has(safeClaimId)) {
+      throw new Error(`Claim "${safeClaimId}" does not belong to question "${qCtx?.activeQuestionId ?? DEFAULT_QUESTION_ID}"`);
+    }
 
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
@@ -9960,7 +10975,22 @@ export class V2AgentRunner extends EventEmitter {
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(requestedChoice);
-    const basePrompt = createRivalsPrompt(target, project, csvProfiles, guidance, rejectedNotes);
+    const promptProject =
+      qCtx !== undefined
+        ? {
+            ...project,
+            question: qCtx.activeQuestionText,
+            claims: project.claims.filter(
+              (c) =>
+                c.explainsClaimId === safeClaimId ||
+                getClaimQuestionIds(
+                  c,
+                  getNormalizedProjectQuestions(project)[0]?.id ?? DEFAULT_QUESTION_ID,
+                ).includes(qCtx.activeQuestionId),
+            ),
+          }
+        : project;
+    const basePrompt = createRivalsPrompt(target, promptProject, csvProfiles, guidance, rejectedNotes);
     const hasLocalDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
     const requireFigureForRun = hasLocalDataSources ? this.requireFigure : false;
 
@@ -9973,7 +11003,10 @@ export class V2AgentRunner extends EventEmitter {
       program,
       choice,
       webAccess: false,
-      expectedQuestion: project.question,
+      requireFigure: requireFigureForRun,
+      expectedQuestion: qCtx?.activeQuestionText ?? project.question,
+      ...(qCtx !== undefined ? { questionId: qCtx.activeQuestionId } : {}),
+      ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
@@ -10013,9 +11046,9 @@ export class V2AgentRunner extends EventEmitter {
     }
 
     const project = await readProject(projectDir);
-    const questionAtLaunch = project.question;
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
+    const primaryQuestionId = getNormalizedProjectQuestions(project)[0]?.id ?? DEFAULT_QUESTION_ID;
 
     let safeClaimId: string | undefined;
     let targetClaimEval: (typeof evaluated.claims)[number] | undefined;
@@ -10029,6 +11062,16 @@ export class V2AgentRunner extends EventEmitter {
         throw new Error(`Cannot search for retired claim "${safeClaimId}"`);
       }
     }
+
+    const { qCtx, allowedExistingClaimIds } = resolveTargetClaimQuestionScope(
+      project,
+      evaluated,
+      targetClaimEval,
+      options.questionId,
+      options.allowedExistingClaimIds,
+    );
+    const activeQuestionId = qCtx.activeQuestionId;
+    const questionAtLaunch = qCtx.activeQuestionText;
 
     const kind: "papers" | "data" | "any" = options.kind ?? "any";
     const { program, choice } = this.resolveProgramChoice(options.choice);
@@ -10068,15 +11111,6 @@ export class V2AgentRunner extends EventEmitter {
       sessionBudget !== undefined
         ? Math.max(0, Math.min(sessionBudget.remainingBytes, options.maxSessionBytes ?? MAX_FETCH_SESSION_BYTES, MAX_FETCH_SESSION_BYTES))
         : Math.max(1, Math.min(options.maxSessionBytes ?? MAX_FETCH_SESSION_BYTES, MAX_FETCH_SESSION_BYTES));
-
-    const attemptQuery =
-      options.query?.trim() ||
-      targetClaimEval?.claim.needsData?.trim() ||
-      (targetClaimEval?.primaryStatus === "untested"
-        ? sanitizeNextTestDescription(targetClaimEval.claim.text)
-        : "") ||
-      project.question.trim() ||
-      "web search";
 
     const runId = generateValidId("search");
     const startedAt = new Date().toISOString();
@@ -10164,24 +11198,71 @@ export class V2AgentRunner extends EventEmitter {
     };
 
     const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
+      const makeStoppedOutcome = (): V2RunOutcome => ({
+        runId,
+        kind: "search",
+        agentProgram: choice.agentProgram,
+        model: choice.model,
+        ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+        stopped: true,
+        executedCheckCount: 0,
+        keptFetchedFiles: [],
+      });
+      const isPersistedWebDisabled = async (): Promise<boolean> => {
+        if (options.requirePersistedWebSearch !== true) return false;
+        const latestState = await readSearchState(projectDir);
+        return latestState.allowWebSearch !== true;
+      };
+
       if (tracked.stopped || runAbortController.signal.aborted) {
-        return {
-          runId,
-          kind: "search",
-          agentProgram: choice.agentProgram,
-          model: choice.model,
-          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
-          stopped: true,
-          executedCheckCount: 0,
-          keptFetchedFiles: [],
-        };
+        return makeStoppedOutcome();
       }
+
+      const [searchState, existingSources] = await Promise.all([
+        readSearchState(projectDir),
+        inspectSourcesQuick(projectDir),
+      ]);
+
+      const renderedFindingSentences = new Set<string>(
+        evaluated.claims
+          .filter((c) => c.claim.retiredAt === undefined && c.primaryStatus !== "untested")
+          .map((c) => c.renderedText.trim().toLowerCase())
+          .filter((text) => text.length > 0),
+      );
+      const sanitizeQueryForWebBrief = (raw: string | undefined): string | undefined => {
+        if (typeof raw !== "string") return undefined;
+        const trimmed = raw.trim();
+        if (trimmed.length === 0) return undefined;
+        const lower = trimmed.toLowerCase();
+        // Never leak a full rendered Finding sentence containing unpublished numeric findings.
+        if (renderedFindingSentences.has(lower)) return undefined;
+        for (const findingText of renderedFindingSentences) {
+          if (findingText.length >= 20 && lower.includes(findingText)) return undefined;
+        }
+        return scrubTextForWebSearch(trimmed, existingSources);
+      };
+
+      const scrubbedQuestion = scrubQuestionForWebSearch(questionAtLaunch, existingSources);
+      const scrubbedQuery = sanitizeQueryForWebBrief(options.query);
+      const scrubbedTargetNeedsData = scrubTextForWebSearch(targetClaimEval?.claim.needsData, existingSources);
+      const scrubbedTargetNextTest =
+        targetClaimEval?.primaryStatus === "untested"
+          ? scrubTextForWebSearch(sanitizeNextTestDescription(targetClaimEval.claim.text), existingSources)
+          : undefined;
+      // Persist only an already-scrubbed query into search-log.json so deleted filenames/measurements never reappear later.
+      const persistedAttemptQuery =
+        scrubbedQuery ??
+        scrubbedTargetNeedsData ??
+        scrubbedTargetNextTest ??
+        (scrubbedQuestion.length > 0 ? scrubbedQuestion : undefined) ??
+        "web search";
+
       const budgetExhausted =
         sessionBudget !== undefined &&
         (sessionBudget.remainingBytes <= 0 || (effectiveMaxPapers === 0 && effectiveMaxTables === 0));
       if (!options.recommendOnly && (remainingProjectSlots <= 0 || budgetExhausted)) {
         const searchSummary: V2SearchRunSummary = {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           attemptedCount: 0,
@@ -10193,7 +11274,7 @@ export class V2AgentRunner extends EventEmitter {
           failedDownloads: [],
         };
         await recordSearchAttempt(projectDir, {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           foundCount: 0,
@@ -10202,6 +11283,7 @@ export class V2AgentRunner extends EventEmitter {
             remainingProjectSlots <= 0
               ? `Reached project cap of ${MAX_FETCH_SOURCES_PER_PROJECT} fetched sources`
               : "Session download budget exhausted",
+          sanitizedVersion: SEARCH_ATTEMPT_SANITIZED_VERSION,
         });
         return {
           runId,
@@ -10216,10 +11298,9 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
-      const [searchState, existingSources] = await Promise.all([
-        readSearchState(projectDir),
-        inspectSourcesQuick(projectDir),
-      ]);
+      if (options.requirePersistedWebSearch === true && searchState.allowWebSearch !== true) {
+        return makeStoppedOutcome();
+      }
 
       // --- Turn A: Discovery (NO user files, webAccess: true) ---
       const turnAWorkDir = await makeScratchDir("deep-dive-v2-search-a-");
@@ -10247,7 +11328,12 @@ export class V2AgentRunner extends EventEmitter {
         targetClaimEval !== undefined
           ? []
           : evaluated.claims
-              .filter((c) => c.claim.retiredAt === undefined)
+              .filter(
+                (c) =>
+                  c.claim.retiredAt === undefined &&
+                  (options.questionId === undefined ||
+                    getClaimQuestionIds(c.claim, primaryQuestionId).includes(activeQuestionId)),
+              )
               .map((c) => {
                 const needsData = scrubTextForWebSearch(c.claim.needsData, existingSources);
                 const rawNextTest =
@@ -10265,26 +11351,35 @@ export class V2AgentRunner extends EventEmitter {
 
       const targetClaimBrief =
         targetClaimEval !== undefined
-          ? (() => {
-              const needsData = scrubTextForWebSearch(targetClaimEval.claim.needsData, existingSources);
-              const rawNextTest =
-                targetClaimEval.primaryStatus === "untested"
-                  ? sanitizeNextTestDescription(targetClaimEval.claim.text)
-                  : "";
-              const nextTest = scrubTextForWebSearch(rawNextTest, existingSources);
-              return {
-                id: targetClaimEval.claim.id,
-                ...(needsData ? { needsData } : {}),
-                ...(nextTest ? { text: nextTest } : {}),
-                primaryStatus: targetClaimEval.primaryStatus,
-              };
-            })()
+          ? {
+              id: targetClaimEval.claim.id,
+              ...(scrubbedTargetNeedsData ? { needsData: scrubbedTargetNeedsData } : {}),
+              ...(scrubbedTargetNextTest ? { text: scrubbedTargetNextTest } : {}),
+              primaryStatus: targetClaimEval.primaryStatus,
+            }
           : undefined;
+
+      const scrubbedPriorAttempts = searchState.attempts.slice(-15).map((attempt) => {
+        const { note: _oldNote, ...rest } = attempt;
+        if (attempt.sanitizedVersion !== SEARCH_ATTEMPT_SANITIZED_VERSION) {
+          return {
+            ...rest,
+            query: "[redacted legacy search]",
+          };
+        }
+        const safeAttemptQuery = sanitizeQueryForWebBrief(attempt.query) ?? "(redacted prior search)";
+        const safeNote = attempt.note !== undefined ? scrubTextForWebSearch(attempt.note, existingSources) : undefined;
+        return {
+          ...rest,
+          query: safeAttemptQuery,
+          ...(safeNote !== undefined ? { note: safeNote } : {}),
+        };
+      });
 
       const scrubbedFocusNotes = scrubFocusNotesForWebSearch(project.guidance, existingSources);
       const searchBrief: SearchDiscoveryBrief = {
-        question: project.question.trim(),
-        ...(options.query !== undefined && options.query.trim().length > 0 ? { query: options.query.trim() } : {}),
+        question: scrubbedQuestion,
+        ...(scrubbedQuery !== undefined ? { query: scrubbedQuery } : {}),
         kind,
         ...(options.recommendOnly === true ? { recommendOnly: true } : {}),
         ...(targetClaimBrief !== undefined ? { targetClaim: targetClaimBrief } : {}),
@@ -10292,7 +11387,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(scrubbedFocusNotes.length > 0 ? { focusNotes: scrubbedFocusNotes } : {}),
         blockedUrls: [...searchState.blockedUrls],
         blockedDois: [...searchState.blockedDois],
-        priorAttempts: searchState.attempts.slice(-15),
+        priorAttempts: scrubbedPriorAttempts,
         maxPapers: briefMaxPapers,
         maxTables: briefMaxTables,
       };
@@ -10301,17 +11396,13 @@ export class V2AgentRunner extends EventEmitter {
       const turnALogFile = path.join(turnAStagingDir, RUN_LOG_FILE);
       await initVerifiedRunLogFile(turnAStagingDir, turnALogFile);
 
-      if (tracked.stopped || runAbortController.signal.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
-        return {
-          runId,
-          kind: "search",
-          agentProgram: choice.agentProgram,
-          model: choice.model,
-          ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
-          stopped: true,
-          executedCheckCount: 0,
-          keptFetchedFiles: [],
-        };
+      if (
+        tracked.stopped ||
+        runAbortController.signal.aborted ||
+        (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) ||
+        (await isPersistedWebDisabled())
+      ) {
+        return makeStoppedOutcome();
       }
 
       const turnAInstruction = createSearchDiscoveryPrompt(searchBrief, turnAStagingRelDir);
@@ -10391,10 +11482,16 @@ export class V2AgentRunner extends EventEmitter {
         withinTurnADeadline
       ) {
         const turn1ValidCandidates = [...turnAValidation.candidates];
+        if (await isPersistedWebDisabled()) {
+          return makeStoppedOutcome();
+        }
         report.progress = `Repairing ${turnAValidation.itemErrors.length} search discovery error(s)`;
         this.emit("changed", projectId);
         const repairLogFile = path.join(turnAStagingDir, `run-repair-${randomBytes(4).toString("hex")}.log`);
         await initVerifiedRunLogFile(turnAStagingDir, repairLogFile);
+        if (tracked.stopped || runAbortController.signal.aborted || (await isPersistedWebDisabled())) {
+          return makeStoppedOutcome();
+        }
         const repairInstruction = buildSearchDiscoveryRepairPrompt(
           turnAStagingRelDir,
           turnAValidation.itemErrors,
@@ -10515,7 +11612,7 @@ export class V2AgentRunner extends EventEmitter {
           await upsertRecommendedSources(projectDir, freshRecs);
         }
         await recordSearchAttempt(projectDir, {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           foundCount: freshRecs.length,
@@ -10524,10 +11621,11 @@ export class V2AgentRunner extends EventEmitter {
             freshRecs.length > 0
               ? `Recommended ${freshRecs.length} online source(s) for scientist review`
               : "No new online papers or datasets found",
+          sanitizedVersion: SEARCH_ATTEMPT_SANITIZED_VERSION,
         });
         this.emit("changed", projectId);
         const searchSummary: V2SearchRunSummary = {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           attemptedCount: freshRecs.length,
@@ -10552,6 +11650,9 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       // --- Backend Download & Validation (staged outside projectDir/sources/) ---
+      if (cappedCandidates.length > 0 && (await isPersistedWebDisabled())) {
+        return makeStoppedOutcome();
+      }
       const downloadStagingDir = await makeScratchDir("deep-dive-v2-downloads-");
       const existingSourceHashes = new Set<string>(
         existingSources.map((s) => s.sha256).filter((h): h is string => typeof h === "string" && h.length > 0),
@@ -10585,17 +11686,8 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       for (const candidate of cappedCandidates) {
-        if (tracked.stopped || runAbortController.signal.aborted) {
-          return {
-            runId,
-            kind: "search",
-            agentProgram: choice.agentProgram,
-            model: choice.model,
-            ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
-            stopped: true,
-            executedCheckCount: 0,
-            keptFetchedFiles: [],
-          };
+        if (tracked.stopped || runAbortController.signal.aborted || (await isPersistedWebDisabled())) {
+          return makeStoppedOutcome();
         }
         if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
           break;
@@ -10701,15 +11793,16 @@ export class V2AgentRunner extends EventEmitter {
           );
         }
         await recordSearchAttempt(projectDir, {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           foundCount: cappedCandidates.length,
           keptCount: 0,
           note: noteParts.join("; "),
+          sanitizedVersion: SEARCH_ATTEMPT_SANITIZED_VERSION,
         });
         const searchSummary: V2SearchRunSummary = {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           attemptedCount: cappedCandidates.length,
@@ -10778,6 +11871,14 @@ export class V2AgentRunner extends EventEmitter {
           csvProfiles: turnBCsvProfiles,
           guidance,
           rejectedNotes,
+          ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+          ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
+          ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
+            ? { existingFindings: qCtx.existingFindings }
+            : {}),
+          ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
+            ? { reusableChecks: qCtx.reusableChecks }
+            : {}),
           ...(options.query !== undefined ? { query: options.query } : {}),
           ...(targetClaimEval !== undefined ? { targetClaim: targetClaimEval } : {}),
         },
@@ -10855,16 +11956,18 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       if (turnBError !== undefined && !turnBCutShort) {
+        const safeTurnBNote = scrubQuestionForWebSearch(`Turn B analysis failed: ${turnBError}`, existingSources);
         await recordSearchAttempt(projectDir, {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           foundCount: cappedCandidates.length,
           keptCount: 0,
-          note: `Turn B analysis failed: ${turnBError}`,
+          note: safeTurnBNote || "Turn B analysis failed",
+          sanitizedVersion: SEARCH_ATTEMPT_SANITIZED_VERSION,
         });
         const searchSummary: V2SearchRunSummary = {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           attemptedCount: cappedCandidates.length,
@@ -10904,6 +12007,7 @@ export class V2AgentRunner extends EventEmitter {
         try {
           const preflight = await preflightValidateProposal(projectDir, turnBStagingDir, {
             ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+            ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
             sourcesRootDir: immutableSourcesRoot,
             stagedFetchedSources: stagedFetchedMap,
           });
@@ -11001,6 +12105,7 @@ export class V2AgentRunner extends EventEmitter {
               if (turn1ValidCount > 0 && turn1Snapshot !== undefined) {
                 const postRepair = await preflightValidateProposal(projectDir, turnBStagingDir, {
                   ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+                  ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
                   sourcesRootDir: immutableSourcesRoot,
                   stagedFetchedSources: stagedFetchedMap,
                 }).catch(() => undefined);
@@ -11040,8 +12145,10 @@ export class V2AgentRunner extends EventEmitter {
           ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
           signal: runAbortController.signal,
           expectedQuestion: questionAtLaunch,
+          questionId: activeQuestionId,
           ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
           ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+          ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
           ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
         });
 
@@ -11049,7 +12156,7 @@ export class V2AgentRunner extends EventEmitter {
         const keptSet = new Set(keptFetchedFiles);
         const discardedFetchedFiles = stagedDownloads.map((d) => d.relPath).filter((p) => !keptSet.has(p));
         const searchSummary: V2SearchRunSummary = {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           attemptedCount: cappedCandidates.length,
@@ -11061,7 +12168,7 @@ export class V2AgentRunner extends EventEmitter {
           failedDownloads,
         };
         await recordSearchAttempt(projectDir, {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           foundCount: cappedCandidates.length,
@@ -11069,6 +12176,7 @@ export class V2AgentRunner extends EventEmitter {
           ...(unsupportedLinks.length > 0
             ? { note: `Unsupported format(s): ${unsupportedLinks.map((u) => u.format ?? "unknown").join(", ")}` }
             : {}),
+          sanitizedVersion: SEARCH_ATTEMPT_SANITIZED_VERSION,
         });
 
         return {
@@ -11098,16 +12206,18 @@ export class V2AgentRunner extends EventEmitter {
           };
         }
         const errMsg = err instanceof Error ? err.message : String(err);
+        const safeErrNote = scrubQuestionForWebSearch(errMsg, existingSources);
         await recordSearchAttempt(projectDir, {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           foundCount: cappedCandidates.length,
           keptCount: 0,
-          note: errMsg,
+          note: safeErrNote || "Search proposal ingestion failed",
+          sanitizedVersion: SEARCH_ATTEMPT_SANITIZED_VERSION,
         });
         const searchSummary: V2SearchRunSummary = {
-          query: attemptQuery,
+          query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
           kind,
           attemptedCount: cappedCandidates.length,
@@ -11357,11 +12467,13 @@ export class V2AgentRunner extends EventEmitter {
     signal?: AbortSignal;
     deadlineMs?: number;
     authorizedClaimIds?: ReadonlySet<string>;
+    allowedExistingClaimIds?: ReadonlySet<string>;
     maxCheckExecutions?: number;
     isBlankQuestionIntake?: boolean;
     allowPublishedValueDataChecks?: boolean;
     expectedQuestion?: string;
     questionId?: string;
+    requireFigure?: boolean;
     buildPrompt: (stagingRelDir: string) => string;
   }): Promise<V2LaunchedRun> {
     if (this.isClosed) {
@@ -11539,6 +12651,9 @@ export class V2AgentRunner extends EventEmitter {
         try {
           const preflight = await preflightValidateProposal(params.projectDir, disposableStagingDir, {
             ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
+            ...(params.allowedExistingClaimIds !== undefined
+              ? { allowedExistingClaimIds: params.allowedExistingClaimIds }
+              : {}),
             ...(params.isBlankQuestionIntake !== undefined ? { isBlankQuestionIntake: params.isBlankQuestionIntake } : {}),
             ...(params.allowPublishedValueDataChecks !== undefined
               ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
@@ -11640,6 +12755,9 @@ export class V2AgentRunner extends EventEmitter {
               if (turn1ValidCount > 0 && turn1Snapshot !== undefined) {
                 const postRepair = await preflightValidateProposal(params.projectDir, disposableStagingDir, {
                   ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
+                  ...(params.allowedExistingClaimIds !== undefined
+                    ? { allowedExistingClaimIds: params.allowedExistingClaimIds }
+                    : {}),
                   ...(params.isBlankQuestionIntake !== undefined ? { isBlankQuestionIntake: params.isBlankQuestionIntake } : {}),
                   ...(params.allowPublishedValueDataChecks !== undefined
                     ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
@@ -11673,7 +12791,7 @@ export class V2AgentRunner extends EventEmitter {
           pythonsFolder: this.pythonsFolder,
           uvPath: this.uvPath,
           sandboxMode: this.sandboxMode,
-          requireFigure: this.requireFigure,
+          requireFigure: params.requireFigure ?? this.requireFigure,
           ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
           ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
           ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
@@ -11682,6 +12800,9 @@ export class V2AgentRunner extends EventEmitter {
           ...(params.questionId !== undefined ? { questionId: params.questionId } : {}),
           ...(params.deadlineMs !== undefined ? { deadlineMs: params.deadlineMs } : {}),
           ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
+          ...(params.allowedExistingClaimIds !== undefined
+            ? { allowedExistingClaimIds: params.allowedExistingClaimIds }
+            : {}),
           ...(params.maxCheckExecutions !== undefined ? { maxCheckExecutions: params.maxCheckExecutions } : {}),
           ...(params.allowPublishedValueDataChecks !== undefined
             ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }

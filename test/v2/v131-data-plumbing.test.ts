@@ -875,6 +875,28 @@ out.mkdir(parents=True, exist_ok=True)
       const replayPassageHashMismatch = await runPythonScript(exported.runAllPath);
       assert.notEqual(replayPassageHashMismatch.exitCode, 0);
       assert.match(replayPassageHashMismatch.stdout, /passage sourceHash mismatch/);
+
+      // 8. Astra #10c: concurrent fetched PDF replacement between evaluation and referenceSources
+      //    verification MUST fail export loudly instead of writing a mismatched referenceSources[].sha256!
+      const driftedExportDir = path.join(tmpdir(), `deep-dive-t2-export-pdf-drift-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+      const origFetchedPdfBytes = await readFile(fetchedPdfPath);
+      try {
+        await assert.rejects(
+          () =>
+            exportReproducibleBundle(projectDir, driftedExportDir, {
+              readOnDiskHashesFn: async (dir, proj) => {
+                const hashes = await readOnDiskCheckHashes(dir, proj);
+                await writeFile(fetchedPdfPath, "%PDF-1.4 CONCURRENTLY REPLACED PDF\n", "utf8");
+                return hashes;
+              },
+            }),
+          /reference source "fetched\/publisher-2025\.pdf" changed during export/,
+          "Export must reject concurrent fetched PDF mutation instead of emitting a self-contradictory manifest",
+        );
+      } finally {
+        await writeFile(fetchedPdfPath, origFetchedPdfBytes);
+        await rm(driftedExportDir, { recursive: true, force: true });
+      }
     } finally {
       await Promise.all([
         rm(projectDir, { recursive: true, force: true }),

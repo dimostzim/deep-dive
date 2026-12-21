@@ -323,7 +323,7 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
               onClick={() => setAllowWebSearch((on) => !on)}
             >
               <Globe size={13} strokeWidth={2} aria-hidden="true" />
-              <span>Web</span>
+              <span>{allowWebSearch ? "Web: On" : "Web: Off"}</span>
             </button>
             {needsReadyModel && !isChoiceReady && (
               <span className="v2-create-hint">
@@ -372,51 +372,67 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
             {projects.map((project) => {
               const isConfirming = confirmingDeleteId === project.id;
               const isDeleting = deletingIds.has(project.id);
+              const hasLoadError = project.loadError !== undefined;
               const nonZeroStatuses = summarizeProjectStatuses(project.statusCounts);
               const displayTitle = resolveTextWithLiveValues(project.title, {});
               const displayQuestion = resolveTextWithLiveValues(project.question, {});
+              const displayFindingCount = project.findingCount ?? project.claimCount;
 
               return (
-                <article key={project.id} className="v2-project-row">
+                <article
+                  key={project.id}
+                  className={hasLoadError ? "v2-project-row v2-project-row--error" : "v2-project-row"}
+                >
                   <button
                     type="button"
                     className="v2-project-row-main"
-                    onClick={() => onOpenProject({ id: project.id, title: displayTitle })}
+                    disabled={hasLoadError}
+                    onClick={() => {
+                      if (!hasLoadError) {
+                        onOpenProject({ id: project.id, title: displayTitle });
+                      }
+                    }}
                   >
                     <div className="v2-project-row-head">
                       <span className="v2-project-row-title">{displayTitle}</span>
-                      {project.hasActiveRun && (
+                      {hasLoadError ? (
+                        <span className="v2-project-error-badge" title={project.loadError}>
+                          Could not open: {project.loadError}
+                        </span>
+                      ) : project.hasActiveRun ? (
                         <span className="v2-running-badge">
                           <Loader2 size={12} className="v2-spin" aria-hidden="true" />
                           Running
                         </span>
-                      )}
+                      ) : null}
                     </div>
 
-                    {displayQuestion.trim() !== "" && (
+                    {!hasLoadError && displayQuestion.trim() !== "" && (
                       <p className="v2-project-row-question">{displayQuestion}</p>
                     )}
 
-                    <div className="v2-project-row-meta">
-                      <span className="v2-project-meta-item">
-                        {project.sourceCount} {project.sourceCount === 1 ? "source" : "sources"}
-                      </span>
-                      <span className="v2-project-meta-item">
-                        {project.claimCount} {project.claimCount === 1 ? "finding" : "findings"}
-                      </span>
-                      {nonZeroStatuses.map((status) => (
-                        <span
-                          key={`${status.tone}-${status.label}`}
-                          className={`v2-status-dot-row v2-status-dot-row--${status.tone}`}
-                        >
-                          <span className="v2-status-dot" aria-hidden="true" />
-                          <span className="v2-status-dot-label">
-                            {status.count} {status.label}
-                          </span>
+                    {!hasLoadError && (
+                      <div className="v2-project-row-meta">
+                        <span className="v2-project-meta-item">
+                          {project.sourceCount} {project.sourceCount === 1 ? "source" : "sources"}
                         </span>
-                      ))}
-                      <span className="v2-project-meta-time">{formatRelativeTime(project.updatedAt)}</span>
-                    </div>
+                        <span className="v2-project-meta-item">
+                          {displayFindingCount} {displayFindingCount === 1 ? "finding" : "findings"}
+                        </span>
+                        {nonZeroStatuses.map((status) => (
+                          <span
+                            key={`${status.tone}-${status.label}`}
+                            className={`v2-status-dot-row v2-status-dot-row--${status.tone}`}
+                          >
+                            <span className="v2-status-dot" aria-hidden="true" />
+                            <span className="v2-status-dot-label">
+                              {status.count} {status.label}
+                            </span>
+                          </span>
+                        ))}
+                        <span className="v2-project-meta-time">{formatRelativeTime(project.updatedAt)}</span>
+                      </div>
+                    )}
                   </button>
 
                   <div className="v2-project-row-actions">
@@ -444,13 +460,15 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                         type="button"
                         className="v2-icon-btn v2-icon-btn--danger"
                         onClick={() => setConfirmingDeleteId(project.id)}
-                        aria-label={`Delete ${project.title}`}
+                        aria-label={`Delete ${displayTitle}`}
                         title="Delete project"
                       >
                         <Trash2 size={14} strokeWidth={1.9} aria-hidden="true" />
                       </button>
                     )}
-                    <ChevronRight size={16} strokeWidth={1.8} className="v2-muted-icon" aria-hidden="true" />
+                    {!hasLoadError && (
+                      <ChevronRight size={16} strokeWidth={1.8} className="v2-muted-icon" aria-hidden="true" />
+                    )}
                   </div>
                 </article>
               );

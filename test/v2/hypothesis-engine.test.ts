@@ -18,10 +18,13 @@ import {
 } from "../../src/v2/agent-runner.ts";
 import { planDeterministicBreakIts } from "../../src/v2/break-it-plan.ts";
 import { profileCsvFile, profileCsvText, validateCheckDesignAgainstCsv } from "../../src/v2/csv-profile.ts";
+import { renderDraftMarkdown } from "../../src/v2/draft-renderer.ts";
 import { evaluateProject } from "../../src/v2/evaluator.ts";
+import { classifyDataRelation } from "../../src/v2/independence.ts";
 import { createProjectFolder, extractCsvDataUnit, readOnDiskCheckHashes, readProject, writeCheckFiles, writeProject } from "../../src/v2/store.ts";
 import { acceptChange, proposeChange, rejectChange } from "../../src/v2/tracked-changes.ts";
-import type { Check, CheckDesign, Claim, ProjectGuidanceItem } from "../../src/v2/types.ts";
+import type { Check, CheckDesign, Claim, DraftProject, ProjectGuidanceItem } from "../../src/v2/types.ts";
+import { V2_SCHEMA_VERSION } from "../../src/v2/types.ts";
 
 const RICH_ASSAY_CSV = [
   "sample_id,site,batch,condition,value,dose_mg,temp_c,age_days",
@@ -1789,5 +1792,212 @@ test("F2 regressions: answerSummary suppressed when 0 checks succeed, maxCheckEx
     assert.equal(projAccepted.claims.find((c) => c.id === "claim-obs")?.needsData, undefined);
   } finally {
     await cleanup();
+  }
+});
+
+test("Round 2 Track A: competing shared-boundary predicts vs non-competing closed-bound predicts and Reported label", () => {
+  const now = "2026-12-20T00:00:00.000Z";
+  const chkZero: Check = {
+    id: "chk-zero-bound",
+    kind: "data",
+    title: "Boundary CI",
+    role: "primary",
+    verdict: "supports",
+    summary: "Point estimate 0 with degenerate CI [0, 0].",
+    dataUnit: { unitIds: ["S1"], inputHashes: ["a".repeat(64)], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+    declaredInputs: ["assay.csv"],
+    lastRun: {
+      command: "python3",
+      args: ["script.py"],
+      pythonVersion: "3.12",
+      scriptHash: "s".repeat(64),
+      paramsHash: "p".repeat(64),
+      resultHash: "r".repeat(64),
+      inputHashes: { "assay.csv": "a".repeat(64) },
+      exitCode: 0,
+      durationMs: 5,
+      ranAt: now,
+    },
+    result: {
+      verdict: "supports",
+      summary: "Point estimate 0",
+      metrics: { delta: 0, r: 1 },
+      intervals: { delta: { low: 0, high: 0 }, r: { low: 1, high: 1 } },
+    },
+    authoredBy: { actor: "agent" },
+    createdAt: now,
+  };
+  const chkPaper: Check = {
+    id: "chk-paper-rep",
+    kind: "passage",
+    title: "Paper excerpt",
+    role: "primary",
+    verdict: "supports",
+    summary: "Paper reports effect.",
+    dataUnit: { unitIds: [], inputHashes: ["b".repeat(64)], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+    declaredInputs: ["paper.pdf"],
+    passage: { sourceFile: "paper.pdf", sourceHash: "b".repeat(64), page: 1, quote: "Reported effect." },
+    authoredBy: { actor: "agent" },
+    createdAt: now,
+  };
+
+  const proj: DraftProject = {
+    schemaVersion: V2_SCHEMA_VERSION,
+    id: "proj-r2a-hyp",
+    title: "R2-A Hypothesis Engine Checks",
+    question: "Does X increase delta?",
+    scopeNotes: "",
+    requireBreakItForReplication: false,
+    claims: [
+      {
+        id: "clm-rival-pos",
+        text: "Delta is non-negative.",
+        competingGroupId: "grp-delta",
+        evidence: [{ checkId: "chk-zero-bound", role: "primary", predicts: { metric: "delta", low: 0, high: null } }],
+        authoredBy: { actor: "agent" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "clm-rival-neg",
+        text: "Delta is non-positive.",
+        competingGroupId: "grp-delta",
+        evidence: [{ checkId: "chk-zero-bound", role: "primary", predicts: { metric: "delta", low: null, high: 0 } }],
+        authoredBy: { actor: "agent" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "clm-closed-bound",
+        text: "Correlation r is within [0.9, 1.0].",
+        evidence: [{ checkId: "chk-zero-bound", role: "primary", predicts: { metric: "r", low: 0.9, high: 1 } }],
+        authoredBy: { actor: "agent" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "clm-paper-reported",
+        text: "Paper reports an increase.",
+        evidence: [{ checkId: "chk-paper-rep", role: "primary" }],
+        authoredBy: { actor: "agent" },
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    checks: { "chk-zero-bound": chkZero, "chk-paper-rep": chkPaper },
+    trackedChanges: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const evaluated = evaluateProject(proj);
+  assert.equal(evaluated.claims.find((c) => c.claim.id === "clm-rival-pos")?.primaryStatus, "untested");
+  assert.equal(evaluated.claims.find((c) => c.claim.id === "clm-rival-neg")?.primaryStatus, "untested");
+  assert.equal(evaluated.claims.find((c) => c.claim.id === "clm-closed-bound")?.primaryStatus, "observed");
+  const md = renderDraftMarkdown(evaluated);
+  assert.ok(md.includes("### clm-paper-reported — [Reported]"));
+  assert.equal(md.includes("### clm-paper-reported — [Supported]"), false);
+});
+
+test("Round 3 Track A: truncated row fingerprints on opposite-order tables return unknown (never disjoint/replicated)", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-trunc-fp-"));
+  try {
+    const forwardRows = ["sample_id,value"];
+    for (let i = 1; i <= 30; i += 1) {
+      forwardRows.push(`S${i},${(i * 1.25).toFixed(2)}`);
+    }
+    const reverseRows = ["sample_id,value", ...forwardRows.slice(1).reverse()];
+    const fwdPath = path.join(dir, "forward.csv");
+    const revPath = path.join(dir, "reverse.csv");
+    await writeFile(fwdPath, `${forwardRows.join("\n")}\n`, "utf8");
+    await writeFile(revPath, `${reverseRows.join("\n")}\n`, "utf8");
+
+    // Truncated fingerprints capture disjoint ends of the two opposite-order copies (rows 1..10 vs 30..21).
+    const unitA = await extractCsvDataUnit(fwdPath, {
+      cohortIds: ["cohort-a"],
+      maxRowFingerprints: 10,
+    });
+    const unitB = await extractCsvDataUnit(revPath, {
+      cohortIds: ["cohort-b"],
+      maxRowFingerprints: 10,
+    });
+    assert.equal(unitA.rowFingerprintsTruncated, true);
+    assert.equal(unitB.rowFingerprintsTruncated, true);
+
+    const rel = classifyDataRelation(unitA, unitB);
+    assert.equal(rel.relation, "unknown");
+    assert.match(rel.reason, /truncated/i);
+
+    // Without truncation, the exact same opposite-order tables are recognized as identical.
+    const fullA = await extractCsvDataUnit(fwdPath, { cohortIds: ["cohort-a"] });
+    const fullB = await extractCsvDataUnit(revPath, { cohortIds: ["cohort-b"] });
+    assert.equal(fullA.rowFingerprintsTruncated, undefined);
+    assert.equal(fullB.rowFingerprintsTruncated, undefined);
+    assert.equal(classifyDataRelation(fullA, fullB).relation, "identical");
+
+    // End-to-end persistence + evaluation: rowFingerprintsTruncated survives disk roundtrip and blocks false replication!
+    const now = "2026-12-20T00:00:00.000Z";
+    const projDir = path.join(dir, "proj");
+    const makeTruncCheck = (id: string, inputFile: string, unit: typeof unitA): Check => ({
+      id,
+      kind: "data",
+      title: `Check ${id}`,
+      role: id === "chk-a" ? "primary" : "replication",
+      verdict: "supports",
+      summary: "Effect seen.",
+      dataUnit: unit,
+      declaredInputs: [inputFile],
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.12",
+        scriptHash: "s".repeat(64),
+        paramsHash: "p".repeat(64),
+        resultHash: "r".repeat(64),
+        inputHashes: { [inputFile]: unit.inputHashes[0]! },
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      result: { verdict: "supports", summary: "Effect seen.", metrics: { delta: 1.5 } },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    });
+    await createProjectFolder(projDir, {
+      id: "proj-trunc",
+      title: "Truncation Guard",
+      question: "Does effect replicate?",
+      requireBreakItForReplication: false,
+      claims: [
+        {
+          id: "clm-trunc",
+          text: "Effect is positive.",
+          evidence: [
+            { checkId: "chk-a", role: "primary" },
+            { checkId: "chk-b", role: "replication" },
+          ],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      checks: {
+        "chk-a": makeTruncCheck("chk-a", "forward.csv", unitA),
+        "chk-b": makeTruncCheck("chk-b", "reverse.csv", unitB),
+      },
+    });
+
+    const reloaded = await readProject(projDir);
+    assert.equal(reloaded.checks["chk-a"]?.dataUnit.rowFingerprintsTruncated, true);
+    assert.equal(reloaded.checks["chk-b"]?.dataUnit.rowFingerprintsTruncated, true);
+
+    const evaluated = evaluateProject(reloaded);
+    const evClaim = evaluated.claims[0]!;
+    assert.equal(evClaim.predicates.K, 1);
+    assert.equal(evClaim.measuredDataK, 1);
+    assert.equal(evClaim.primaryStatus, "observed");
+    assert.equal(evClaim.hasUnknownIndependence, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

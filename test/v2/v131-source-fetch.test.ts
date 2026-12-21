@@ -1118,7 +1118,8 @@ describe("AgentProgram webAccess flag and hot-spare sessionKey isolation", () =>
       const offConfigs = configsOf(callOff.args);
       assert.ok(offConfigs.includes('web_search="disabled"'));
       assert.ok(!offConfigs.includes('web_search="live"'));
-      assert.ok(offConfigs.includes("sandbox_workspace_write.network_access=true"));
+      assert.ok(offConfigs.includes("sandbox_workspace_write.network_access=false"));
+      assert.ok(!offConfigs.includes("sandbox_workspace_write.network_access=true"));
     } finally {
       await connection.close();
       await rm(boardFolder, { recursive: true, force: true });

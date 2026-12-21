@@ -591,7 +591,9 @@ test("Cross-provider Break-It selects a different provider and automatically dow
       sandboxMode: process.platform === "darwin" ? "os" : "workspace-only",
     });
 
-    const launched = await runner.startBreakItRun("proj-test", projectDir, "claim-1");
+    const launched = await runner.startBreakItRun("proj-test", projectDir, "claim-1", undefined, {
+      crossProvider: true,
+    });
     assert.equal(launched.report.agentProgram, "Codex");
     const outcome = await launched.done;
 

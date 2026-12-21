@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -12,8 +12,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { AgentProgram, AgentRun, RunRequest } from "../../src/agent-programs/agent-program.ts";
 import { findSystemCommand } from "../../src/server/platform.ts";
-import { pinUvDownload } from "../../src/server/python-environment.ts";
+import { buildSandboxedCommand, pinUvDownload } from "../../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../../src/server/server.ts";
+import { V2AgentRunner } from "../../src/v2/agent-runner.ts";
 import type {
   V2CheckDetailResponse,
   V2ExportResponse,
@@ -22,6 +23,8 @@ import type {
   V2UndoFullAutoResponse,
   V2UpdateParamsResponse,
 } from "../../src/v2/api-types.ts";
+import { evaluateProject } from "../../src/v2/evaluator.ts";
+import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
 import {
@@ -34,7 +37,9 @@ import {
 } from "../../src/v2/search-log.ts";
 import { createRunSnapshot, finalizeRunSnapshot } from "../../src/v2/snapshot.ts";
 import {
+  computeQuestionAnswerBasis,
   extractCsvDataUnit,
+  readOnDiskCheckHashes,
   readProject,
   writeCheckFiles,
   writeProject,
@@ -1367,7 +1372,9 @@ out_dir.mkdir(parents=True, exist_ok=True)
               authoredBy: { actor: "agent", agentProgram: "Claude", model: "claude-sonnet-4-6" },
               createdAt: new Date().toISOString(),
             };
-            await writeFile(path.join(partialCheckDir, "check.json"), `${JSON.stringify(partialCheck, null, 2)}\n`, "utf8");
+            const partialCheckTmp = path.join(partialCheckDir, "check.json.tmp");
+            await writeFile(partialCheckTmp, `${JSON.stringify(partialCheck, null, 2)}\n`, "utf8");
+            await rename(partialCheckTmp, path.join(partialCheckDir, "check.json"));
             const fetchedDir = path.join(partialProjectDir, "sources", "fetched");
             await mkdir(fetchedDir, { recursive: true });
             await writeFile(path.join(fetchedDir, "partial-source.csv"), "a,b\n1,2\n", "utf8");
@@ -2317,6 +2324,1403 @@ out_dir.mkdir(parents=True, exist_ok=True)
         true,
         "Pre-existing blocked sources must remain intact after DELETE /sources rollback",
       );
+    }
+  });
+
+  test("Track C regressions: strips rowFingerprintCounts from API state, surfaces corrupt projects with loadError, computes findingCount excluding hypotheses, refuses >500 MiB imports, and tightens Linux bwrap", async () => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Track C Home & Perf Study",
+        question: "Does treatment improve assay response?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    const assayPath = path.join(projectDir, "sources", "assay.csv");
+    await writeFile(assayPath, ASSAY_CSV, "utf8");
+    const dataUnit = await extractCsvDataUnit(assayPath, {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["track-c"],
+    });
+    assert.ok(Object.keys(dataUnit.rowFingerprintCounts).length > 0, "Expected non-empty on-disk rowFingerprintCounts");
+
+    const now = new Date().toISOString();
+    const check: Check = {
+      id: "chk-fp-strip",
+      kind: "data",
+      title: "Row fingerprint check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending",
+      dataUnit,
+      declaredInputs: ["assay.csv"],
+      scriptPath: "checks/chk-fp-strip/script.py",
+      paramsPath: "checks/chk-fp-strip/params.json",
+      outDir: "checks/chk-fp-strip/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, check, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "assay.csv", scale: 1.0, min_diff: 5.0 },
+    });
+
+    const findingClaim: Claim = {
+      id: "claim-finding-1",
+      text: "Treated increases value by {{chk-fp-strip:mean_diff:.1f}}.",
+      evidence: [{ checkId: "chk-fp-strip", role: "primary" }],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const untestedHypothesis: Claim = {
+      id: "claim-hyp-untested",
+      text: "Untested mechanistic hypothesis.",
+      evidence: [],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const needsDataHypothesis: Claim = {
+      id: "claim-hyp-needs-data",
+      text: "Hypothesis requiring new cohort.",
+      evidence: [],
+      needsData: "Need independent replication plate.",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const retiredClaim: Claim = {
+      id: "claim-retired-1",
+      text: "Dismissed idea.",
+      evidence: [],
+      retiredAt: now,
+      retiredKind: "dismissed",
+      retiredReason: "No longer relevant.",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const projBeforeRun = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projBeforeRun,
+      checks: { [check.id]: check },
+      claims: [findingClaim, untestedHypothesis, needsDataHypothesis, retiredClaim],
+    });
+    const ran = await runSandboxedDataCheck(projectDir, check.id, { sandboxMode: "os" });
+    assert.equal(ran.check.verdict, "supports");
+    assert.ok(Object.keys(ran.check.dataUnit.rowFingerprintCounts).length > 0);
+
+    // 1. V2ProjectStateResponse, GET /checks/:id, and PATCH /checks/:id/params ALL strip rowFingerprintCounts to {}
+    //    without mutating on-disk row-fingerprints.json.
+    const stateResp = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(stateResp.status, 200);
+    assert.deepEqual(
+      stateResp.body.evaluated.project.checks[check.id]?.dataUnit.rowFingerprintCounts,
+      {},
+      "API state response must strip dataUnit.rowFingerprintCounts to {}",
+    );
+    const checkDetailResp = await apiJson<V2CheckDetailResponse>(`/api/v2/projects/${projectId}/checks/${check.id}`);
+    assert.equal(checkDetailResp.status, 200);
+    assert.deepEqual(
+      checkDetailResp.body.check.dataUnit.rowFingerprintCounts,
+      {},
+      "GET /checks/:id must strip dataUnit.rowFingerprintCounts to {}",
+    );
+    const paramsPatchResp = await apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${projectId}/checks/${check.id}/params`,
+      {
+        method: "PATCH",
+        body: { paramsPatch: { scale: 1.0 } },
+      },
+    );
+    assert.equal(paramsPatchResp.status, 200);
+    assert.deepEqual(
+      paramsPatchResp.body.check.dataUnit.rowFingerprintCounts,
+      {},
+      "PATCH /checks/:id/params must strip dataUnit.rowFingerprintCounts to {}",
+    );
+    const onDiskAfterGet = await readProject(projectDir);
+    assert.ok(
+      Object.keys(onDiskAfterGet.checks[check.id]?.dataUnit.rowFingerprintCounts ?? {}).length > 0,
+      "On-disk row-fingerprints.json must retain full rowFingerprintCounts",
+    );
+
+    // 2. GET /api/v2/projects surfaces corrupt/unreadable project with loadError and accurate findingCount.
+    const corruptDir = path.join(boardsFolder, "corrupt-home-proj");
+    await mkdir(corruptDir, { recursive: true });
+    await writeFile(path.join(corruptDir, "project.json"), "{ invalid json", "utf8");
+    await writeFile(path.join(corruptDir, "claims.json"), '{"claims":[]}\n', "utf8");
+
+    const listResp = await apiJson<V2ProjectSummary[]>("/api/v2/projects");
+    assert.equal(listResp.status, 200);
+    const validSummary = listResp.body.find((p) => p.id === projectId);
+    assert.ok(validSummary, "Expected valid project in Home list");
+    assert.equal(validSummary.claimCount, 3, "claimCount counts all live non-retired claims");
+    assert.equal(validSummary.findingCount, 1, "findingCount excludes untested and needs-data hypotheses");
+    assert.equal(validSummary.loadError, undefined);
+
+    const corruptSummary = listResp.body.find((p) => p.id === "corrupt-home-proj");
+    assert.ok(corruptSummary, "Corrupt project folder must NOT be silently hidden from GET /api/v2/projects");
+    assert.equal(corruptSummary.title, "corrupt-home-proj");
+    assert.equal(corruptSummary.question, "");
+    assert.equal(corruptSummary.claimCount, 0);
+    assert.equal(corruptSummary.findingCount, 0);
+    assert.equal(corruptSummary.sourceCount, 0);
+    assert.equal(corruptSummary.hasActiveRun, false);
+    assert.ok(typeof corruptSummary.loadError === "string" && corruptSummary.loadError.length > 0);
+
+    // 3. Refuse single source files exceeding 500 MiB on both POST /projects and POST /sources.
+    const oversizePath = path.join(root, "huge-file.csv");
+    const handle = await open(oversizePath, "w");
+    try {
+      await handle.truncate(500 * 1024 * 1024 + 1024);
+    } finally {
+      await handle.close();
+    }
+    const createOversize = await apiJson<{ error: string }>("/api/v2/projects", {
+      method: "POST",
+      body: { title: "Too Big", sourcePaths: [oversizePath], startIntake: false },
+    });
+    assert.equal(createOversize.status, 400);
+    assert.match(createOversize.body.error, /500 MiB/);
+
+    const addOversize = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/sources`, {
+      method: "POST",
+      body: { sourcePaths: [oversizePath] },
+    });
+    assert.equal(addOversize.status, 400);
+    assert.match(addOversize.body.error, /500 MiB/);
+
+    // 4. Linux bwrap tightens root mounts (no --ro-bind / / and never mounts $HOME).
+    const linuxCmd = buildSandboxedCommand("/tmp/board-1", "/tmp/cache-1", "/opt/venv/bin/python3", ["script.py"], {
+      platform: "linux",
+      bwrapPath: "/usr/bin/bwrap",
+      homeDir: "/home/scientist",
+      pythonsFolder: "/home/scientist/.local/share/deep-dive/python",
+      uvPath: "/home/scientist/.local/bin/uv",
+    });
+    assert.equal(linuxCmd.isBubblewrap, true);
+    const hasRootRoBind = linuxCmd.args.some(
+      (arg, idx) => arg === "--ro-bind" && linuxCmd.args[idx + 1] === "/" && linuxCmd.args[idx + 2] === "/",
+    );
+    assert.equal(hasRootRoBind, false, "Linux bwrap must never pass --ro-bind / /");
+    const bindsHome = linuxCmd.args.some(
+      (arg, idx) => (arg === "--ro-bind" || arg === "--bind") && linuxCmd.args[idx + 1] === "/home/scientist",
+    );
+    assert.equal(bindsHome, false, "Linux bwrap must never mount $HOME");
+    assert.ok(
+      linuxCmd.args.some(
+        (arg, idx) =>
+          arg === "--ro-bind" && linuxCmd.args[idx + 1] === "/home/scientist/.local/share/deep-dive/python",
+      ),
+      "Linux bwrap must allowlist pythonsFolder read-only",
+    );
+    assert.ok(
+      linuxCmd.args.some((arg, idx) => arg === "--ro-bind" && linuxCmd.args[idx + 1] === "/opt/venv"),
+      "Linux bwrap must allowlist Python venv prefix read-only",
+    );
+    assert.ok(
+      linuxCmd.args.some((arg, idx) => arg === "--remount-ro" && linuxCmd.args[idx + 1] === "/"),
+      "Linux bwrap must remount private root / read-only",
+    );
+
+    // 4b. Fable #5 + Astra #23: uvPath under ~/.cargo/bin/uv or ~/.local/bin/uv binds ONLY the uv executable
+    //     file itself and NEVER mounts ~/.cargo, ~/.cargo/bin, ~/.local, or ~/.local/bin.
+    const cargoUvCmd = buildSandboxedCommand("/tmp/board-2", "/tmp/cache-2", "/home/alice/.local/bin/python3", ["script.py"], {
+      platform: "linux",
+      bwrapPath: "/usr/bin/bwrap",
+      homeDir: "/home/alice",
+      pythonsFolder: "/home/alice/.local/share/deep-dive/python",
+      uvPath: "/home/alice/.cargo/bin/uv",
+    });
+    const roTargets: string[] = [];
+    for (let i = 0; i < cargoUvCmd.args.length; i += 1) {
+      if (cargoUvCmd.args[i] === "--ro-bind" && cargoUvCmd.args[i + 1] !== undefined) {
+        roTargets.push(cargoUvCmd.args[i + 1]!);
+      }
+    }
+    assert.ok(roTargets.includes("/home/alice/.cargo/bin/uv"), "Expected exact uv executable file ro-bind");
+    assert.ok(roTargets.includes("/home/alice/.local/bin/python3"), "Expected exact python executable file ro-bind");
+    for (const forbidden of [
+      "/home/alice",
+      "/home/alice/.cargo",
+      "/home/alice/.cargo/bin",
+      "/home/alice/.local",
+      "/home/alice/.local/bin",
+    ]) {
+      assert.equal(roTargets.includes(forbidden), false, `Linux bwrap must never ro-bind ${forbidden}`);
+    }
+  });
+
+  test("Track C regressions: 0-file recommendation Add & analyze triggers initial intake (or direction grill when question is blank)", async (t) => {
+    const startIntakeSpy = t.mock.method(V2AgentRunner.prototype, "startOrchestratedIntakeRun");
+    const startDirectionSpy = t.mock.method(V2AgentRunner.prototype, "startDirectionRun");
+    const startReadNewSpy = t.mock.method(V2AgentRunner.prototype, "startReadNewSourcesRun");
+
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "addRecommendedSourceToProject",
+      async (_projId: string, projDir: string, recId: string) => {
+        const fetchedDir = path.join(projDir, "sources", "fetched");
+        await mkdir(fetchedDir, { recursive: true });
+        const relPath = `fetched/${recId}.csv`;
+        await writeFile(path.join(projDir, "sources", relPath), ASSAY_CSV, "utf8");
+        const now = new Date().toISOString();
+        const sha256 = createHash("sha256").update(ASSAY_CSV, "utf8").digest("hex");
+        const record: FetchedSourceRecord = {
+          relPath,
+          title: `Fetched ${recId}`,
+          requestedUrl: `https://example.org/${recId}.csv`,
+          finalUrl: `https://example.org/${recId}.csv`,
+          host: "example.org",
+          retrievedAt: now,
+          sha256,
+          sizeBytes: Buffer.byteLength(ASSAY_CSV, "utf8"),
+          kind: "table",
+          reason: "Test fetched recommendation",
+        };
+        const current = await readProject(projDir);
+        await writeProject(projDir, {
+          ...current,
+          fetchedSources: [...(current.fetchedSources ?? []), record],
+          updatedAt: now,
+        });
+        return { ok: true as const, relPath, record };
+      },
+    );
+
+    // 1. 0-file project WITH a research question: Add & analyze launches initial intake!
+    const withQ = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Zero File With Question",
+        question: "Does treatment raise assay values?",
+        startIntake: false,
+      },
+    });
+    assert.equal(withQ.status, 201);
+    const withQId = withQ.body.evaluated.project.id;
+
+    const addWithQ = await apiJson<{ ok: boolean; relPath: string; state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${withQId}/recommendations/rec-q1/add`,
+      { method: "POST", body: { analyze: true } },
+    );
+    assert.equal(addWithQ.status, 200);
+    assert.equal(addWithQ.body.ok, true);
+    assert.equal(addWithQ.body.relPath, "fetched/rec-q1.csv");
+    assert.equal(startIntakeSpy.mock.callCount(), 1, "0-file project with question must launch orchestrated intake");
+    assert.equal(startReadNewSpy.mock.callCount(), 0);
+
+    // 2. 0-file project with BLANK question: Add & analyze launches direction run!
+    const blankQ = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Zero File Blank Question",
+        question: "",
+        startIntake: false,
+      },
+    });
+    assert.equal(blankQ.status, 201);
+    const blankQId = blankQ.body.evaluated.project.id;
+
+    const addBlankQ = await apiJson<{ ok: boolean; relPath: string; state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${blankQId}/recommendations/rec-blank/add`,
+      { method: "POST", body: { analyze: true } },
+    );
+    assert.equal(addBlankQ.status, 200);
+    assert.equal(addBlankQ.body.ok, true);
+    assert.equal(startDirectionSpy.mock.callCount(), 1, "0-file project with blank question must launch direction run");
+  });
+
+  test("Track C regressions: export rejects 409 during active run, sanitizes check.json & guidance, excludes dismissed-only checks/sources, and replays .1% / +.2f / ,d / ,.1f format specs", async () => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Track C Export Study",
+        question: "Do exported bundles sanitize paths, guidance, dismissed checks, and verify all format specs?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    const activeCsvPath = path.join(projectDir, "sources", "active_data.csv");
+    const dismissedCsvPath = path.join(projectDir, "sources", "dismissed_only.csv");
+    await writeFile(activeCsvPath, ASSAY_CSV, "utf8");
+    await writeFile(dismissedCsvPath, "id,v\n1,99\n", "utf8");
+
+    const formatScript = [
+      "import argparse, json, sys, time",
+      "from pathlib import Path",
+      "",
+      "def main():",
+      "    parser = argparse.ArgumentParser()",
+      "    parser.add_argument('--params', required=True)",
+      "    parser.add_argument('--out', required=True)",
+      "    args = parser.parse_args()",
+      "    params = json.loads(Path(args.params).read_text(encoding='utf-8'))",
+      "    sleep_s = float(params.get('sleep_s', 0.0))",
+      "    if sleep_s > 0:",
+      "        time.sleep(sleep_s)",
+      "    print('Read /Users/alice/Projects/secret/script.py with HOME_DIR=/Users/alice')",
+      "    sys.stderr.write('Notice: /home/bob/private.csv /usr/bin/sandbox-exec -f /tmp/p.sb\\n')",
+      "    out = Path(args.out)",
+      "    out.mkdir(parents=True, exist_ok=True)",
+      "    payload = {",
+      "        'verdict': 'supports',",
+      "        'summary': 'Formatted metrics computed cleanly.',",
+      "        'metrics': {",
+      "            'rate': 0.195,",
+      "            'delta': 1.25,",
+      "            'n_obs': 12345,",
+      "            'big_val': 1234.56,",
+      "        },",
+      "    }",
+      "    (out / 'result.json').write_text(json.dumps(payload, indent=2) + '\\n', encoding='utf-8')",
+      "",
+      "if __name__ == '__main__':",
+      "    main()",
+      "",
+    ].join("\n");
+
+    const dismissedScript = [
+      "import argparse, json",
+      "from pathlib import Path",
+      "parser = argparse.ArgumentParser()",
+      "parser.add_argument('--params', required=True)",
+      "parser.add_argument('--out', required=True)",
+      "args = parser.parse_args()",
+      "out = Path(args.out)",
+      "out.mkdir(parents=True, exist_ok=True)",
+      "(out / 'result.json').write_text(json.dumps({'verdict': 'supports', 'summary': 'Dismissed check', 'metrics': {'x': 1}}), encoding='utf-8')",
+      "",
+    ].join("\n");
+
+    const now = new Date().toISOString();
+    const activeUnit = await extractCsvDataUnit(activeCsvPath, {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["active-c"],
+    });
+    const dismissedUnit = await extractCsvDataUnit(dismissedCsvPath, {
+      unitColumn: "id",
+      unitKind: "global",
+      cohortIds: ["dismissed-c"],
+    });
+
+    const fmtCheck: Check = {
+      id: "chk-fmt",
+      kind: "data",
+      title: "Format parity check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending",
+      dataUnit: activeUnit,
+      declaredInputs: ["active_data.csv"],
+      scriptPath: "checks/chk-fmt/script.py",
+      paramsPath: "checks/chk-fmt/params.json",
+      outDir: "checks/chk-fmt/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const dismissedCheck: Check = {
+      id: "chk-dismissed-only",
+      kind: "data",
+      title: "Dismissed-only check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending",
+      dataUnit: dismissedUnit,
+      declaredInputs: ["dismissed_only.csv"],
+      scriptPath: "checks/chk-dismissed-only/script.py",
+      paramsPath: "checks/chk-dismissed-only/params.json",
+      outDir: "checks/chk-dismissed-only/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    await writeCheckFiles(projectDir, fmtCheck, { script: formatScript, params: { sleep_s: 0 } });
+    await writeCheckFiles(projectDir, dismissedCheck, { script: dismissedScript, params: {} });
+
+    const activeClaim: Claim = {
+      id: "claim-fmt",
+      text: "Rate={{chk-fmt:rate:.1%}}, Delta={{chk-fmt:delta:+.2f}}, N={{chk-fmt:n_obs:,d}}, Big={{chk-fmt:big_val:,.1f}}.",
+      evidence: [{ checkId: "chk-fmt", role: "primary" }],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const dismissedClaim: Claim = {
+      id: "claim-dismissed-only",
+      text: "Dismissed claim referencing {{chk-dismissed-only:x:,d}}.",
+      evidence: [{ checkId: "chk-dismissed-only", role: "primary" }],
+      retiredAt: now,
+      retiredKind: "dismissed",
+      retiredReason: "Dismissed by scientist.",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const privateGuidance: ProjectGuidanceItem = {
+      id: "guid-private-1",
+      text: "Private PI focus note — do not export",
+      createdAt: now,
+    };
+
+    const dismissedFetchedPdfRel = "fetched/dismissed-paper.pdf";
+    await mkdir(path.join(projectDir, "sources", "fetched"), { recursive: true });
+    await writeFile(path.join(projectDir, "sources", dismissedFetchedPdfRel), "%PDF-1.4 dismissed\n", "utf8");
+    const dismissedFetchedHash = createHash("sha256").update("%PDF-1.4 dismissed\n", "utf8").digest("hex");
+    const dismissedFetchedRecord: FetchedSourceRecord = {
+      relPath: dismissedFetchedPdfRel,
+      title: "Dismissed-Only Fetched Paper",
+      requestedUrl: "https://example.org/dismissed-paper.pdf",
+      finalUrl: "https://example.org/dismissed-paper.pdf",
+      host: "example.org",
+      retrievedAt: now,
+      sha256: dismissedFetchedHash,
+      sizeBytes: 19,
+      kind: "paper",
+      reason: "Referenced only by dismissed claim",
+    };
+
+    const projInit = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projInit,
+      checks: { [fmtCheck.id]: fmtCheck, [dismissedCheck.id]: dismissedCheck },
+      claims: [activeClaim, dismissedClaim],
+      guidance: [privateGuidance],
+      fetchedSources: [dismissedFetchedRecord],
+    });
+
+    const ranFmt = await runSandboxedDataCheck(projectDir, fmtCheck.id, { sandboxMode: "os" });
+    assert.equal(ranFmt.check.verdict, "supports");
+    const ranDismissed = await runSandboxedDataCheck(projectDir, dismissedCheck.id, { sandboxMode: "os" });
+    assert.equal(ranDismissed.check.verdict, "supports");
+
+    // 1. Export MUST return 409 Conflict while a run is active on the project.
+    const slowParamsPromise = apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${projectId}/checks/${fmtCheck.id}/params`,
+      {
+        method: "PATCH",
+        body: { paramsPatch: { sleep_s: 0.7 } },
+      },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const exportWhileBusyDir = path.join(root, "export-busy");
+    const exportWhileBusy = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/export`, {
+      method: "POST",
+      body: { destinationFolder: exportWhileBusyDir },
+    });
+    assert.equal(exportWhileBusy.status, 409, "POST /export must return 409 while a run is active");
+    const slowDone = await slowParamsPromise;
+    assert.equal(slowDone.status, 200);
+
+    // Reset sleep_s back to 0 so replay is fast.
+    const resetParams = await apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${projectId}/checks/${fmtCheck.id}/params`,
+      {
+        method: "PATCH",
+        body: { paramsPatch: { sleep_s: 0 } },
+      },
+    );
+    assert.equal(resetParams.status, 200);
+
+    // 2. Clean export succeeds, stages atomically, omits guidance, excludes dismissed-only check/source,
+    //    sanitizes check.json lastRun, and replays .1% / +.2f / ,d / ,.1f cleanly.
+    const exportDest = path.join(root, "export-clean");
+    const exported = await apiJson<V2ExportResponse>(`/api/v2/projects/${projectId}/export`, {
+      method: "POST",
+      body: { destinationFolder: exportDest },
+    });
+    assert.equal(exported.status, 201);
+    assert.deepEqual(exported.body.exportedChecks, ["chk-fmt"]);
+    assert.deepEqual(exported.body.exportedSources, ["active_data.csv"]);
+    assert.ok(exported.body.skippedChecks?.some((s) => s.checkId === "chk-dismissed-only"));
+
+    // Dismissed-only source file, check, claim, and fetchedSource are completely omitted from the bundle!
+    await assert.rejects(() => stat(path.join(exported.body.exportFolder, "sources", "dismissed_only.csv")));
+    await assert.rejects(() => stat(path.join(exported.body.exportFolder, "checks", "chk-dismissed-only")));
+    assert.equal(exported.body.referenceSources, undefined, "Dismissed-only fetchedSources must not appear in referenceSources");
+
+    // Exported project.json, claims.json, DRAFT.md, DRAFT.html, and expected/manifest.json are generated
+    // from one consistent filtered snapshot: no private guidance, no dismissed claims/checks/fetchedSources.
+    const exportedProjectText = await readFile(path.join(exported.body.exportFolder, "project.json"), "utf8");
+    const exportedProjectJson = JSON.parse(exportedProjectText) as Record<string, unknown>;
+    assert.equal("guidance" in exportedProjectJson, false, "Exported project.json must omit private guidance");
+    assert.equal("fetchedSources" in exportedProjectJson, false, "Exported project.json must omit dismissed-only fetchedSources");
+    assert.equal(exportedProjectText.includes("Private PI focus note"), false);
+    assert.equal(exportedProjectText.includes("dismissed-paper.pdf"), false);
+
+    const exportedClaimsText = await readFile(path.join(exported.body.exportFolder, "claims.json"), "utf8");
+    const exportedClaimsJson = JSON.parse(exportedClaimsText) as { claims: Array<{ id: string }> };
+    assert.deepEqual(exportedClaimsJson.claims.map((c) => c.id), ["claim-fmt"]);
+    assert.equal(exportedClaimsText.includes("claim-dismissed-only"), false);
+    assert.equal(exportedClaimsText.includes("chk-dismissed-only"), false);
+
+    const exportedDraftMd = await readFile(path.join(exported.body.exportFolder, "DRAFT.md"), "utf8");
+    assert.equal(exportedDraftMd.includes("Private PI focus note"), false);
+    assert.equal(exportedDraftMd.includes("claim-dismissed-only"), false);
+    assert.equal(exportedDraftMd.includes("chk-dismissed-only"), false);
+
+    const exportedDraftHtml = await readFile(path.join(exported.body.exportFolder, "DRAFT.html"), "utf8");
+    assert.equal(exportedDraftHtml.includes("Private PI focus note"), false);
+    assert.equal(exportedDraftHtml.includes("claim-dismissed-only"), false);
+    assert.equal(exportedDraftHtml.includes("chk-dismissed-only"), false);
+
+    const exportedManifestText = await readFile(
+      path.join(exported.body.exportFolder, "expected", "manifest.json"),
+      "utf8",
+    );
+    assert.equal(exportedManifestText.includes("claim-dismissed-only"), false);
+    assert.equal(exportedManifestText.includes("chk-dismissed-only"), false);
+    assert.equal(exportedManifestText.includes("dismissed-paper.pdf"), false);
+
+    // Exported check.json strips HOME_DIR / sandbox profile / local usernames from lastRun, stdoutTail, and stderrTail.
+    const exportedCheckText = await readFile(
+      path.join(exported.body.exportFolder, "checks", "chk-fmt", "check.json"),
+      "utf8",
+    );
+    assert.equal(exportedCheckText.includes("HOME_DIR="), false, "Exported check.json must strip HOME_DIR=");
+    assert.equal(exportedCheckText.includes("sandbox-exec"), false, "Exported check.json must strip sandbox-exec");
+    assert.equal(exportedCheckText.includes("/Users/alice"), false, "Exported check.json must strip /Users/alice");
+    assert.equal(exportedCheckText.includes("alice"), false, "Exported check.json must strip macOS username from logs");
+    assert.equal(exportedCheckText.includes("/home/bob"), false, "Exported check.json must strip /home/bob");
+    assert.equal(exportedCheckText.includes("bob"), false, "Exported check.json must strip Linux username from logs");
+    const exportedCheckJson = JSON.parse(exportedCheckText) as {
+      lastRun: { command: string; args: string[]; stdoutTail?: string; stderrTail?: string };
+    };
+    assert.equal(exportedCheckJson.lastRun.command, "python3");
+    assert.deepEqual(exportedCheckJson.lastRun.args, ["script.py", "--params", "params.json", "--out", "out"]);
+    assert.ok(exportedCheckJson.lastRun.stdoutTail?.includes("~/Projects/secret/script.py"));
+
+    // Standalone Python replay passes cleanly with .1%, +.2f, ,d, ,.1f format specs!
+    const { stdout: replayStdout } = await execFileAsync("python3", [exported.body.runAllPath], {
+      cwd: exported.body.exportFolder,
+      encoding: "utf8",
+    });
+    const replayReport = JSON.parse(replayStdout) as {
+      ok: boolean;
+      resolvedLiveValues: Array<{ raw: string; formatted: string }>;
+      errors: string[];
+    };
+    assert.equal(replayReport.ok, true, `Expected clean replay, got errors: ${JSON.stringify(replayReport.errors)}`);
+    assert.deepEqual(
+      replayReport.resolvedLiveValues.map((v) => ({ raw: v.raw, formatted: v.formatted })),
+      [
+        { raw: "{{chk-fmt:rate:.1%}}", formatted: "19.5%" },
+        { raw: "{{chk-fmt:delta:+.2f}}", formatted: "+1.25" },
+        { raw: "{{chk-fmt:n_obs:,d}}", formatted: "12,345" },
+        { raw: "{{chk-fmt:big_val:,.1f}}", formatted: "1,234.6" },
+      ],
+    );
+
+    // 3. Tampering manifest check verdict must fail run_all.py loudly.
+    const manifestPath = path.join(exported.body.exportFolder, "expected", "manifest.json");
+    const origManifest = await readFile(manifestPath, "utf8");
+    const tamperedManifest = JSON.parse(origManifest) as { checks: Array<{ id: string; verdict: string }> };
+    tamperedManifest.checks[0]!.verdict = "contradicts";
+    await writeFile(manifestPath, `${JSON.stringify(tamperedManifest, null, 2)}\n`, "utf8");
+    await assert.rejects(
+      () => execFileAsync("python3", [exported.body.runAllPath], { cwd: exported.body.exportFolder, encoding: "utf8" }),
+      (err: unknown) => {
+        const stdout = String((err as { stdout?: unknown }).stdout ?? "");
+        assert.match(stdout, /verdict mismatch/i);
+        return true;
+      },
+    );
+  });
+
+  test("Track R2-C regressions: manual Stress-test uses saved project choice, quick-confound strips rowFingerprintCounts, and pre-synthesis robustness skips duplicate post-run allowance", async (t) => {
+    const assayPath = path.join(root, "r2c-assay.csv");
+    await writeFile(assayPath, ASSAY_CSV, "utf8");
+
+    // Create project with saved provider choice Codex (non-default second provider).
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "R2-C Provider & Robustness Study",
+        question: "Does treatment raise assay values?",
+        sourcePaths: [assayPath],
+        choice: { agentProgram: "Codex", model: "gpt-5.4" },
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    const now = new Date().toISOString();
+    const dataUnit = await extractCsvDataUnit(path.join(projectDir, "sources", "r2c-assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["r2c"],
+    });
+    const primaryCheck: Check = {
+      id: "chk-r2c-primary",
+      kind: "data",
+      title: "Primary assay check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending",
+      dataUnit,
+      declaredInputs: ["r2c-assay.csv"],
+      scriptPath: "checks/chk-r2c-primary/script.py",
+      paramsPath: "checks/chk-r2c-primary/params.json",
+      outDir: "checks/chk-r2c-primary/out",
+      design: {
+        input_csv: "r2c-assay.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+        },
+        group_columns: ["site"],
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, primaryCheck, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "r2c-assay.csv", scale: 1.0, min_diff: 5.0 },
+    });
+    const claim: Claim = {
+      id: "claim-r2c-1",
+      text: "Treated increases assay value by {{chk-r2c-primary:mean_diff:.1f}}.",
+      evidence: [{ checkId: "chk-r2c-primary", role: "primary" }],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const initProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...initProj,
+      checks: { [primaryCheck.id]: primaryCheck },
+      claims: [claim],
+    });
+    const ran = await runSandboxedDataCheck(projectDir, primaryCheck.id, { sandboxMode: "os" });
+    assert.equal(ran.check.verdict, "supports");
+
+    // 1. Astra #5: POST /quick-confound strips rowFingerprintCounts in its check response.
+    const confoundRes = await apiJson<{ state: V2ProjectStateResponse; check: Check }>(
+      `/api/v2/projects/${projectId}/claims/${claim.id}/quick-confound`,
+      {
+        method: "POST",
+        body: { column: "site" },
+      },
+    );
+    assert.equal(confoundRes.status, 200);
+    assert.deepEqual(
+      confoundRes.body.check.dataUnit.rowFingerprintCounts,
+      {},
+      "POST /quick-confound must strip dataUnit.rowFingerprintCounts to {}",
+    );
+
+    // 2. Astra #1: Manual POST /claims/:claimId/break-it with omitted body.choice resolves saved project choice (Codex).
+    let capturedBreakItChoice: unknown;
+    const origStartBreakIt = V2AgentRunner.prototype.startBreakItRun;
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startBreakItRun",
+      async function (
+        this: V2AgentRunner,
+        pId: string,
+        pDir: string,
+        cId: string,
+        choice: unknown,
+        opts: unknown,
+      ) {
+        capturedBreakItChoice = choice;
+        return origStartBreakIt.call(this, pId, pDir, cId, choice as never, opts as never);
+      },
+    );
+    const breakItRes = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/${claim.id}/break-it`,
+      {
+        method: "POST",
+        body: { mode: "agent" },
+      },
+    );
+    assert.equal(breakItRes.status, 202);
+    assert.deepEqual(
+      capturedBreakItChoice,
+      { agentProgram: "Codex", model: "gpt-5.4" },
+      "Manual Stress-test must pass the project's saved agentProgramChoice when body.choice is omitted",
+    );
+    // Wait for break-it run to settle before next assertion.
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // 3. Astra #19 + Fable #4: When outcome.ranPreSynthesisRobustness === true, post-run hook skips
+    //    runAutoDeterministicRobustnessForClaims so no second robustness budget runs after synthesis.
+    const detBreakItSpy = t.mock.method(V2AgentRunner.prototype, "runDeterministicBreakIt");
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startOrchestratedAskRun",
+      async () => {
+        const before = (await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`)).body.evaluated;
+        return {
+          runId: "ask-presynth-1",
+          report: {
+            id: "ask-presynth-1",
+            kind: "ask" as const,
+            label: "Ask",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+          },
+          done: Promise.resolve({
+            runId: "ask-presynth-1",
+            kind: "ask" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            ranPreSynthesisRobustness: true,
+            ingestion: {
+              before,
+              after: before,
+              diff: {
+                newlySupported: [],
+                newlyFragile: [],
+                newlyContradicted: [],
+                newlyStale: [],
+                newPendingChanges: [],
+                needsData: [],
+              },
+              addedCheckIds: [primaryCheck.id],
+              addedChangeIds: [],
+              executedCheckCount: 1,
+              keptFetchedFiles: [],
+            },
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+    const askRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Summarize results" },
+    });
+    assert.equal(askRes.status, 202);
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(
+      detBreakItSpy.mock.callCount(),
+      0,
+      "Post-run hook must skip runAutoDeterministicRobustnessForClaims when outcome.ranPreSynthesisRobustness === true",
+    );
+  });
+
+  test("Track R3-C regressions: Fable M2 staleQuestionAnswerIds, Astra #2 composer Web OFF guard, Astra #10a/b/c dismiss & export hardening, and Astra #11 Linux uv command mounts", async (t) => {
+    const csvPath = path.join(root, "r3c-assay.csv");
+    await writeFile(csvPath, ASSAY_CSV, "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "R3-C Regressions",
+        question: "Does treatment raise assay values?",
+        sourcePaths: [csvPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    const now = new Date().toISOString();
+    const dataUnit = await extractCsvDataUnit(path.join(projectDir, "sources", "r3c-assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["r3c"],
+    });
+    const q1Check: Check = {
+      id: "chk-r3c-q1",
+      kind: "data",
+      title: "Q1 primary check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending",
+      dataUnit,
+      declaredInputs: ["r3c-assay.csv"],
+      scriptPath: "checks/chk-r3c-q1/script.py",
+      paramsPath: "checks/chk-r3c-q1/params.json",
+      outDir: "checks/chk-r3c-q1/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const q2Check: Check = {
+      id: "chk-r3c-q2",
+      kind: "data",
+      title: "Q2 check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending",
+      dataUnit,
+      declaredInputs: ["r3c-assay.csv"],
+      scriptPath: "checks/chk-r3c-q2/script.py",
+      paramsPath: "checks/chk-r3c-q2/params.json",
+      outDir: "checks/chk-r3c-q2/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, q1Check, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "r3c-assay.csv", scale: 1.0, min_diff: 5.0 },
+    });
+    await writeCheckFiles(projectDir, q2Check, {
+      script: SCALABLE_SVG_SCRIPT,
+      params: { input_file: "r3c-assay.csv", scale: 1.0, min_diff: 5.0 },
+    });
+
+    const q1Claim: Claim = {
+      id: "claim-r3c-q1",
+      text: "Q1 finding: treatment raises value by {{chk-r3c-q1:mean_diff:.1f}}.",
+      questionIds: ["q-1"],
+      evidence: [{ checkId: "chk-r3c-q1", role: "primary" }],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const q2Claim: Claim = {
+      id: "claim-r3c-q2",
+      text: "Q2 finding: secondary effect is {{chk-r3c-q2:mean_diff:.1f}}.",
+      questionIds: ["q-2"],
+      evidence: [{ checkId: "chk-r3c-q2", role: "primary" }],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const baseProject = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProject,
+      checks: { [q1Check.id]: q1Check, [q2Check.id]: q2Check },
+      claims: [q1Claim, q2Claim],
+    });
+    await runSandboxedDataCheck(projectDir, q1Check.id, { sandboxMode: "os" });
+    await runSandboxedDataCheck(projectDir, q2Check.id, { sandboxMode: "os" });
+
+    // 1. Fable M2: staleQuestionAnswerIds uses isQuestionAnswerBasisStale so legacy unprefixed
+    //    answerBasis values are NOT falsely flagged stale, while mismatched v2: and refined: ARE flagged.
+    const afterChecksProj = await readProject(projectDir);
+    const afterChecksHashes = await readOnDiskCheckHashes(projectDir, afterChecksProj);
+    const afterChecksEval = evaluateProject(afterChecksProj, afterChecksHashes);
+    const currentQ4Basis = computeQuestionAnswerBasis(afterChecksEval, "q-4");
+
+    await writeProject(projectDir, {
+      ...afterChecksProj,
+      answerSummary: "Q1 live answer stays valid.",
+      directionBrief: {
+        status: "applied",
+        createdAt: now,
+        resolvedAt: now,
+        resolvedBy: "scientist",
+        questions: [
+          {
+            id: "dir-q1",
+            prompt: "Any private notes?",
+            effect: "focus",
+            groundedIn: ["r3c-assay.csv"],
+            options: [{ id: "opt-1", label: "Standard", recommended: true }],
+          },
+        ],
+        answers: {
+          "dir-q1": {
+            otherText: "PRIVATE FOCUS BRIEF RESPONSE — NEVER EXPORT",
+          },
+        },
+      },
+      questions: [
+        {
+          id: "q-1",
+          text: "Does treatment raise assay values?",
+          answerSummary: "Q1 live answer stays valid.",
+          answerBasis: "legacyunprefixed1234",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-2",
+          text: "What about secondary outcomes?",
+          answerSummary: "Q2 dismissed conclusion that must vanish.",
+          answerBasis: "v2:0000000000000000",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-3",
+          text: "Refined question?",
+          answerSummary: "Old answer before refinement.",
+          answerBasis: `refined:${now}`,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-4",
+          text: "Fresh question?",
+          answerSummary: "Fresh answer matching current basis.",
+          answerBasis: currentQ4Basis,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const stateBeforeDismiss = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(stateBeforeDismiss.status, 200);
+    const staleIds = stateBeforeDismiss.body.staleQuestionAnswerIds ?? [];
+    assert.equal(
+      staleIds.includes("q-1"),
+      false,
+      "Legacy unprefixed answerBasis on Q1 must NOT be flagged stale in staleQuestionAnswerIds",
+    );
+    assert.equal(
+      staleIds.includes("q-2"),
+      true,
+      "Mismatched v2: answerBasis on Q2 must be flagged stale",
+    );
+    assert.equal(
+      staleIds.includes("q-3"),
+      true,
+      "refined: answerBasis on Q3 must be flagged stale",
+    );
+    assert.equal(
+      staleIds.includes("q-4"),
+      false,
+      "Matching v2: answerBasis on Q4 must NOT be flagged stale",
+    );
+
+    // 2. Astra #10b (part 1): Dismissing Q2's only finding clears Q2's answerSummary & answerBasis
+    //    while preserving Q1's unaffected answerSummary.
+    const dismissedQ2 = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/${q2Claim.id}/dismiss`,
+      {
+        method: "POST",
+        body: { reason: "Q2 artifact" },
+      },
+    );
+    assert.equal(dismissedQ2.status, 200);
+    const q2AfterDismiss = (dismissedQ2.body.questions ?? []).find((q) => q.id === "q-2");
+    assert.equal(q2AfterDismiss?.answerSummary, undefined, "Dismissing Q2's only finding must clear Q2 answerSummary");
+    assert.equal(q2AfterDismiss?.answerBasis, undefined, "Dismissing Q2's only finding must clear Q2 answerBasis");
+    const q1AfterDismiss = (dismissedQ2.body.questions ?? []).find((q) => q.id === "q-1");
+    assert.equal(q1AfterDismiss?.answerSummary, "Q1 live answer stays valid.");
+    assert.equal(dismissedQ2.body.answerSummary, "Q1 live answer stays valid.");
+
+    // 3. Astra #10a & #10b (part 2): Even if a dismissed question still carries an answerSummary on disk,
+    //    Export omits directionBrief completely AND drops answers for questions with dismissed findings / 0 claims
+    //    across exported project.json, DRAFT.md, and DRAFT.html.
+    const persistedBeforeExport = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...persistedBeforeExport,
+      questions: (persistedBeforeExport.questions ?? []).map((q) =>
+        q.id === "q-2"
+          ? {
+              ...q,
+              answerSummary: "LEAKED Q2 DISMISSED ANSWER",
+              answerBasis: "v2:1111111111111111",
+            }
+          : q,
+      ),
+    });
+
+    const cleanExportDest = path.join(root, "r3c-export-clean");
+    const exportRes = await apiJson<V2ExportResponse>(`/api/v2/projects/${projectId}/export`, {
+      method: "POST",
+      body: { destinationFolder: cleanExportDest },
+    });
+    assert.equal(exportRes.status, 201);
+    const exportedProjJson = JSON.parse(
+      await readFile(path.join(exportRes.body.exportFolder, "project.json"), "utf8"),
+    ) as {
+      directionBrief?: unknown;
+      answerSummary?: string;
+      questions?: Array<{ id: string; answerSummary?: string; answerBasis?: string }>;
+    };
+    assert.equal(exportedProjJson.directionBrief, undefined, "Exported project.json must omit directionBrief");
+    assert.equal(exportedProjJson.answerSummary, "Q1 live answer stays valid.");
+    const exportedQ2 = exportedProjJson.questions?.find((q) => q.id === "q-2");
+    assert.equal(exportedQ2?.answerSummary, undefined, "Export must drop answerSummary for question with dismissed claims");
+    assert.equal(exportedQ2?.answerBasis, undefined, "Export must drop answerBasis for question with dismissed claims");
+    const exportedQ4 = exportedProjJson.questions?.find((q) => q.id === "q-4");
+    assert.equal(exportedQ4?.answerSummary, undefined, "Export must drop answerSummary for question with 0 live claims");
+
+    const exportedMd = await readFile(path.join(exportRes.body.exportFolder, "DRAFT.md"), "utf8");
+    const exportedHtml = await readFile(path.join(exportRes.body.exportFolder, "DRAFT.html"), "utf8");
+    assert.equal(exportedMd.includes("PRIVATE FOCUS BRIEF RESPONSE"), false);
+    assert.equal(exportedHtml.includes("PRIVATE FOCUS BRIEF RESPONSE"), false);
+    assert.equal(exportedMd.includes("LEAKED Q2 DISMISSED ANSWER"), false);
+    assert.equal(exportedHtml.includes("LEAKED Q2 DISMISSED ANSWER"), false);
+    assert.equal(exportedMd.includes("Q1 live answer stays valid."), true);
+
+    // 4. Astra #10c: Export fails loudly when a source file mutates between evaluation and staging
+    //    (verifies copied staged files against originally evaluated hashes, never re-hashing live disk).
+    const mutatedExportDest = path.join(root, "r3c-export-mutated");
+    const liveSourcePath = path.join(projectDir, "sources", "r3c-assay.csv");
+    const originalSourceBytes = await readFile(liveSourcePath, "utf8");
+    try {
+      await assert.rejects(
+        () =>
+          exportReproducibleBundle(projectDir, mutatedExportDest, {
+            readOnDiskHashesFn: async (dir, proj) => {
+              const hashes = await readOnDiskCheckHashes(dir, proj);
+              await writeFile(liveSourcePath, `${originalSourceBytes}S7,SiteD,treated,99.9\n`, "utf8");
+              return hashes;
+            },
+          }),
+        /changed during export/,
+        "Export must fail loudly when a source file mutates after evaluation before staging",
+      );
+      await assert.rejects(() => stat(mutatedExportDest), "Failed export must not publish destination directory");
+    } finally {
+      await writeFile(liveSourcePath, originalSourceBytes, "utf8");
+    }
+
+    // 5. Astra #11: Linux buildSandboxedCommand when command === uvPath (including symlink resolving outside $HOME)
+    //    binds ONLY the uv executable file & target, NEVER /opt/custom-cargo or ~/.cargo.
+    const uvSandboxRoot = path.join(root, "uv-symlink-sandbox");
+    const fakeHome = path.join(uvSandboxRoot, "home");
+    const fakeCargoDir = path.join(fakeHome, ".cargo");
+    const fakeCargoBin = path.join(fakeCargoDir, "bin");
+    const fakeOptCargoDir = path.join(uvSandboxRoot, "opt", "custom-cargo");
+    const fakeOptCargoBin = path.join(fakeOptCargoDir, "bin");
+    const fakeOptUv = path.join(fakeOptCargoBin, "uv");
+    const fakeCargoUvLink = path.join(fakeCargoBin, "uv");
+    await mkdir(fakeCargoBin, { recursive: true });
+    await mkdir(fakeOptCargoBin, { recursive: true });
+    await writeFile(fakeOptUv, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(fakeOptUv, 0o755);
+    await symlink(fakeOptUv, fakeCargoUvLink);
+
+    const linuxUvCmd = buildSandboxedCommand(
+      path.join(uvSandboxRoot, "board"),
+      path.join(uvSandboxRoot, "cache"),
+      fakeCargoUvLink,
+      ["sync"],
+      {
+        platform: "linux",
+        bwrapPath: "/usr/bin/bwrap",
+        homeDir: fakeHome,
+        pythonsFolder: path.join(uvSandboxRoot, "pythons"),
+        uvPath: fakeCargoUvLink,
+      },
+    );
+    const roBindTargets: string[] = [];
+    for (let i = 0; i < linuxUvCmd.args.length; i += 1) {
+      if (linuxUvCmd.args[i] === "--ro-bind" && i + 1 < linuxUvCmd.args.length) {
+        roBindTargets.push(linuxUvCmd.args[i + 1]!);
+      }
+    }
+    assert.ok(roBindTargets.includes(fakeCargoUvLink), "Must bind uv symlink file");
+    assert.ok(
+      roBindTargets.some((p) => p.endsWith(path.join("custom-cargo", "bin", "uv"))),
+      "Must bind resolved uv binary target file",
+    );
+    assert.equal(
+      roBindTargets.some((p) => p.endsWith("custom-cargo") || p.endsWith(path.join("custom-cargo", "bin"))),
+      false,
+      "Must NEVER mount /opt/custom-cargo or /opt/custom-cargo/bin directory for uv command",
+    );
+    assert.equal(
+      roBindTargets.some((p) => p === fakeCargoDir || p === fakeCargoBin || p.endsWith(".cargo") || p.endsWith(path.join(".cargo", "bin"))),
+      false,
+      "Must NEVER mount ~/.cargo or ~/.cargo/bin directory for uv command",
+    );
+
+    // Also test virtual /opt/custom-cargo/bin/uv path directly as command === uvPath.
+    const linuxVirtualUvCmd = buildSandboxedCommand(
+      "/tmp/board",
+      "/tmp/cache",
+      "/opt/custom-cargo/bin/uv",
+      ["--version"],
+      {
+        platform: "linux",
+        bwrapPath: "/usr/bin/bwrap",
+        homeDir: "/home/scientist",
+        pythonsFolder: "/home/scientist/.local/share/deep-dive/python",
+        uvPath: "/opt/custom-cargo/bin/uv",
+      },
+    );
+    const virtualRoBinds: string[] = [];
+    for (let i = 0; i < linuxVirtualUvCmd.args.length; i += 1) {
+      if (linuxVirtualUvCmd.args[i] === "--ro-bind" && i + 1 < linuxVirtualUvCmd.args.length) {
+        virtualRoBinds.push(linuxVirtualUvCmd.args[i + 1]!);
+      }
+    }
+    assert.ok(virtualRoBinds.includes("/opt/custom-cargo/bin/uv"));
+    assert.equal(virtualRoBinds.includes("/opt/custom-cargo"), false);
+    assert.equal(virtualRoBinds.includes("/opt/custom-cargo/bin"), false);
+
+    // 6. Astra #2: Composer search (POST /ask with allowWebSearch: true) MUST NOT launch startSearchRun
+    //    when persisted allowWebSearch is false, and MUST pass requirePersistedWebSearch: true when enabled.
+    let capturedSearchOpts: unknown;
+    const startSearchSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startSearchRun",
+      async (_pId: string, _pDir: string, opts?: unknown) => {
+        capturedSearchOpts = opts;
+        return {
+          runId: "search-r3c-1",
+          report: {
+            id: "search-r3c-1",
+            kind: "search" as const,
+            label: "Search",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+          },
+          done: Promise.resolve({
+            runId: "search-r3c-1",
+            kind: "search" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+            keptFetchedFiles: [],
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+
+    assert.equal((await readSearchState(projectDir)).allowWebSearch, false);
+    const blockedAskSearch = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: {
+        prompt: "Search PubMed for AGO2 CLASH papers",
+        allowWebSearch: true,
+      },
+    });
+    assert.equal(blockedAskSearch.status, 409, "POST /ask with allowWebSearch: true must reject when persisted Web is OFF");
+    assert.equal(startSearchSpy.mock.callCount(), 0, "startSearchRun must NOT be called when persisted allowWebSearch is false");
+
+    // Now enable persisted allowWebSearch -> POST /ask with allowWebSearch: true launches startSearchRun
+    // WITH requirePersistedWebSearch: true!
+    await setAllowWebSearch(projectDir, true);
+    const allowedAskSearch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: {
+        prompt: "Search PubMed for AGO2 CLASH papers",
+        allowWebSearch: true,
+      },
+    });
+    assert.equal(allowedAskSearch.status, 202);
+    assert.equal(startSearchSpy.mock.callCount(), 1);
+    assert.equal(
+      (capturedSearchOpts as { requirePersistedWebSearch?: boolean } | undefined)?.requirePersistedWebSearch,
+      true,
+      "Composer POST /ask search must ALWAYS pass requirePersistedWebSearch: true",
+    );
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // 7. Astra #8 HTTP scoping: POST /claims/:claimId/break-it defaults questionId to the target claim's question
+    //    and rejects mismatched questionId with 409; POST /ask rejects mismatched (claimId, questionId) with 409!
+    let capturedBreakItOpts: unknown;
+    const breakItSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startBreakItRun",
+      async (_pid: string, _pdir: string, _cid: string, _choice?: unknown, opts?: unknown) => {
+        capturedBreakItOpts = opts;
+        return {
+          runId: "breakit-r4-1",
+          report: {
+            id: "breakit-r4-1",
+            kind: "break-it" as const,
+            label: "Break-It",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+          },
+          done: Promise.resolve({
+            runId: "breakit-r4-1",
+            kind: "break-it" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+            keptFetchedFiles: [],
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+
+    const mismatchedAsk = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: {
+        prompt: "Test Q1 claim under Q2",
+        claimId: "claim-r3c-q1",
+        questionId: "q-2",
+      },
+    });
+    assert.equal(mismatchedAsk.status, 409, "POST /ask with mismatched (claimId, questionId) must return 409");
+
+    const mismatchedFocus = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: {
+        prompt: "Focus note on wrong question",
+        claimId: "claim-r3c-q1",
+        questionId: "q-2",
+        saveAsFocus: true,
+      },
+    });
+    assert.equal(
+      mismatchedFocus.status,
+      409,
+      "POST /ask with saveAsFocus: true and mismatched (claimId, questionId) must return 409",
+    );
+
+    let capturedAskOpts: unknown;
+    const askSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startOrchestratedAskRun",
+      async (_pid: string, _pdir: string, _prompt: string, opts?: unknown) => {
+        capturedAskOpts = opts;
+        return {
+          runId: "ask-r4-alltab-q2",
+          report: {
+            id: "ask-r4-alltab-q2",
+            kind: "ask" as const,
+            label: "Ask",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+          },
+          done: Promise.resolve({
+            runId: "ask-r4-alltab-q2",
+            kind: "ask" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+            keptFetchedFiles: [],
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+    const addLiveQ2ClaimRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: {
+        text: "Live Q2 hypothesis for All-tab targeting test.",
+        questionId: "q-2",
+      },
+    });
+    assert.equal(addLiveQ2ClaimRes.status, 201);
+    const liveQ2Claim = addLiveQ2ClaimRes.body.evaluated.claims.find(
+      (c) => c.claim.retiredAt === undefined && c.claim.questionIds?.includes("q-2"),
+    );
+    assert.ok(liveQ2Claim, "Expected newly added live Q2 claim");
+
+    const allTabQ2Ask = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: {
+        prompt: "Follow up on Q2 claim from All tab",
+        claimId: liveQ2Claim.claim.id,
+      },
+    });
+    assert.equal(allTabQ2Ask.status, 202);
+    assert.equal(askSpy.mock.callCount(), 1);
+    assert.equal(
+      (capturedAskOpts as { questionId?: string } | undefined)?.questionId,
+      "q-2",
+      "POST /ask targeting a Q2 claim with omitted questionId (All tab) must derive questionId q-2",
+    );
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // Astra Round 5 #8: Direct POST /search validates (claimId, questionId) mismatch (409) and derives q-2
+    // when targeting a Q2 claim without questionId so accepted findings land under Q2 (never Q1)!
+    const mismatchedDirectSearch = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/search`, {
+      method: "POST",
+      body: {
+        claimId: liveQ2Claim.claim.id,
+        questionId: "q-1",
+        kind: "papers",
+      },
+    });
+    assert.equal(
+      mismatchedDirectSearch.status,
+      409,
+      "Direct POST /search with mismatched (claimId, questionId) must return 409",
+    );
+
+    const searchCallsBeforeDirect = startSearchSpy.mock.callCount();
+    const directQ2Search = await apiJson<{ runId: string; state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${projectId}/search`,
+      {
+        method: "POST",
+        body: {
+          claimId: liveQ2Claim.claim.id,
+          kind: "papers",
+        },
+      },
+    );
+    assert.equal(directQ2Search.status, 202);
+    assert.equal(startSearchSpy.mock.callCount(), searchCallsBeforeDirect + 1);
+    assert.equal(
+      (capturedSearchOpts as { questionId?: string } | undefined)?.questionId,
+      "q-2",
+      "Direct POST /search targeting a Q2 claim without questionId must derive questionId q-2",
+    );
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const mismatchedBreakIt = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-r3c-q1/break-it`,
+      {
+        method: "POST",
+        body: { mode: "agent", questionId: "q-2" },
+      },
+    );
+    assert.equal(mismatchedBreakIt.status, 409, "POST /break-it with mismatched questionId must return 409");
+    assert.equal(breakItSpy.mock.callCount(), 0);
+
+    const defaultScopedBreakIt = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/claim-r3c-q1/break-it`,
+      {
+        method: "POST",
+        body: { mode: "agent" },
+      },
+    );
+    assert.equal(defaultScopedBreakIt.status, 202);
+    assert.equal(breakItSpy.mock.callCount(), 1);
+    assert.equal(
+      (capturedBreakItOpts as { questionId?: string } | undefined)?.questionId,
+      "q-1",
+      "POST /break-it without body.questionId must default questionId to the target claim's question",
+    );
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
     }
   });
 });

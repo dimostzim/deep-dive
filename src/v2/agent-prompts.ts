@@ -31,11 +31,106 @@ function escapeRegExp(value: string): string {
 }
 
 function isTechnicalColumnNameForScrub(col: string): boolean {
-  return col.includes("_") || col.length >= 8 || /[a-z][A-Z]/.test(col);
+  return col.includes("_") || col.includes("-") || /\d/.test(col) || /[a-z][A-Z]/.test(col);
+}
+
+function isTechnicalStemForQuestionRedaction(stem: string): boolean {
+  return stem.includes("_") || stem.includes("-") || /\d/.test(stem) || /[a-z][A-Z]/.test(stem);
+}
+
+/** Patterns identifying public web URLs (shielded before local-path scrubbing so URLs are never truncated or misclassified as local paths). Stops before backslashes and before `,`/`;` followed by whitespace or a local path root so adjacent paths like `https://example.org/study.pdf;C:\Users\...` are never swallowed. */
+const PUBLIC_URL_PATTERN =
+  /\b(?:https?|ftp):\/\/(?:[^\s"'`<>()[\]\\;,]|[,;](?![\s"'`<>()[\]\\]|(?:[A-Za-z]:[\\/]|~\/|\/))|\([^()\s"'`<>\\]*\))+/gi;
+
+function shieldPublicUrls(text: string): { shielded: string; urls: string[] } {
+  const urls: string[] = [];
+  PUBLIC_URL_PATTERN.lastIndex = 0;
+  const shielded = text.replace(PUBLIC_URL_PATTERN, (match) => {
+    const idx = urls.length;
+    urls.push(match);
+    return `\uE000DDURL${idx}\uE001`;
+  });
+  return { shielded, urls };
+}
+
+function restorePublicUrls(text: string, urls: readonly string[]): string {
+  if (urls.length === 0) return text;
+  return text.replace(/\uE000DDURL(\d+)\uE001/g, (_m, rawIdx: string) => {
+    const idx = Number(rawIdx);
+    return Number.isInteger(idx) && idx >= 0 && idx < urls.length ? urls[idx]! : "";
+  });
+}
+
+/** Patterns identifying quoted or unquoted local filesystem paths (including spaces, parentheses, brackets, commas, apostrophes, and Unicode segments), never matching URLs or gene/ratio pairs like TP53/IL-6. Uses disjoint single-atom alternatives to prevent catastrophic backtracking. */
+const PATH_TOK_SOURCE = String.raw`(?:[\p{L}\p{M}\p{N}._'+#@&-]|,(?= )|\([^()\r\n/\\]{1,40}\)|\[[^\[\]\r\n/\\]{1,40}\])+`;
+const PATH_EXT_LOOKAHEAD = String.raw`(?![\p{L}\p{M}\p{N}._'+#@&-]*\.[A-Za-z][A-Za-z0-9]{0,7} )`;
+const PATH_DIR_SEG_POSIX = String.raw`(?:(?:${PATH_EXT_LOOKAHEAD}${PATH_TOK_SOURCE} ){0,6}${PATH_TOK_SOURCE}\/)`;
+const PATH_DIR_SEG_ANY = String.raw`(?:(?:${PATH_EXT_LOOKAHEAD}${PATH_TOK_SOURCE} ){0,6}${PATH_TOK_SOURCE}[\\/])`;
+const PATH_FILE_SEG = String.raw`(?:(?:${PATH_EXT_LOOKAHEAD}${PATH_TOK_SOURCE} ){0,4}${PATH_TOK_SOURCE}\.[A-Za-z][A-Za-z0-9]{0,7})`;
+const PATH_BRACKET_ATOM = String.raw`(?:\([^()\r\n/\\]{1,40}\)|\[[^\[\]\r\n/\\]{1,40}\])`;
+const PATH_FINAL_DIR_CORE = String.raw`(?:[\p{Lu}][\p{L}\p{M}\p{N}._'+#@&-]*${PATH_BRACKET_ATOM}{0,2}|[\p{L}\p{M}.'+#@&]*[_0-9-][\p{L}\p{M}\p{N}._'+#@&-]*${PATH_BRACKET_ATOM}{0,2}|[\p{L}\p{M}\p{N}._'+#@&-]+${PATH_BRACKET_ATOM}{1,2})`;
+const PATH_FINAL_DIR_TOK = String.raw`(?:${PATH_FINAL_DIR_CORE}|${PATH_BRACKET_ATOM})`;
+const PATH_REQ_FINAL_DIR = String.raw`${PATH_FINAL_DIR_TOK}(?:[,;]? ${PATH_FINAL_DIR_TOK}){0,6}`;
+const PATH_OPT_FINAL_DIR = String.raw`(?:${PATH_REQ_FINAL_DIR})?`;
+
+const LOCAL_PATH_PATTERNS: readonly RegExp[] = [
+  // Quoted local paths (supporting escaped quotes and opposite quote chars like apostrophes inside "...").
+  /"(?:[A-Za-z]:[\\/]|~\/|\/)(?:\\.|[^"\r\n])+"/gu,
+  /'(?:[A-Za-z]:[\\/]|~\/|\/)(?:\\.|[^'\r\n])+'/gu,
+  /`(?:[A-Za-z]:[\\/]|~\/|\/)(?:\\.|[^`\r\n])+`/gu,
+  /"(?!https?:\/\/|ftp:\/\/)(?:\\.|[^"\r\n])*[\\/](?:\\.|[^"\r\n])+\.[A-Za-z][A-Za-z0-9]{0,7}"/gu,
+  /'(?!https?:\/\/|ftp:\/\/)(?:\\.|[^'\r\n])*[\\/](?:\\.|[^'\r\n])+\.[A-Za-z][A-Za-z0-9]{0,7}'/gu,
+  /`(?!https?:\/\/|ftp:\/\/)(?:\\.|[^`\r\n])*[\\/](?:\\.|[^`\r\n])+\.[A-Za-z][A-Za-z0-9]{0,7}`/gu,
+  // Unquoted Windows paths (with optional spaces/parentheses/apostrophes in segments).
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])[A-Za-z]:[\\\\/]${PATH_DIR_SEG_ANY}*${PATH_FILE_SEG}(?![\\p{L}\\p{M}\\p{N}_])`, "gu"),
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])[A-Za-z]:[\\\\/]${PATH_DIR_SEG_ANY}+${PATH_OPT_FINAL_DIR}`, "gu"),
+  /(?<![\p{L}\p{M}\p{N}_])[A-Za-z]:[\\/][^\s"'`),;\]}?!]+/gu,
+  // Unquoted home-relative ~/ paths.
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])~\\/${PATH_DIR_SEG_POSIX}*${PATH_FILE_SEG}(?![\\p{L}\\p{M}\\p{N}_])`, "gu"),
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])~\\/${PATH_DIR_SEG_POSIX}+${PATH_OPT_FINAL_DIR}`, "gu"),
+  /(?<![\p{L}\p{M}\p{N}_])~\/[^\s"'`),;\]}?!]+/gu,
+  // Unquoted absolute POSIX paths (/Users/..., /data/..., /SCRATCH/..., etc.) with spaces, balanced parens, commas, brackets, apostrophes.
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_:/\\\\])\\/${PATH_DIR_SEG_POSIX}+${PATH_FILE_SEG}(?![\\p{L}\\p{M}\\p{N}_])`, "gu"),
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_:/\\\\])\\/${PATH_DIR_SEG_POSIX}+${PATH_REQ_FINAL_DIR}`, "gu"),
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_:/\\\\])\\/${PATH_DIR_SEG_POSIX}{2,}`, "gu"),
+  new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_:/\\\\])\\/${PATH_TOK_SOURCE}(?:\\/${PATH_TOK_SOURCE})+`, "gu"),
+  // Unquoted relative multi-segment paths ending in a filename with extension (e.g. "Patient Smith (pilot)/assay.csv").
+  new RegExp(
+    `(?<![\\p{L}\\p{M}\\p{N}_:/\\\\])(?:(?:[\\p{Lu}][\\p{L}\\p{M}\\p{N}._'+#@&-]*|\\([^()\\r\\n/\\\\]{1,40}\\)) ){0,5}${PATH_TOK_SOURCE}[\\\\/]${PATH_DIR_SEG_ANY}*${PATH_FILE_SEG}(?![\\p{L}\\p{M}\\p{N}_])`,
+    "gu",
+  ),
+];
+
+/** Patterns identifying unpublished numeric measurements or template value refs (never years like 2023-2026 or gene symbols like TP53/IL-6). */
+const RAW_MEASURED_NUMBER_PATTERNS: readonly RegExp[] = [
+  /\{\{[^}]+\}\}/g,
+  /\b(?:p|q|r|r2|r\^2|n|sd|se|sem|iqr|or|hr|rr|auc|auroc|f1|ci|beta|mean|median|fold|log2fc|fc)\s*(?:<=|>=|≤|≥|=|<|>)\s*[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?(?:\s*[-–—−]\s*[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?)?/gi,
+  /(?<![A-Za-z0-9_.\-])[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)\s*(?:±|\+\/-)\s*(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)%?/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?(?:(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\.\d+|\d+[eE][+-]?\d+)(?:[eE][+-]?\d+)?%?|\d+\s*%)\s*[-–—−]\s*[-+]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?\d+\s*[-–—−]\s*[-+]?(?:(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\.\d+|\d+[eE][+-]?\d+)(?:[eE][+-]?\d+)?%?|\d+\s*%)/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+(?:[eE][+-]?\d+)?%?/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?\.\d+(?:[eE][+-]?\d+)?%?/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?\d{1,3}(?:,\d{3})+(?:[eE][+-]?\d+)?%?/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?\d+[eE][+-]?\d+/g,
+  /(?<![A-Za-z0-9_.\-])[-+]?(?:\d+(?:\.\d+)?|\.\d+)\s*%/g,
+];
+
+function containsRawMeasuredNumber(text: string): boolean {
+  const { shielded } = shieldPublicUrls(text);
+  for (const pattern of LOCAL_PATH_PATTERNS) {
+    pattern.lastIndex = 0;
+    if (pattern.test(shielded)) return true;
+  }
+  for (const pattern of RAW_MEASURED_NUMBER_PATTERNS) {
+    pattern.lastIndex = 0;
+    if (pattern.test(shielded)) return true;
+  }
+  return false;
 }
 
 interface WebSearchScrubMatcher {
   isSensitive(text: string): boolean;
+  redactQuestion(text: string): string;
 }
 
 function buildWebSearchScrubMatcher(
@@ -43,24 +138,41 @@ function buildWebSearchScrubMatcher(
   csvProfiles: readonly CsvProfile[] = [],
 ): WebSearchScrubMatcher {
   const fileSubstringTokens = new Set<string>();
+  const fileNamePatterns: RegExp[] = [];
+  const seenFileTokens = new Set<string>();
   const stemPatterns: RegExp[] = [];
+  const technicalStemPatterns: RegExp[] = [];
   const seenStems = new Set<string>();
   const columnNames = new Set<string>();
 
   const collectFile = (rawName: string): void => {
     const trimmed = rawName.trim();
     if (trimmed.length === 0) return;
-    fileSubstringTokens.add(trimmed.toLowerCase());
+    const lowerTrimmed = trimmed.toLowerCase();
+    fileSubstringTokens.add(lowerTrimmed);
+    if (!seenFileTokens.has(lowerTrimmed)) {
+      seenFileTokens.add(lowerTrimmed);
+      fileNamePatterns.push(new RegExp(escapeRegExp(trimmed), "gi"));
+    }
     const base = trimmed.split("/").pop() ?? trimmed;
     if (base.length > 0) {
-      fileSubstringTokens.add(base.toLowerCase());
+      const lowerBase = base.toLowerCase();
+      fileSubstringTokens.add(lowerBase);
+      if (!seenFileTokens.has(lowerBase)) {
+        seenFileTokens.add(lowerBase);
+        fileNamePatterns.push(new RegExp(escapeRegExp(base), "gi"));
+      }
       const dotIdx = base.lastIndexOf(".");
       if (dotIdx > 0) {
         const stem = base.slice(0, dotIdx);
         const lowerStem = stem.toLowerCase();
         if (stem.length >= 4 && !seenStems.has(lowerStem)) {
           seenStems.add(lowerStem);
-          stemPatterns.push(new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(stem)}(?![A-Za-z0-9_])`, "i"));
+          const stemRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(stem)}(?![A-Za-z0-9_])`, "i");
+          stemPatterns.push(stemRe);
+          if (isTechnicalStemForQuestionRedaction(stem)) {
+            technicalStemPatterns.push(new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(stem)}(?![A-Za-z0-9_])`, "gi"));
+          }
         }
       }
     }
@@ -89,6 +201,9 @@ function buildWebSearchScrubMatcher(
   const columnPatterns = Array.from(columnNames).map(
     (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "i"),
   );
+  const columnRedactPatterns = Array.from(columnNames).map(
+    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "gi"),
+  );
 
   return {
     isSensitive(text: string): boolean {
@@ -98,12 +213,51 @@ function buildWebSearchScrubMatcher(
       if (columnPatterns.some((re) => re.test(text))) return true;
       return false;
     },
+    redactQuestion(text: string): string {
+      // Shield public URLs first so DOI/PDF URLs are never truncated or corrupted by path/number patterns.
+      const { shielded, urls } = shieldPublicUrls(text);
+      let cleaned = shielded;
+      // Strip complete local paths BEFORE filename substitution so parent directory segments never survive.
+      for (const re of LOCAL_PATH_PATTERNS) {
+        re.lastIndex = 0;
+        cleaned = cleaned.replace(re, " ");
+      }
+      for (const re of fileNamePatterns) {
+        cleaned = cleaned.replace(re, " ");
+      }
+      for (const re of technicalStemPatterns) {
+        cleaned = cleaned.replace(re, " ");
+      }
+      for (const re of columnRedactPatterns) {
+        cleaned = cleaned.replace(re, " ");
+      }
+      // Run measured-number redaction to a fixed point (at least 2 passes, max 4) so adjacent/range tokens leave zero residue.
+      for (let pass = 0; pass < 4; pass += 1) {
+        let next = cleaned;
+        for (const re of RAW_MEASURED_NUMBER_PATTERNS) {
+          re.lastIndex = 0;
+          next = next.replace(re, " ");
+        }
+        if (pass >= 1 && next === cleaned) {
+          cleaned = next;
+          break;
+        }
+        cleaned = next;
+      }
+      cleaned = restorePublicUrls(cleaned, urls);
+      return cleaned
+        .replace(/\(\s*[,;:\s]*\)/g, " ")
+        .replace(/\s+([?,.;:])/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+    },
   };
 }
 
 /**
- * Returns `text` trimmed if it does not leak uploaded filenames (or stems >= 4 chars)
- * or technical snake_case/camelCase/long column names; otherwise returns `undefined`.
+ * Returns `text` trimmed if it does not leak uploaded filenames (or stems >= 4 chars),
+ * technical snake_case/camelCase/long column names, or raw measured numeric statistics;
+ * otherwise returns `undefined`.
  */
 export function scrubTextForWebSearch(
   text: string | undefined,
@@ -113,15 +267,31 @@ export function scrubTextForWebSearch(
   if (typeof text !== "string") return undefined;
   const trimmed = text.trim();
   if (trimmed.length === 0) return undefined;
+  if (containsRawMeasuredNumber(trimmed)) return undefined;
   const matcher = buildWebSearchScrubMatcher(sources, csvProfiles);
   return matcher.isSensitive(trimmed) ? undefined : trimmed;
 }
 
 /**
+ * Removes any accidentally embedded filenames, technical stems/column names, or raw measured
+ * numeric statistics from a project question before writing `search-brief.json`.
+ */
+export function scrubQuestionForWebSearch(
+  question: string | undefined,
+  sources: readonly V2SourceInfo[] = [],
+  csvProfiles: readonly CsvProfile[] = [],
+): string {
+  if (typeof question !== "string") return "";
+  const trimmed = question.trim();
+  if (trimmed.length === 0) return "";
+  const matcher = buildWebSearchScrubMatcher(sources, csvProfiles);
+  return matcher.redactQuestion(trimmed);
+}
+
+/**
  * Keeps only project-level Focus guidance items (`claimId === undefined`) that do NOT mention
- * any uploaded source filename (full name or stem >= 4 chars) or technical snake_case/camelCase
- * column name (containing `_`, camelCase, or length >= 8), without dropping notes over short
- * common English column names like `age`, `sex`, `id`, `site`, `type`, or `value`.
+ * any uploaded source filename (full name or stem >= 4 chars), technical column name (containing
+ * `_`, `-`, digits, or camelCase), unpublished numeric measurements, or local absolute paths.
  */
 export function scrubFocusNotesForWebSearch(
   guidance: readonly ProjectGuidanceItem[] | undefined,
@@ -137,7 +307,7 @@ export function scrubFocusNotesForWebSearch(
     if (item.claimId !== undefined) continue;
     const trimmed = item.text.trim();
     if (trimmed.length === 0) continue;
-    if (matcher.isSensitive(trimmed)) continue;
+    if (containsRawMeasuredNumber(trimmed) || matcher.isSensitive(trimmed)) continue;
     const lower = trimmed.toLowerCase();
     if (seen.has(lower)) continue;
     seen.add(lower);

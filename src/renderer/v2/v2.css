@@ -827,6 +827,10 @@
   border-radius: var(--radius-md);
 }
 
+.v2-project-row--error:hover {
+  background: transparent;
+}
+
 .v2-project-row-main {
   flex: 1;
   min-width: 0;
@@ -834,6 +838,26 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.v2-project-row-main:disabled {
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+
+.v2-project-error-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--error-soft);
+  color: var(--error-text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .v2-project-row-head {
@@ -976,6 +1000,13 @@
 
 .v2-error-banner-text {
   flex: 1;
+}
+
+.v2-error-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 /* ---------- Morning Briefing Banner ---------- */
@@ -4508,6 +4539,13 @@
   border-radius: var(--radius-md);
 }
 
+.v2-finding-card:focus-visible,
+.v2-ruled-out-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-md);
+}
+
 .v2-finding-card--selected {
   background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
   border-radius: var(--radius-md);
@@ -6699,6 +6737,14 @@
   font-size: 11.5px;
   font-weight: 500;
   color: var(--muted);
+}
+
+.v2-answer-rerun-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .v2-all-answers-list {

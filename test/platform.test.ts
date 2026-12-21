@@ -159,17 +159,17 @@ test("buildSandboxedCommand builds sandbox-exec on macOS, bubblewrap on Linux, a
   });
   assert.equal(linuxCmd.command, "/usr/bin/bwrap");
   assert.equal(linuxCmd.isBubblewrap, true);
-  assert.deepEqual(linuxCmd.args.slice(0, 12), [
-    "--ro-bind", "/", "/",
-    "--dev", "/dev",
-    "--proc", "/proc",
-    "--tmpfs", "/run",
-    "--tmpfs", "/tmp",
-    "--unshare-ipc",
-  ]);
-  assert.deepEqual(linuxCmd.args.slice(-17), [
+  // Allowlisted system runtime binds only — never mounts `/` or `$HOME`.
+  assert.ok(!linuxCmd.args.some((arg, i) => arg === "--ro-bind" && linuxCmd.args[i + 1] === "/"));
+  assert.ok(linuxCmd.args.some((arg, i) => arg === "--ro-bind" && linuxCmd.args[i + 1] === "/usr"));
+  assert.ok(linuxCmd.args.some((arg, i) => arg === "--dev" && linuxCmd.args[i + 1] === "/dev"));
+  assert.ok(linuxCmd.args.some((arg, i) => arg === "--proc" && linuxCmd.args[i + 1] === "/proc"));
+  assert.ok(linuxCmd.args.some((arg, i) => arg === "--tmpfs" && linuxCmd.args[i + 1] === "/tmp"));
+  assert.ok(linuxCmd.args.includes("--unshare-ipc"));
+  assert.deepEqual(linuxCmd.args.slice(-19), [
     "--bind", "/boards/b1", "/boards/b1",
     "--bind", "/data/cache", "/data/cache",
+    "--remount-ro", "/",
     "--remount-ro", "/run",
     "--remount-ro", "/tmp",
     "--unshare-pid",

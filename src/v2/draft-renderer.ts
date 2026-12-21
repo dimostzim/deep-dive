@@ -564,6 +564,28 @@ export function formatClaimProsePlain(
   return stripClaimProsePrefix(resolved);
 }
 
+export function formatAnswerProsePlain(
+  rawAnswer: string,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): string {
+  const resolved = resolveTextWithLiveValues(rawAnswer, checks, {
+    ...(checkFreshness !== undefined ? { checkFreshness } : {}),
+  });
+  return resolved
+    // Collapse redundant placeholder ranges (e.g. "[needs rerun]–[needs rerun]" -> "[needs rerun]").
+    .replace(
+      /(\[(?:needs rerun|value unavailable)\])(?:\s*(?:[%×]|x\b))?\s*(?:[-–—]|to)\s*\1(?:\s*(?:[%×]|x\b))?/gi,
+      "$1",
+    )
+    // Strip signs directly attached to placeholders (e.g. "+[needs rerun]" -> "[needs rerun]").
+    .replace(/[+\-±~](?=\[(?:needs rerun|value unavailable)\])/g, "")
+    // Strip trailing percentage or multiplier units directly attached to placeholders (e.g. "[needs rerun]%" -> "[needs rerun]").
+    .replace(/(\[(?:needs rerun|value unavailable)\])(?:\s*%|(?:\s*×|x\b))/gi, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 export function truncatePlainText(text: string, maxLen = 72): string {
   const clean = stripClaimProsePrefix(text).replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
@@ -635,7 +657,7 @@ const PLAIN_OUTCOME_LABELS: Record<PlainOutcomeTone, string> = {
   retired: "Dismissed",
   "needs-data": "Needs data",
   "papers-disagree": "Papers disagree",
-  reported: "Supported",
+  reported: "Reported",
   stale: "Needs rerun",
   inconclusive: "Inconclusive",
   "not-tested": "Untested",
@@ -650,22 +672,79 @@ export interface RobustnessSummary {
   checkIds: string[];
 }
 
-function gradeIntervalPredictionBrowser(
+export function collectSharedCompetingBoundaries(
+  claim: Claim,
+  metric: string,
+  allClaims?: readonly Claim[],
+): Set<number> {
+  const shared = new Set<number>();
+  const groupId = claim.competingGroupId;
+  if (groupId === undefined || groupId.trim().length === 0 || allClaims === undefined) {
+    return shared;
+  }
+  const ownBounds = new Set<number>();
+  for (const link of claim.evidence) {
+    if (link.predicts?.metric !== metric) continue;
+    if (typeof link.predicts.low === "number" && Number.isFinite(link.predicts.low)) {
+      ownBounds.add(link.predicts.low);
+    }
+    if (typeof link.predicts.high === "number" && Number.isFinite(link.predicts.high)) {
+      ownBounds.add(link.predicts.high);
+    }
+  }
+  if (ownBounds.size === 0) {
+    return shared;
+  }
+  for (const other of allClaims) {
+    if (other.id === claim.id || other.retiredAt !== undefined || other.competingGroupId !== groupId) {
+      continue;
+    }
+    for (const otherLink of other.evidence) {
+      if (otherLink.predicts?.metric !== metric) continue;
+      const otherLow = otherLink.predicts.low;
+      const otherHigh = otherLink.predicts.high;
+      if (typeof otherLow === "number" && Number.isFinite(otherLow) && ownBounds.has(otherLow)) {
+        shared.add(otherLow);
+      }
+      if (typeof otherHigh === "number" && Number.isFinite(otherHigh) && ownBounds.has(otherHigh)) {
+        shared.add(otherHigh);
+      }
+    }
+  }
+  return shared;
+}
+
+export function gradeIntervalPredictionBrowser(
   interval: MetricInterval,
   prediction: MetricPrediction,
-): CheckVerdict {
+  sharedBoundaryValues?: ReadonlySet<number>,
+): "supports" | "contradicts" | "inconclusive" {
   const predLow = prediction.low ?? -Infinity;
   const predHigh = prediction.high ?? Infinity;
-  if (interval.low >= predLow && interval.high <= predHigh) {
-    return "supports";
-  }
   if (interval.high < predLow || interval.low > predHigh) {
     return "contradicts";
+  }
+  if (
+    sharedBoundaryValues !== undefined &&
+    sharedBoundaryValues.size > 0 &&
+    interval.low === interval.high &&
+    predLow < predHigh &&
+    (interval.low === predLow || interval.high === predHigh) &&
+    sharedBoundaryValues.has(interval.low)
+  ) {
+    return "inconclusive";
+  }
+  if (interval.low >= predLow && interval.high <= predHigh) {
+    return "supports";
   }
   return "inconclusive";
 }
 
-function resolveEffectiveLinkVerdict(check: Check, link: ClaimEvidenceLink): CheckVerdict {
+export function resolveEffectiveLinkVerdict(
+  check: Check,
+  link: ClaimEvidenceLink,
+  sharedBoundaryValues?: ReadonlySet<number>,
+): CheckVerdict {
   if (check.kind === "data" && link.predicts !== undefined) {
     if (check.verdict === "failed" || check.verdict === "stale") {
       return check.verdict;
@@ -678,13 +757,30 @@ function resolveEffectiveLinkVerdict(check: Check, link: ClaimEvidenceLink): Che
     if (!interval) {
       return "inconclusive";
     }
-    return gradeIntervalPredictionBrowser(interval, link.predicts);
+    return gradeIntervalPredictionBrowser(interval, link.predicts, sharedBoundaryValues);
   }
   if (link.direction === "opposite") {
     if (check.verdict === "supports") return "contradicts";
     if (check.verdict === "contradicts") return "supports";
   }
   return check.verdict;
+}
+
+export function resolveEffectiveCheckVerdictForClaim(
+  claim: Claim,
+  check: Check,
+  allClaims?: readonly Claim[],
+  linkOverride?: ClaimEvidenceLink,
+): CheckVerdict {
+  const link = linkOverride ?? claim.evidence.find((e) => e.checkId === check.id);
+  if (!link) {
+    return check.verdict;
+  }
+  const sharedBoundaries =
+    link.predicts !== undefined
+      ? collectSharedCompetingBoundaries(claim, link.predicts.metric, allClaims)
+      : undefined;
+  return resolveEffectiveLinkVerdict(check, link, sharedBoundaries);
 }
 
 export function classifyRetiredKind(
@@ -756,19 +852,84 @@ function hasOverridingPrimaryOrReplicationDataVerdict(
 function hasSupportingPassageEvidence(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
 ): boolean {
-  if ((evaluated.supportingPassageCheckIds?.length ?? 0) > 0) {
-    return true;
+  if (evaluated.supportingPassageCheckIds !== undefined) {
+    return evaluated.supportingPassageCheckIds.some((checkId) => {
+      if (checkFreshness !== undefined && Object.hasOwn(checkFreshness, checkId) && checkFreshness[checkId]?.isStale) {
+        return false;
+      }
+      const check = checks !== undefined && Object.hasOwn(checks, checkId) ? checks[checkId] : undefined;
+      if (check !== undefined && (check.verdict === "stale" || check.verdict === "failed")) {
+        return false;
+      }
+      return true;
+    });
+  }
+  // When dynamic freshness metadata is present, trust evaluated.supportingPassageCheckIds exclusively
+  // and never fall back to raw stale check.verdict on replaced or stale context papers.
+  if (checkFreshness !== undefined) {
+    return false;
   }
   if (checks === undefined) return false;
   for (const link of evaluated.claim.evidence) {
     if (!Object.hasOwn(checks, link.checkId)) continue;
     const check = checks[link.checkId];
-    if (check === undefined || check.kind !== "passage" || check.verdict === "stale") continue;
+    if (check === undefined || check.kind !== "passage" || check.verdict === "stale" || check.verdict === "failed") {
+      continue;
+    }
     const effective = resolveEffectiveLinkVerdict(check, link);
     if (effective === "supports") return true;
   }
   return false;
+}
+
+function hasOnlyPassageSupport(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): boolean {
+  if (!hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
+    return false;
+  }
+  if (evaluated.supportingCheckIds.length === 0) {
+    return true;
+  }
+  if (evaluated.measuredDataK !== undefined && evaluated.measuredDataK === 0) {
+    return true;
+  }
+  if (checks !== undefined) {
+    return evaluated.supportingCheckIds.every((id) => {
+      const check = Object.hasOwn(checks, id) ? checks[id] : undefined;
+      return check !== undefined && check.kind === "passage";
+    });
+  }
+  const passageIds = new Set(evaluated.supportingPassageCheckIds ?? []);
+  return evaluated.supportingCheckIds.every((id) => passageIds.has(id));
+}
+
+function hasMeasuredDataReplication(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): boolean {
+  if (evaluated.primaryStatus !== "replicated") {
+    return false;
+  }
+  if (hasOnlyPassageSupport(evaluated, checks, checkFreshness)) {
+    return false;
+  }
+  if (evaluated.measuredDataK !== undefined) {
+    return evaluated.measuredDataK >= 2;
+  }
+  if (checks !== undefined) {
+    const supportingDataCount = evaluated.supportingCheckIds.filter((id) => {
+      const check = Object.hasOwn(checks, id) ? checks[id] : undefined;
+      return check !== undefined && check.kind === "data";
+    }).length;
+    return supportingDataCount >= 2;
+  }
+  return true;
 }
 
 export function resolvePlainOutcomeTone(
@@ -790,8 +951,11 @@ export function resolvePlainOutcomeTone(
   if (evaluated.primaryStatus === "contradicted") {
     return "ruled-out";
   }
-  if (evaluated.primaryStatus === "replicated" || evaluated.primaryStatus === "observed") {
-    return "held";
+  if (evaluated.primaryStatus === "replicated") {
+    return hasOnlyPassageSupport(evaluated, checks, checkFreshness) ? "reported" : "held";
+  }
+  if (evaluated.primaryStatus === "observed") {
+    return hasOnlyPassageSupport(evaluated, checks, checkFreshness) ? "reported" : "held";
   }
   if (evaluated.primaryStatus === "fragile") {
     return "fragile";
@@ -799,7 +963,7 @@ export function resolvePlainOutcomeTone(
   if (evaluated.primaryStatus === "stale") {
     return "stale";
   }
-  if (hasSupportingPassageEvidence(evaluated, checks)) {
+  if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
     return "reported";
   }
   if (getEffectiveNeedsData(evaluated, checks) !== undefined) {
@@ -938,7 +1102,7 @@ export function formatPlainOutcomeLabel(
     return formatRetiredKindLabel(classifyRetiredKind(evaluated.claim, evaluated.predicates));
   }
   const tone = resolvePlainOutcomeTone(evaluated, checks, checkFreshness);
-  if (tone === "held" && evaluated.primaryStatus === "replicated") {
+  if (tone === "held" && hasMeasuredDataReplication(evaluated, checks, checkFreshness)) {
     return "Replicated";
   }
   return PLAIN_OUTCOME_LABELS[tone];
@@ -1047,6 +1211,16 @@ export function formatClaimStatusLabel(
   if (tone === "needs-data") {
     return "Needs data";
   }
+  if (tone === "replicated") {
+    if (hasOnlyPassageSupport(evaluated, checks)) {
+      return "Reported";
+    }
+    if (!hasMeasuredDataReplication(evaluated, checks)) {
+      return "Supported";
+    }
+  } else if (tone === "observed" && hasOnlyPassageSupport(evaluated, checks)) {
+    return "Reported";
+  }
   return PLAIN_PRIMARY_STATUS_LABELS[tone];
 }
 
@@ -1117,6 +1291,15 @@ export function formatClaimWhySentence(
       return "Rejected by evidence.";
     }
     case "replicated":
+      if (hasOnlyPassageSupport(evaluated, checks, checkFreshness)) {
+        return "Reported in linked papers; not yet tested against raw data.";
+      }
+      if (!hasMeasuredDataReplication(evaluated, checks, checkFreshness)) {
+        if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
+          return "Seen in one dataset and reported in linked papers; not yet repeated in a second independent dataset.";
+        }
+        return "Seen in one dataset; not yet repeated in independent data.";
+      }
       return "Repeated in independent data and survived attempts to break it.";
     case "fragile": {
       const firstBreakIt = evaluated.breakItSummaries[0];
@@ -1128,12 +1311,22 @@ export function formatClaimWhySentence(
     case "stale":
       return "Inputs or code changed since this check last ran; needs rerun.";
     case "observed":
+      if (hasOnlyPassageSupport(evaluated, checks, checkFreshness)) {
+        return "Reported in linked papers; not yet tested against raw data.";
+      }
+      if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
+        const dataK = evaluated.measuredDataK ?? evaluated.predicates.K;
+        if (dataK >= 2) {
+          return "Seen across independent datasets, but not yet stress-tested.";
+        }
+        return "Seen in one dataset and reported in linked papers; not yet repeated in a second independent dataset.";
+      }
       if (evaluated.predicates.K >= 2) {
         return "Seen across independent datasets, but not yet stress-tested.";
       }
       return "Seen in one dataset; not yet repeated in independent data.";
     case "untested":
-      if (hasSupportingPassageEvidence(evaluated, checks)) {
+      if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
         return "Reported in linked papers; not yet tested against raw data.";
       }
       if (effectiveNeedsData !== undefined) {
@@ -1362,6 +1555,165 @@ function getRenderClaimQuestionIds(claim: Claim, primaryQuestionId: string): str
   }
   return [primaryQuestionId];
 }
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+// Pure-JS FIPS 180-4 SHA-256 so draft-renderer.ts stays browser-safe while matching Node's sha256Text identically.
+function sha256HexBrowser(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15]!;
+      const w2 = w[i - 2]!;
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+export const QUESTION_ANSWER_BASIS_PREFIX = "v2:";
+
+/**
+ * Builds the canonical serialized basis string for a Question's answer freshness fingerprint.
+ * Shared by store.ts (Node sha256Text) and draft-renderer.ts (browser-safe SHA-256).
+ */
+export function buildQuestionAnswerBasisInput(evaluated: EvaluatedProject, questionId: string): string {
+  const questions = getRenderQuestions(evaluated.project);
+  const primaryQuestionId = questions[0]?.id ?? "q-1";
+  const entries: string[] = [];
+  for (const ev of evaluated.claims) {
+    if (ev.claim.retiredAt !== undefined) continue;
+    const qIds = getRenderClaimQuestionIds(ev.claim, primaryQuestionId);
+    if (!qIds.includes(questionId)) continue;
+    const evidenceParts = ev.claim.evidence
+      .map((link) => {
+        const check = Object.hasOwn(evaluated.project.checks, link.checkId)
+          ? evaluated.project.checks[link.checkId]
+          : undefined;
+        const sortedInputHashes = check?.lastRun?.inputHashes
+          ? Object.entries(check.lastRun.inputHashes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          : [];
+        const isStale =
+          Object.hasOwn(evaluated.checkFreshness, link.checkId) &&
+          evaluated.checkFreshness[link.checkId]?.isStale === true;
+        return JSON.stringify({
+          checkId: link.checkId,
+          role: link.role,
+          direction: link.direction ?? null,
+          predicts: link.predicts ?? null,
+          verdict: check?.verdict ?? null,
+          isStale,
+          resultHash: check?.lastRun?.resultHash ?? null,
+          paramsHash: check?.lastRun?.paramsHash ?? null,
+          inputHashes: sortedInputHashes,
+          passageSourceHash: check?.passage?.sourceHash ?? null,
+        });
+      })
+      .sort();
+    entries.push(
+      JSON.stringify({
+        claimId: ev.claim.id,
+        text: ev.claim.text,
+        primaryStatus: ev.primaryStatus,
+        evidence: evidenceParts,
+      }),
+    );
+  }
+  entries.sort();
+  return entries.join("\n");
+}
+
+export function computeQuestionAnswerBasisBrowser(evaluated: EvaluatedProject, questionId: string): string {
+  return `${QUESTION_ANSWER_BASIS_PREFIX}${sha256HexBrowser(buildQuestionAnswerBasisInput(evaluated, questionId)).slice(0, 16)}`;
+}
+
+export function isQuestionAnswerBasisStale(evaluated: EvaluatedProject, question: ProjectQuestion): boolean {
+  if (question.answerSummary === undefined || question.answerSummary.trim().length === 0) {
+    return false;
+  }
+  const basis = question.answerBasis?.trim();
+  if (basis === undefined || basis.length === 0) {
+    return false;
+  }
+  if (basis.startsWith("refined:")) {
+    return true;
+  }
+  if (!basis.startsWith(QUESTION_ANSWER_BASIS_PREFIX)) {
+    // Legacy unprefixed answerBasis values predate the v2: schema; do not flash false warnings.
+    return false;
+  }
+  return computeQuestionAnswerBasisBrowser(evaluated, question.id) !== basis;
+}
+
+const STALE_ANSWER_MARKDOWN_NOTE = "*(Answer may be out of date — rerun synthesis to refresh)*";
+const STALE_ANSWER_HTML_NOTE =
+  '<div class="answer-stale-note"><em>(Answer may be out of date — rerun synthesis to refresh)</em></div>';
 
 function renderOverviewMarkdownLines(resolvedOverview: string): string[] {
   const rawLines = resolvedOverview
@@ -1730,7 +2082,12 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
       lines.push(`### ${label}: ${sanitizeMarkdownInline(resolveInline(q.text))}`);
       lines.push("");
       if (q.answerSummary !== undefined && q.answerSummary.trim().length > 0) {
-        lines.push(`**Answer:** ${sanitizeMarkdownInline(resolveInline(q.answerSummary.trim()))}`);
+        const resolvedQAnswer = formatAnswerProsePlain(q.answerSummary.trim(), project.checks, checkFreshness);
+        lines.push(`**Answer:** ${sanitizeMarkdownInline(resolvedQAnswer)}`);
+        if (isQuestionAnswerBasisStale(evaluated, q)) {
+          lines.push("");
+          lines.push(STALE_ANSWER_MARKDOWN_NOTE);
+        }
         lines.push("");
       }
     }
@@ -1741,10 +2098,15 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
     lines.push("");
 
     if (project.answerSummary !== undefined && project.answerSummary.trim().length > 0) {
-      const resolvedAnswer = resolveInline(project.answerSummary);
+      const resolvedAnswer = formatAnswerProsePlain(project.answerSummary, project.checks, checkFreshness);
+      const q0 = renderQuestions[0];
       lines.push("## Answer");
       lines.push("");
       lines.push(sanitizeMarkdownInline(resolvedAnswer));
+      if (q0 !== undefined && isQuestionAnswerBasisStale(evaluated, q0)) {
+        lines.push("");
+        lines.push(STALE_ANSWER_MARKDOWN_NOTE);
+      }
       lines.push("");
     }
   }
@@ -2371,7 +2733,7 @@ export function renderDraftHtml(
         const qCross = crossRefsByQ.get(q.id) ?? [];
         const qAnswer =
           q.answerSummary !== undefined && q.answerSummary.trim().length > 0
-            ? `<div class="answer-box"><strong>Answer:</strong> ${escapeHtml(resolveInline(q.answerSummary.trim()))}</div>`
+            ? `<div class="answer-box"><strong>Answer:</strong> ${escapeHtml(formatAnswerProsePlain(q.answerSummary.trim(), project.checks, checkFreshness))}${isQuestionAnswerBasisStale(evaluated, q) ? STALE_ANSWER_HTML_NOTE : ""}</div>`
             : "";
         const bodyHtml =
           qPrimary.length > 0
@@ -2436,7 +2798,7 @@ export function renderDraftHtml(
   const resolvedQuestion = resolveInline(project.question);
   const resolvedAnswer =
     project.answerSummary !== undefined && project.answerSummary.trim().length > 0
-      ? resolveInline(project.answerSummary.trim())
+      ? formatAnswerProsePlain(project.answerSummary.trim(), project.checks, checkFreshness)
       : undefined;
   const resolvedOverview =
     project.overviewSummary !== undefined && project.overviewSummary.trim().length > 0
@@ -2446,19 +2808,20 @@ export function renderDraftHtml(
     .map((q) => resolveInline(q.trim()).trim())
     .filter((q) => q.length > 0);
 
+  const singleQ0 = renderQuestions[0];
   const headerQuestionsHtml = isMultiQuestion
     ? renderQuestions
         .map((q, qi) => {
           const qAns =
             q.answerSummary !== undefined && q.answerSummary.trim().length > 0
-              ? `<div class="answer-box"><strong>A${qi + 1}:</strong> ${escapeHtml(resolveInline(q.answerSummary.trim()))}</div>`
+              ? `<div class="answer-box"><strong>A${qi + 1}:</strong> ${escapeHtml(formatAnswerProsePlain(q.answerSummary.trim(), project.checks, checkFreshness))}${isQuestionAnswerBasisStale(evaluated, q) ? STALE_ANSWER_HTML_NOTE : ""}</div>`
               : "";
           return `<div class="question-box"><strong>Q${qi + 1}:</strong> ${escapeHtml(resolveInline(q.text))}</div>${qAns}`;
         })
         .join("\n      ")
     : `<div class="question-box"><strong>Question:</strong> ${escapeHtml(resolvedQuestion)}</div>${
         resolvedAnswer !== undefined
-          ? `\n      <div class="answer-box"><strong>Answer:</strong> ${escapeHtml(resolvedAnswer)}</div>`
+          ? `\n      <div class="answer-box"><strong>Answer:</strong> ${escapeHtml(resolvedAnswer)}${singleQ0 !== undefined && isQuestionAnswerBasisStale(evaluated, singleQ0) ? STALE_ANSWER_HTML_NOTE : ""}</div>`
           : ""
       }`;
   const overviewHtml =
@@ -2560,6 +2923,11 @@ export function renderDraftHtml(
     border-left: 3px solid var(--green);
     border-radius: 4px;
     font-size: 14.5px;
+  }
+  .answer-stale-note {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--muted);
   }
   .scope-box, .guidance-box {
     margin: 8px 0 0;

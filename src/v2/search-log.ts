@@ -167,6 +167,10 @@ function sanitizeSearchAttempt(raw: unknown): SearchAttemptRecord | undefined {
   if (typeof raw.attemptedAt !== "string" || raw.attemptedAt.trim() === "") return undefined;
   if (typeof raw.foundCount !== "number" || !Number.isFinite(raw.foundCount) || raw.foundCount < 0) return undefined;
   if (typeof raw.keptCount !== "number" || !Number.isFinite(raw.keptCount) || raw.keptCount < 0) return undefined;
+  const sanitizedVersion =
+    typeof raw.sanitizedVersion === "number" && Number.isFinite(raw.sanitizedVersion) && raw.sanitizedVersion >= 1
+      ? Math.floor(raw.sanitizedVersion)
+      : undefined;
   return {
     id: raw.id,
     query: raw.query,
@@ -176,6 +180,7 @@ function sanitizeSearchAttempt(raw: unknown): SearchAttemptRecord | undefined {
     foundCount: Math.floor(raw.foundCount),
     keptCount: Math.floor(raw.keptCount),
     ...(typeof raw.note === "string" && raw.note.trim() !== "" ? { note: raw.note.trim() } : {}),
+    ...(sanitizedVersion !== undefined ? { sanitizedVersion } : {}),
   };
 }
 
@@ -367,6 +372,12 @@ export async function recordSearchAttempt(
 ): Promise<ProjectSearchState> {
   return withSearchStateLock(projectDir, async () => {
     const current = await readSearchStateUnlocked(projectDir);
+    const sanitizedVersion =
+      typeof attempt.sanitizedVersion === "number" &&
+      Number.isFinite(attempt.sanitizedVersion) &&
+      attempt.sanitizedVersion >= 1
+        ? Math.floor(attempt.sanitizedVersion)
+        : undefined;
     const record: SearchAttemptRecord = {
       id: attempt.id !== undefined && attempt.id.trim() !== "" ? attempt.id.trim() : `srch-${randomBytes(4).toString("hex")}`,
       query: attempt.query,
@@ -378,6 +389,7 @@ export async function recordSearchAttempt(
       foundCount: Math.max(0, Math.floor(attempt.foundCount)),
       keptCount: Math.max(0, Math.floor(attempt.keptCount)),
       ...(attempt.note !== undefined && attempt.note.trim() !== "" ? { note: attempt.note.trim() } : {}),
+      ...(sanitizedVersion !== undefined ? { sanitizedVersion } : {}),
     };
     const updated: ProjectSearchState = {
       ...current,

@@ -71,31 +71,29 @@ const LOWEST_UV_VERSION = [0, 8, 0];
 /** A package name as Python packaging writes it, in lower case: nothing that uv could read as an option, a file or an address. */
 const PACKAGE_NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const PACKAGE_VERSION_PATTERN = /^[a-z0-9][a-z0-9.!+_-]*$/i;
-/** Sensitive credential folders and regular files under the user's home folder hidden from Linux bwrap runs. */
-const LINUX_SENSITIVE_HOME_DIRS = [
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".config/gh",
-  ".codex",
-  ".claude",
-  ".gemini",
-  ".cache/huggingface",
-  ".docker",
-  ".config/rclone",
-  ".config/antigravity",
-  ".t3",
+/** Read-only Linux system runtime paths allowlisted into bubblewrap (never binding `/` or `$HOME`). */
+const LINUX_SYSTEM_RO_BIND_PATHS = [
+  "/usr",
+  "/lib",
+  "/lib64",
+  "/bin",
+  "/sbin",
+  "/etc/alternatives",
+  "/etc/ld.so.cache",
+  "/etc/ld.so.conf",
+  "/etc/ld.so.conf.d",
+  "/etc/ssl",
+  "/etc/ca-certificates",
+  "/etc/pki",
+  "/etc/resolv.conf",
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/passwd",
+  "/etc/group",
+  "/etc/localtime",
 ] as const;
-const LINUX_SENSITIVE_HOME_FILES = [
-  ".claude.json",
-  ".Xauthority",
-  ".zsh_history",
-  ".bash_history",
-  ".netrc",
-  ".git-credentials",
-  ".npmrc",
-  ".pypirc",
-] as const;
+/** Top-level container directories that must never be broadly ro-bound when inferring a runtime parent directory. */
+const LINUX_BROAD_CONTAINER_DIRS = new Set(["/", "/tmp", "/run", "/home", "/Users", "/opt", "/var", "/etc"]);
 /** Non-abortable signal used for lease cleanup so releasing an active guard always runs to completion. */
 const NEVER_ABORT_SIGNAL = new AbortController().signal;
 
@@ -194,34 +192,12 @@ function overlapsAny(candidate: string, protectedPaths: readonly string[]): bool
   return protectedPaths.some((protectedPath) => pathsOverlap(candidate, protectedPath));
 }
 
-function isUnderTmpOrRun(target: string): boolean {
-  return isSameOrInside(target, "/tmp") || isSameOrInside(target, "/run");
-}
-
-function tryExistingRealDir(target: string): string | undefined {
-  try {
-    const resolved = realpathSync(target);
-    return statSync(resolved).isDirectory() ? resolved : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function tryExistingRealFile(target: string): string | undefined {
-  try {
-    const resolved = realpathSync(target);
-    return statSync(resolved).isFile() ? resolved : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Wraps `command` and `args` in an OS-backed sandbox confining writes to `realBoardFolder`,
  * `realCacheFolder` (when given), and `/dev`: macOS `/usr/bin/sandbox-exec` (always applying the full
- * hardened profile plus default-deny `$HOME` reads with explicit runtime-path allowlists), or Linux `bwrap` (bubblewrap) with read-only root `/`, isolated
- * `/run`, `/tmp`, and IPC (`--tmpfs /run --tmpfs /tmp --unshare-ipc`), hidden credential folders and files
- * under `$HOME`, writable bind mounts for the board and cache folders, and a dedicated PID namespace
+ * hardened profile plus default-deny `$HOME` reads with explicit runtime-path allowlists), or Linux `bwrap` (bubblewrap) with a minimal allowlisted
+ * system root (never mounting `/` or `$HOME`), isolated `/run`, `/tmp`, and IPC (`--tmpfs /run --tmpfs /tmp --unshare-ipc`),
+ * explicit read-only binds for the Python runtime/uv, writable bind mounts for the board and cache folders, and a dedicated PID namespace
  * (`--unshare-pid --die-with-parent`) so all descendants are reaped on exit, Stop, or shutdown. Refuses
  * with `SandboxUnavailableError` rather than running unsandboxed.
  */
@@ -334,20 +310,15 @@ export function buildSandboxedCommand(
         `The Linux write sandbox requires bubblewrap (bwrap), which was not found. ${bwrapInstallHint()}`,
       );
     }
-    const bwrapArgs: string[] = [
-      "--ro-bind",
-      "/",
-      "/",
-      "--dev",
-      "/dev",
-      "--proc",
-      "/proc",
-      "--tmpfs",
-      "/run",
-      "--tmpfs",
-      "/tmp",
-      "--unshare-ipc",
-    ];
+    const bwrapArgs: string[] = [];
+    const mountedSystemRoPaths: string[] = [];
+    for (const sysPath of LINUX_SYSTEM_RO_BIND_PATHS) {
+      if (existsSync(sysPath)) {
+        bwrapArgs.push("--ro-bind", sysPath, sysPath);
+        mountedSystemRoPaths.push(sysPath);
+      }
+    }
+    bwrapArgs.push("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp", "--unshare-ipc");
 
     // Preserve DNS resolution on systemd-resolved Linux hosts where /etc/resolv.conf symlinks into /run/systemd/resolve/,
     // without exposing /run/user/$UID or any systemd/D-Bus sockets.
@@ -366,29 +337,83 @@ export function buildSandboxedCommand(
       }
     }
 
-    // Re-expose read-only runtime inputs that live under /tmp or /run (shadowed by --tmpfs /tmp / --tmpfs /run).
+    // Bind required read-only runtime inputs (Python environments, uv, executable prefix) without ever mounting `/` or `$HOME`.
+    const homeVariants = new Set<string>([path.resolve(homeDir), realHomeDir]);
+    const isInsideHome = (candidate: string): boolean => [...homeVariants].some((home) => isSameOrInside(candidate, home));
+    const pythonsVariants = expandPathVariants([options.pythonsFolder]);
+    const isInsidePythonsFolder = (candidate: string): boolean =>
+      pythonsVariants.some((pyDir) => isSameOrInside(candidate, pyDir));
     const roMounts = new Set<string>();
-    const writableTargets = expandPathVariants([realBoardFolder, realCacheFolder]);
+    const writableTargets = expandPathVariants([realBoardFolder, realCacheFolder, options.tmpDir]);
+    const isForbiddenRoTarget = (candidate: string): boolean =>
+      LINUX_BROAD_CONTAINER_DIRS.has(candidate) || homeVariants.has(candidate);
     const maybeAddRoMount = (target: string) => {
       const normalized = path.resolve(target);
-      if (normalized === "/tmp" || normalized === "/run" || !isUnderTmpOrRun(normalized)) return;
+      if (isForbiddenRoTarget(normalized)) return;
+      if (mountedSystemRoPaths.some((sysPath) => isSameOrInside(normalized, sysPath))) return;
       if (overlapsAny(normalized, writableTargets)) return;
+      if (platform === process.platform && !existsSync(normalized)) return;
       roMounts.add(normalized);
     };
-    if (options.pythonsFolder !== undefined && options.pythonsFolder.trim() !== "") {
-      for (const variant of expandPathVariants([options.pythonsFolder])) {
+    const isDedicatedPythonEnvDir = (dir: string): boolean => {
+      if (isForbiddenRoTarget(dir)) return false;
+      if (isInsidePythonsFolder(dir)) return true;
+      const base = path.basename(dir);
+      if (base === ".local" || base === ".cargo" || base === ".cache" || base === ".config") return false;
+      return existsSync(path.join(dir, "pyvenv.cfg"));
+    };
+    // uv is a standalone binary often living in ~/.local/bin or ~/.cargo/bin; bind ONLY the executable
+    // file (and its symlink target file), never climbing to parent or grandparent directories.
+    const addUvFileRoMount = (raw: string | undefined) => {
+      if (raw === undefined || raw.trim() === "" || !path.isAbsolute(raw.trim())) return;
+      for (const variant of expandPathVariants([raw])) {
+        if (existsSync(variant) && statSync(variant).isDirectory()) continue;
         maybeAddRoMount(variant);
       }
-    }
-    if (options.uvPath !== undefined && options.uvPath.trim() !== "") {
-      for (const variant of expandPathVariants([options.uvPath])) {
+    };
+    const addCommandRoMount = (raw: string | undefined) => {
+      if (raw === undefined || raw.trim() === "" || !path.isAbsolute(raw.trim())) return;
+      for (const variant of expandPathVariants([raw])) {
+        if (isInsidePythonsFolder(variant)) continue;
         const parent = path.dirname(variant);
-        if (parent !== "/tmp" && parent !== "/run" && isUnderTmpOrRun(parent) && !overlapsAny(parent, writableTargets)) {
+        const grandparent = path.dirname(parent);
+        const canMountGrandparent =
+          path.basename(parent) === "bin" &&
+          !isForbiddenRoTarget(grandparent) &&
+          !overlapsAny(grandparent, writableTargets) &&
+          (!isInsideHome(grandparent) || isDedicatedPythonEnvDir(grandparent));
+        if (canMountGrandparent) {
+          maybeAddRoMount(grandparent);
+        } else if (!isInsideHome(parent) && !isForbiddenRoTarget(parent) && !overlapsAny(parent, writableTargets)) {
           maybeAddRoMount(parent);
         } else {
+          if (existsSync(variant) && statSync(variant).isDirectory()) continue;
           maybeAddRoMount(variant);
         }
       }
+    };
+
+    const uvPathVariants = new Set<string>(expandPathVariants([options.uvPath]));
+    const isUvCommand = (raw: string | undefined): boolean => {
+      if (raw === undefined || raw.trim() === "") return false;
+      const trimmed = raw.trim();
+      if (path.basename(trimmed) === "uv") return true;
+      for (const variant of expandPathVariants([trimmed])) {
+        if (uvPathVariants.has(variant) || path.basename(variant) === "uv") {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (const variant of pythonsVariants) {
+      maybeAddRoMount(variant);
+    }
+    addUvFileRoMount(options.uvPath);
+    if (isUvCommand(command)) {
+      addUvFileRoMount(command);
+    } else {
+      addCommandRoMount(command);
     }
     for (const roPath of roMounts) {
       bwrapArgs.push("--ro-bind", roPath, roPath);
@@ -401,9 +426,7 @@ export function buildSandboxedCommand(
     if (options.tmpDir !== undefined && options.tmpDir.trim() !== "") {
       const realTmp = existsSync(options.tmpDir) ? tryRealpathSync(options.tmpDir) : path.resolve(options.tmpDir);
       if (
-        realTmp !== "/tmp" &&
-        realTmp !== "/run" &&
-        isUnderTmpOrRun(realTmp) &&
+        !isForbiddenRoTarget(realTmp) &&
         !isSameOrInside(realTmp, realBoardFolder) &&
         (realCacheFolder === undefined || !isSameOrInside(realTmp, realCacheFolder))
       ) {
@@ -411,37 +434,12 @@ export function buildSandboxedCommand(
       }
     }
 
-    // Hide existing sensitive credential folders and regular files under $HOME unless they overlap runtime paths.
-    const hiddenCredDirs = new Set<string>();
-    for (const rel of LINUX_SENSITIVE_HOME_DIRS) {
-      const credPath = path.join(homeDir, rel);
-      const realCredDir = tryExistingRealDir(credPath);
-      if (realCredDir === undefined) continue;
-      if (realCredDir === "/" || realCredDir === path.resolve(homeDir) || realCredDir === realHomeDir) continue;
-      if (overlapsAny(path.resolve(credPath), protectedPaths) || overlapsAny(realCredDir, protectedPaths)) continue;
-      hiddenCredDirs.add(realCredDir);
-    }
-    for (const credDir of hiddenCredDirs) {
-      bwrapArgs.push("--tmpfs", credDir, "--remount-ro", credDir);
-    }
-
-    const hiddenCredFiles = new Set<string>();
-    for (const rel of LINUX_SENSITIVE_HOME_FILES) {
-      const credPath = path.join(homeDir, rel);
-      const realCredFile = tryExistingRealFile(credPath);
-      if (realCredFile === undefined) continue;
-      if (realCredFile === "/" || realCredFile === path.resolve(homeDir) || realCredFile === realHomeDir) continue;
-      if (overlapsAny(path.resolve(credPath), protectedPaths) || overlapsAny(realCredFile, protectedPaths)) continue;
-      hiddenCredFiles.add(realCredFile);
-    }
-    for (const credFile of hiddenCredFiles) {
-      bwrapArgs.push("--ro-bind", "/dev/null", credFile);
-    }
-
-    // Remount the private /run and /tmp tmpfs mountpoints read-only after child bind mounts are in place
+    // Remount the private root `/`, `/run`, and `/tmp` tmpfs mountpoints read-only after child bind mounts are in place
     // (--remount-ro is non-recursive, so realBoardFolder/realCacheFolder/tmpDir remain writable while
-    // /tmp, /run, and any intermediate parent directories created inside them stay strictly read-only).
+    // `/`, `/tmp`, `/run`, and any intermediate parent directories created inside them stay strictly read-only).
     bwrapArgs.push(
+      "--remount-ro",
+      "/",
       "--remount-ro",
       "/run",
       "--remount-ro",

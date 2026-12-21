@@ -36,6 +36,7 @@ import {
   createProjectFolder,
   extractCsvDataUnit,
   readProject,
+  sha256File,
   writeCheckFiles,
   writeProject,
 } from "../../src/v2/store.ts";
@@ -437,6 +438,7 @@ with sync_playwright() as p:
     assert "never uploads" not in home_text.lower()
     home_web_pill = page.locator(".v2-create-card .v2-web-pill")
     assert home_web_pill.is_visible()
+    assert home_web_pill.inner_text().strip() == "Web: On", f"Expected explicit Web: On pill text on Home: {home_web_pill.inner_text()!r}"
     assert home_web_pill.get_attribute("aria-pressed") == "true"
     assert home_web_pill.get_attribute("title") == "Web search on"
     page.screenshot(path=os.path.join(screenshots_dir, "home-light-1280.png"), full_page=False)
@@ -516,11 +518,15 @@ with sync_playwright() as p:
     assert suggestion_line.get_by_role("button", name="Replace", exact=True).is_visible()
     assert suggestion_line.get_by_role("button", name="Dismiss", exact=True).is_visible()
 
-    # 2c. Answer callout renders resolved live values (no raw {{...}}) and [needs rerun] for stale checks.
-    answer_text = page.locator(".v2-answer-card").inner_text()
+    # 2c. Answer callout renders resolved live values (no raw {{...}}), suppresses ugly [needs rerun]% token, and offers Rerun stale tests.
+    answer_card = page.locator(".v2-answer-card")
+    answer_text = answer_card.inner_text()
     assert "42.5%" in answer_text, f"Expected resolved live value in Answer block: {answer_text!r}"
-    assert "[needs rerun]" in answer_text, f"Expected [needs rerun] for stale check in Answer block: {answer_text!r}"
+    assert "[needs rerun]" not in answer_text, f"Raw [needs rerun] token leaked into Answer block: {answer_text!r}"
+    assert "[needs rerun]%" not in answer_text, f"Raw [needs rerun]% token leaked into Answer block: {answer_text!r}"
     assert "99.9" not in answer_text, f"Stale metric number leaked into Answer block: {answer_text!r}"
+    assert "Some values need a rerun to update." in answer_text, f"Expected stale rerun note in Answer block: {answer_text!r}"
+    assert answer_card.get_by_role("button", name="Rerun stale tests").is_visible()
 
     # 2d. Main Findings column + Sticky Right Rail (Next tests + Recommended papers & data) + directly visible actions.
     assert page.locator(".v2-findings-rail-layout").is_visible(), "Expected Findings + sticky right rail layout at 1280px"
@@ -637,9 +643,11 @@ with sync_playwright() as p:
     # Toggle bottom composer Web pill ON -> syncs project setting, swaps Add file -> Find data online, shows refresh icon!
     composer_web_pill = page.locator(".v2-ask-bar .v2-web-pill")
     assert composer_web_pill.is_visible()
+    assert composer_web_pill.inner_text().strip() == "Web: Off", f"Expected explicit Web: Off pill text: {composer_web_pill.inner_text()!r}"
     assert composer_web_pill.get_attribute("aria-pressed") == "false"
     composer_web_pill.click()
     page.wait_for_function("() => document.querySelector('.v2-ask-bar .v2-web-pill')?.getAttribute('aria-pressed') === 'true'", timeout=10000)
+    assert composer_web_pill.inner_text().strip() == "Web: On", f"Expected explicit Web: On pill text after toggle: {composer_web_pill.inner_text()!r}"
     assert needs_row.get_by_role("button", name="Find data online").is_visible()
     assert rec_section.get_by_role("button", name="Refresh recommendations").is_visible()
 
@@ -682,8 +690,10 @@ with sync_playwright() as p:
     revert_btn.wait_for(state="detached", timeout=10000)
     page.locator(".v2-doc-question", has_text="+42.5%").wait_for(timeout=10000)
 
-    # 2h. Clicking Finding 1's inline figure opens Lightbox at 1 / N with clean header (no summary caption paragraph).
-    claim1.locator(".v2-claim-figure img").first.click()
+    # 2h. Clicking Finding 1's inline figure opens Lightbox at 1 / N with clean header, traps Tab focus, and restores focus on close.
+    fig_trigger_btn = claim1.locator(".v2-claim-figure button").first
+    fig_trigger_btn.focus()
+    fig_trigger_btn.click()
     lightbox = page.get_by_role("dialog", name="Figure viewer")
     lightbox.wait_for()
     assert lightbox.get_by_role("button", name="100%").is_visible()
@@ -691,10 +701,20 @@ with sync_playwright() as p:
     counter_el = lightbox.locator(".v2-lightbox-counter")
     if counter_el.count() > 0:
         assert counter_el.inner_text().strip().startswith("1 / "), f"Expected first finding's figure to open at 1 / N, got {counter_el.inner_text()!r}"
+    # Verify Tab / Shift+Tab stay trapped inside the lightbox dialog.
+    for _ in range(6):
+        page.keyboard.press("Tab")
+        assert page.evaluate("() => document.querySelector('.v2-lightbox-backdrop')?.contains(document.activeElement) === true"), "Tab focus escaped Figure Lightbox"
+    page.keyboard.press("Shift+Tab")
+    assert page.evaluate("() => document.querySelector('.v2-lightbox-backdrop')?.contains(document.activeElement) === true"), "Shift+Tab focus escaped Figure Lightbox"
     page.wait_for_timeout(250)
     page.screenshot(path=os.path.join(screenshots_dir, "figure-lightbox-1280.png"), full_page=False)
     page.keyboard.press("Escape")
     lightbox.wait_for(state="detached")
+    page.wait_for_function(
+        "() => document.activeElement?.closest('#v2-claim-claim-1 .v2-claim-figure') !== null",
+        timeout=5000,
+    )
 
     # 3. Collapsible Sources drawer (Your files + Found online + Find papers + Add files + two-click Remove).
     page.get_by_role("button", name="Sources").click()
@@ -724,7 +744,7 @@ with sync_playwright() as p:
     status_bar = page.locator(".v2-status-bar")
     assert status_bar.is_visible()
     status_text = status_bar.inner_text()
-    assert "held" in status_text.lower() or "TR9 raised fluorescence in Assay 1" in status_text, f"Unexpected status bar text: {status_text!r}"
+    assert "supported" in status_text.lower() or "TR9 raised fluorescence in Assay 1" in status_text, f"Unexpected status bar text: {status_text!r}"
     status_bar.get_by_role("button", name="What changed").click()
     page.locator(".v2-what-changed-groups").wait_for()
     assert "New → Observed" not in page.locator(".v2-what-changed-groups").inner_text()
@@ -762,12 +782,16 @@ with sync_playwright() as p:
         assert full_auto_dialog.get_by_role("button", name=preset, exact=True).is_visible()
     assert full_auto_dialog.get_by_label("Allow web search").is_visible()
     assert full_auto_dialog.get_by_label("Allow web search").is_checked(), "Full Auto web search checkbox must stay synced with composer Web toggle"
+    cross_provider_checkbox = full_auto_dialog.get_by_label("Cross-provider stress-test")
+    assert cross_provider_checkbox.is_visible(), "Expected explicit Cross-provider stress-test opt-in checkbox"
+    assert not cross_provider_checkbox.is_checked(), "Cross-provider stress-test must be unchecked by default"
     assert full_auto_dialog.get_by_role("button", name="Start Full Auto").is_visible()
     page.get_by_role("button", name="Close Full Auto menu").click()
     full_auto_dialog.wait_for(state="detached")
 
-    # 7. Click claim-1 -> opens Full-Page Detail View (NO 40/60 split!) with <- Findings and 1 of 2 navigation!
-    claim1.locator(".v2-claim-prose").click()
+    # 7. Open claim-1 via keyboard (Enter) -> opens Full-Page Detail View (NO 40/60 split!) with <- Findings and 1 of 2 navigation!
+    claim1.focus()
+    page.keyboard.press("Enter")
     detail_page = page.locator("section.v2-detail-page[aria-label='Evidence inspector']")
     detail_page.wait_for()
     assert page.locator(".v2-split-layout").count() == 0, "40/60 split layout must be deleted"
@@ -1088,7 +1112,7 @@ describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers"
       primaryStatus: "untested",
       supportingPassageCheckIds: ["chk-p1"],
     });
-    assert.equal(formatPlainOutcomeLabel(reported), "Supported");
+    assert.equal(formatPlainOutcomeLabel(reported), "Reported");
     assert.equal(resolvePlainOutcomeTone(reported), "reported");
 
     const passageCheck: Check = {
@@ -1117,7 +1141,7 @@ describe("Deep Dive v1.3.1 plain-outcome, robustness-strip & live-value helpers"
       },
     });
     assert.equal(resolvePlainOutcomeTone(reportedWithNeedsData, { "chk-p1": passageCheck }), "reported");
-    assert.equal(formatPlainOutcomeLabel(reportedWithNeedsData, { "chk-p1": passageCheck }), "Supported");
+    assert.equal(formatPlainOutcomeLabel(reportedWithNeedsData, { "chk-p1": passageCheck }), "Reported");
     assert.equal(formatEvidenceSourceLabel(reportedWithNeedsData, { "chk-p1": passageCheck }), "1 paper");
     assert.ok(
       !formatClaimWhySentence(reportedWithNeedsData, { "chk-p1": passageCheck }).includes("Cannot be decided"),
@@ -1773,7 +1797,9 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
     await writeFile(path.join(projectDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
     await writeFile(path.join(projectDir, "sources", "lab2_sites.csv"), LAB2_SITES_CSV, "utf8");
     await mkdir(path.join(projectDir, "sources", "fetched"), { recursive: true });
-    await writeFile(path.join(projectDir, "sources", "fetched", "prior_tr9.pdf"), "%PDF-1.4\n%%EOF\n", "utf8");
+    const priorPdfPath = path.join(projectDir, "sources", "fetched", "prior_tr9.pdf");
+    await writeFile(priorPdfPath, "%PDF-1.4\n%%EOF\n", "utf8");
+    const priorPdfHash = await sha256File(priorPdfPath);
 
     const [lab1Unit, lab2Unit] = await Promise.all([
       extractCsvDataUnit(path.join(projectDir, "sources", "lab1_assay.csv"), {
@@ -1853,7 +1879,7 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
       origin: "fetched",
       dataUnit: {
         unitIds: [],
-        inputHashes: ["hash-paper-1"],
+        inputHashes: [priorPdfHash],
         derivedFromHashes: [],
         cohortIds: [],
         rowFingerprintCounts: {},
@@ -1861,7 +1887,7 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
       declaredInputs: ["fetched/prior_tr9.pdf"],
       passage: {
         sourceFile: "fetched/prior_tr9.pdf",
-        sourceHash: "hash-paper-1",
+        sourceHash: priorPdfHash,
         page: 3,
         quote: "Site-level variance accounted for a large fraction of baseline spread.",
       },
@@ -2535,5 +2561,746 @@ describe("Deep Dive v1.3.1 Workspace UI (headless Chromium)", () => {
       const info = await stat(path.join(SCREENSHOTS_DIR, fileName));
       assert.ok(info.isFile() && info.size > 1_000, `Expected non-empty screenshot ${fileName}`);
     }
+  });
+
+  test("Pass 1 Track D regressions: Needs rerun direct Rerun button, Electron openExternalUrl, Home findingCount & loadError row, and humanized proposal.json error banner", async (t: TestContext) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
+      (info) => info.isFile(),
+      () => false,
+    );
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], {
+      timeout: 10_000,
+    }).then(
+      () => true,
+      () => false,
+    );
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
+    await writeFile(path.join(dataFolder, "settings.json"), JSON.stringify({ theme: "light" }, null, 2), "utf8");
+
+    const lockPath = await resolveRequirementsLockPath();
+    assert.ok(lockPath, "Expected requirements.lock.txt to resolve");
+    const lockContent = await readFile(lockPath, "utf8");
+    const envLockHash = createHash("sha256").update(lockContent, "utf8").digest("hex").slice(0, 16);
+    const realPython = findSystemCommand("python3", []);
+    assert.ok(realPython, "Expected python3 on PATH");
+    const pythonsDir = path.join(dataFolder, "python");
+    const baseBinDir = path.join(pythonsDir, "cpython-3.12.99", "bin");
+    const envDir = path.join(pythonsDir, `v2-env-${envLockHash}`);
+    await Promise.all([
+      mkdir(baseBinDir, { recursive: true }),
+      mkdir(path.join(envDir, "bin"), { recursive: true }),
+      mkdir(path.join(envDir, "mpl-cache"), { recursive: true }),
+    ]);
+    const basePythonStub = path.join(baseBinDir, "python3.12");
+    await writeFile(basePythonStub, `#!/bin/sh\nexec "${realPython}" "$@"\n`, "utf8");
+    await chmod(basePythonStub, 0o755);
+    await rm(path.join(envDir, "bin", "python"), { force: true });
+    await symlink(realPython, path.join(envDir, "bin", "python"));
+    await writeFile(path.join(envDir, ".ready"), `${JSON.stringify({ envLockHash, seededForTest: true })}\n`, "utf8");
+
+    const now = "2026-12-20T18:00:00.000Z";
+    const staleId = "stale-recovery-study";
+    const staleTitle = "TR9 Stale Recovery Study";
+    const staleDir = path.join(boardsFolder, staleId);
+
+    await createProjectFolder(staleDir, {
+      id: staleId,
+      title: staleTitle,
+      question: "Does TR9 raise WT fluorescence after rerun?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(staleDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
+    const lab1Unit = await extractCsvDataUnit(path.join(staleDir, "sources", "lab1_assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["stale-lab1"],
+    });
+
+    const chkStaleReal: Check = {
+      id: "chk-stale-real",
+      kind: "data",
+      title: "WT fluorescence percentage rise (stale)",
+      role: "primary",
+      verdict: "supports",
+      summary: "Outdated run prior to input refresh.",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      scriptPath: "checks/chk-stale-real/script.py",
+      paramsPath: "checks/chk-stale-real/params.json",
+      outDir: "checks/chk-stale-real/out",
+      result: { verdict: "supports", summary: "Outdated run", metrics: { wt_rise_pct: 12.0 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.12",
+        scriptHash: "stale-script-hash-mismatch",
+        paramsHash: "stale-params-hash-mismatch",
+        inputHashes: { "lab1_assay.csv": "stale-input-hash-mismatch" },
+        resultHash: "stale-result-hash-mismatch",
+        exitCode: 0,
+        durationMs: 12,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: now,
+    };
+    await writeCheckFiles(staleDir, chkStaleReal, {
+      script: WT_RISE_SCRIPT,
+      params: { input_file: "lab1_assay.csv", scale: 1.0, min_rise_pct: 10.0 },
+    });
+
+    let staleProject = await readProject(staleDir);
+    staleProject = {
+      ...staleProject,
+      answerSummary:
+        "TR9 raised WT fluorescence (prior estimate: {{chk-stale-real:wt_rise_pct:.1f}}%) across replicates.",
+      checks: { "chk-stale-real": chkStaleReal },
+      claims: [
+        {
+          id: "claim-stale",
+          text: "TR9 raises WT fluorescence by {{chk-stale-real:wt_rise_pct:.1f}}% over vehicle.",
+          evidence: [{ checkId: "chk-stale-real", role: "primary" }],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-hyp-only",
+          text: "Buffer pH explains baseline spread.",
+          evidence: [],
+          relevanceRole: "alternative",
+          authoredBy: { actor: "agent", agentProgram: "Codex" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+    await writeProject(staleDir, staleProject);
+
+    await upsertRecommendedSources(staleDir, [
+      {
+        id: "rec-ext-open",
+        url: "https://example.org/tr9-external-paper",
+        kind: "paper",
+        title: "External TR9 Validation Paper",
+        reason: "Independent cohort reference.",
+        host: "example.org",
+        directFetchable: false,
+      },
+    ]);
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [createIdleAgent("Claude", "claude-sonnet-4-6")],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const playwrightScript = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+launch_url, stale_title = sys.argv[1:3]
+console_errors = []
+page_errors = []
+
+def assert_no_overflow(page, label):
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 2, f"Horizontal overflow in {label}: {overflow}px"
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" and "status of 500" not in msg.text else None)
+
+    # Intercept Home projects list to verify findingCount + unreadable loadError row rendering.
+    def handle_projects_list(route):
+        if route.request.method == "GET" and route.request.url.endswith("/api/v2/projects"):
+            resp = route.fetch()
+            items = json.loads(resp.text())
+            for item in items:
+                if item.get("id") == "stale-recovery-study":
+                    item["findingCount"] = 1
+                    item["claimCount"] = 4
+            items.append({
+                "id": "corrupt-project",
+                "title": "Broken Study Folder",
+                "question": "",
+                "claimCount": 0,
+                "findingCount": 0,
+                "statusCounts": {"replicated": 0, "observed": 0, "fragile": 0, "contradicted": 0, "stale": 0, "untested": 0},
+                "pendingChangeCount": 0,
+                "sourceCount": 0,
+                "hasActiveRun": False,
+                "updatedAt": "2026-12-20T18:00:00.000Z",
+                "loadError": "project.json is corrupted",
+            })
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(items))
+            return
+        route.continue_()
+
+    page.route("**/api/v2/projects", handle_projects_list)
+
+    page.goto(launch_url, wait_until="networkidle")
+    page.get_by_role("heading", name="New project", exact=True).wait_for()
+
+    # Verify Home uses findingCount (1 finding, not claimCount 4) and renders unreadable row cleanly.
+    stale_row = page.locator(".v2-project-row", has_text=stale_title)
+    assert "1 finding" in stale_row.inner_text()
+    assert "4 findings" not in stale_row.inner_text()
+
+    corrupt_row = page.locator(".v2-project-row--error", has_text="Broken Study Folder")
+    assert corrupt_row.is_visible()
+    assert "Could not open: project.json is corrupted" in corrupt_row.inner_text()
+    assert corrupt_row.locator(".v2-project-row-main").is_disabled()
+    assert corrupt_row.get_by_role("button", name="Delete Broken Study Folder").is_enabled()
+
+    # Open the stale project.
+    stale_row.locator(".v2-project-row-main").click()
+    stale_card = page.locator("#v2-claim-claim-stale")
+    stale_card.wait_for()
+
+    # 1. Trigger a real idle-agent run that exits without producing proposal.json -> verify humanized error banner & Dismiss!
+    hyp_card = page.locator("#v2-claim-claim-hyp-only")
+    hyp_card.wait_for()
+    hyp_card.get_by_role("button", name="Run", exact=True).click()
+    err_banner = page.locator(".v2-error-banner")
+    err_banner.wait_for(timeout=10000)
+    err_text = err_banner.inner_text()
+    assert "The run finished without producing usable results. Your previous findings are intact." in err_text, f"Unexpected error banner: {err_text!r}"
+    assert "proposal.json" not in err_text, f"Raw proposal.json leaked: {err_text!r}"
+    err_banner.get_by_role("button", name="Dismiss", exact=True).click()
+    err_banner.wait_for(state="detached")
+
+    # 1b. Astra #25: Triggering a new run with the exact same error must NOT stay hidden by dismissedErrorKey.
+    hyp_card.get_by_role("button", name="Run", exact=True).click()
+    err_banner.wait_for(timeout=10000)
+    assert "The run finished without producing usable results. Your previous findings are intact." in err_banner.inner_text()
+    err_banner.get_by_role("button", name="Dismiss", exact=True).click()
+    err_banner.wait_for(state="detached")
+
+    # 2. Verify Answer card suppresses ugly [needs rerun]% token and shows quiet rerun note + button.
+    answer_card = page.locator(".v2-answer-card")
+    answer_text = answer_card.inner_text()
+    assert "[needs rerun]" not in answer_text
+    assert "Some values need a rerun to update." in answer_text
+    assert answer_card.get_by_role("button", name="Rerun stale tests").is_visible()
+
+    # 3. Verify Electron openExternalUrl helper is invoked when clicking Recommended Open link!
+    page.evaluate("""() => {
+      window.__openedExternalUrls = [];
+      window.deepDive = Object.assign({}, window.deepDive || {}, {
+        openExternalUrl: async (url) => { window.__openedExternalUrls.push(url); },
+      });
+    }""")
+    rec_row = page.locator(".v2-recommendations-section .v2-rec-row", has_text="External TR9 Validation Paper")
+    rec_row.get_by_role("link", name="Open", exact=True).click()
+    opened_urls = page.evaluate("() => window.__openedExternalUrls")
+    assert opened_urls == ["https://example.org/tr9-external-paper"], f"Expected openExternalUrl call, got {opened_urls!r}"
+
+    # 4. Verify Needs rerun card shows direct Rerun button, and clicking it reruns live to Supported (42.5%)!
+    assert "Needs rerun" in stale_card.inner_text()
+    rerun_btn = stale_card.get_by_role("button", name="Rerun", exact=True)
+    assert rerun_btn.is_visible()
+    rerun_btn.click()
+    page.wait_for_function(
+        "() => { const t = document.querySelector('#v2-claim-claim-stale')?.textContent || ''; return t.includes('Supported') && t.includes('42.5'); }",
+        timeout=15000,
+    )
+    assert stale_card.get_by_role("button", name="Rerun", exact=True).count() == 0
+
+    # 5. Astra #1 + Astra #25: Manual Stress-test passes effectiveChoice, and a later failing Ask binds Retry strictly to Ask (never stale Stress-test).
+    break_it_payloads = []
+    ask_payloads = []
+
+    def handle_break_it(route):
+        break_it_payloads.append(json.loads(route.request.post_data or "{}"))
+        route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"error": "Stress-test simulated failure"}),
+        )
+
+    def handle_ask(route):
+        ask_payloads.append(json.loads(route.request.post_data or "{}"))
+        route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"error": "Ask simulated failure"}),
+        )
+
+    page.route("**/claims/claim-stale/break-it", handle_break_it)
+    page.route("**/ask", handle_ask)
+
+    stale_card.get_by_role("button", name="Stress-test", exact=True).click()
+    err_banner.wait_for(timeout=10000)
+    assert "Stress-test simulated failure" in err_banner.inner_text()
+    assert len(break_it_payloads) == 1, f"Expected 1 break-it call, got {break_it_payloads!r}"
+    assert break_it_payloads[0].get("mode") == "agent"
+    assert isinstance(break_it_payloads[0].get("choice"), dict), f"Expected choice in Stress-test body, got {break_it_payloads[0]!r}"
+    assert break_it_payloads[0]["choice"].get("agentProgram") == "Claude", f"Expected agentProgram=Claude, got {break_it_payloads[0]['choice']!r}"
+
+    ask_input = page.get_by_label("Ask or steer project")
+    ask_input.fill("Check buffer pH confounding")
+    page.get_by_role("button", name="Send", exact=True).click()
+    page.wait_for_function(
+        "() => (document.querySelector('.v2-error-banner')?.textContent || '').includes('Ask simulated failure')",
+        timeout=10000,
+    )
+    assert len(ask_payloads) == 1
+    assert ask_payloads[0].get("prompt") == "Check buffer pH confounding"
+    err_banner.get_by_role("button", name="Retry", exact=True).click()
+    page.wait_for_function(
+        "() => (document.querySelector('.v2-error-banner')?.textContent || '').includes('Ask simulated failure')",
+        timeout=10000,
+    )
+    page.wait_for_timeout(150)
+    assert len(ask_payloads) == 2, f"Retry should have retried Ask, got ask_payloads={ask_payloads!r}"
+    assert ask_payloads[1].get("prompt") == "Check buffer pH confounding"
+    assert len(break_it_payloads) == 1, f"Retry must NOT re-invoke earlier Stress-test, got break_it_payloads={break_it_payloads!r}"
+    err_banner.get_by_role("button", name="Dismiss", exact=True).click()
+    err_banner.wait_for(state="detached")
+    page.unroute("**/claims/claim-stale/break-it", handle_break_it)
+    page.unroute("**/ask", handle_ask)
+
+    assert_no_overflow(page, "track-d-1280")
+    page.set_viewport_size({"width": 800, "height": 700})
+    page.wait_for_timeout(150)
+    assert_no_overflow(page, "track-d-800")
+
+    browser.close()
+
+assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
+assert len(console_errors) == 0, f"Console errors: {console_errors}"
+print("TRACK_D_UI_TEST_OK")
+`;
+
+    const result = await execFileAsync("python3", ["-c", playwrightScript, server.launchUrl, staleTitle], {
+      timeout: 60_000,
+    });
+    assert.ok(
+      result.stdout.includes("TRACK_D_UI_TEST_OK"),
+      `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
+    );
+  });
+
+  test("Round 2 Track D regressions: Rerun active-question scope, failed check verdicts & EvidenceDrawer competing shared boundary", async (t: TestContext) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
+      (info) => info.isFile(),
+      () => false,
+    );
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], {
+      timeout: 10_000,
+    }).then(
+      () => true,
+      () => false,
+    );
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
+    await writeFile(path.join(dataFolder, "settings.json"), JSON.stringify({ theme: "light" }, null, 2), "utf8");
+
+    const lockPath = await resolveRequirementsLockPath();
+    assert.ok(lockPath, "Expected requirements.lock.txt to resolve");
+    const lockContent = await readFile(lockPath, "utf8");
+    const envLockHash = createHash("sha256").update(lockContent, "utf8").digest("hex").slice(0, 16);
+    const realPython = findSystemCommand("python3", []);
+    assert.ok(realPython, "Expected python3 on PATH");
+    const pythonsDir = path.join(dataFolder, "python");
+    const baseBinDir = path.join(pythonsDir, "cpython-3.12.99", "bin");
+    const envDir = path.join(pythonsDir, `v2-env-${envLockHash}`);
+    await Promise.all([
+      mkdir(baseBinDir, { recursive: true }),
+      mkdir(path.join(envDir, "bin"), { recursive: true }),
+      mkdir(path.join(envDir, "mpl-cache"), { recursive: true }),
+    ]);
+    const basePythonStub = path.join(baseBinDir, "python3.12");
+    await writeFile(basePythonStub, `#!/bin/sh\nexec "${realPython}" "$@"\n`, "utf8");
+    await chmod(basePythonStub, 0o755);
+    await rm(path.join(envDir, "bin", "python"), { force: true });
+    await symlink(realPython, path.join(envDir, "bin", "python"));
+    await writeFile(path.join(envDir, ".ready"), `${JSON.stringify({ envLockHash, seededForTest: true })}\n`, "utf8");
+
+    const now = "2026-12-20T19:00:00.000Z";
+    const projId = "r2-track-d-study";
+    const projTitle = "R2 Track D Scoping & Boundary Study";
+    const projDir = path.join(boardsFolder, projId);
+
+    await createProjectFolder(projDir, {
+      id: projId,
+      title: projTitle,
+      question: "Does Q1 TR9 raise fluorescence?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(projDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
+    const lab1Unit = await extractCsvDataUnit(path.join(projDir, "sources", "lab1_assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["r2-lab1"],
+    });
+
+    const FAILING_SCRIPT = [
+      "import sys",
+      'sys.stderr.write("intentional failure\\n")',
+      "sys.exit(1)",
+      "",
+    ].join("\n");
+
+    const makeStaleCheck = (id: string, title: string, script: string): Check => ({
+      id,
+      kind: "data",
+      title,
+      role: "primary",
+      verdict: "supports",
+      summary: "Outdated run",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      scriptPath: `checks/${id}/script.py`,
+      paramsPath: `checks/${id}/params.json`,
+      outDir: `checks/${id}/out`,
+      result: { verdict: "supports", summary: "Outdated", metrics: { wt_rise_pct: 10.0 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.12",
+        scriptHash: "stale-script-hash",
+        paramsHash: "stale-params-hash",
+        inputHashes: { "lab1_assay.csv": "stale-input-hash" },
+        resultHash: "stale-result-hash",
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: now,
+    });
+
+    const chkQ1Stale = makeStaleCheck("chk-q1-stale", "Q1 stale check", WT_RISE_SCRIPT);
+    const chkQ2Stale = makeStaleCheck("chk-q2-stale", "Q2 unrelated stale check", WT_RISE_SCRIPT);
+    const chkRetiredStale = makeStaleCheck("chk-retired-stale", "Retired claim stale check", WT_RISE_SCRIPT);
+    const chkQ1Failed: Check = {
+      ...makeStaleCheck("chk-q1-failed", "Broken Q1 check", FAILING_SCRIPT),
+      verdict: "failed",
+      summary: "Script crashed during prior run.",
+      result: undefined,
+    };
+
+    const BOUNDARY_SCRIPT = [
+      "import argparse, json",
+      "from pathlib import Path",
+      "p = argparse.ArgumentParser()",
+      'p.add_argument("--params", required=True)',
+      'p.add_argument("--out", required=True)',
+      "args = p.parse_args()",
+      "out_dir = Path(args.out)",
+      "out_dir.mkdir(parents=True, exist_ok=True)",
+      '(out_dir / "result.json").write_text(json.dumps({"verdict": "supports", "summary": "Boundary point interval", "metrics": {"delta": 0.0}, "intervals": {"delta": {"low": 0.0, "high": 0.0}}}), encoding="utf-8")',
+      "",
+    ].join("\n");
+
+    const chkBoundary: Check = {
+      id: "chk-boundary",
+      kind: "data",
+      title: "Zero-boundary delta check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Point interval sits exactly on zero.",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      scriptPath: "checks/chk-boundary/script.py",
+      paramsPath: "checks/chk-boundary/params.json",
+      outDir: "checks/chk-boundary/out",
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: now,
+    };
+
+    await writeCheckFiles(projDir, chkQ1Stale, {
+      script: WT_RISE_SCRIPT,
+      params: { input_file: "lab1_assay.csv", scale: 1.0, min_rise_pct: 10.0 },
+    });
+    await writeCheckFiles(projDir, chkQ2Stale, {
+      script: WT_RISE_SCRIPT,
+      params: { input_file: "lab1_assay.csv", scale: 1.0, min_rise_pct: 10.0 },
+    });
+    await writeCheckFiles(projDir, chkRetiredStale, {
+      script: WT_RISE_SCRIPT,
+      params: { input_file: "lab1_assay.csv", scale: 1.0, min_rise_pct: 10.0 },
+    });
+    await writeCheckFiles(projDir, chkQ1Failed, {
+      script: FAILING_SCRIPT,
+      params: { input_file: "lab1_assay.csv" },
+    });
+    await writeCheckFiles(projDir, chkBoundary, {
+      script: BOUNDARY_SCRIPT,
+      params: { input_file: "lab1_assay.csv" },
+    });
+
+    let proj = await readProject(projDir);
+    proj = {
+      ...proj,
+      answerSummary: "Q1 prior estimate: {{chk-q1-stale:wt_rise_pct:.1f}}%.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Does Q1 TR9 raise fluorescence?",
+          answerSummary: "Q1 prior estimate: {{chk-q1-stale:wt_rise_pct:.1f}}%.",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-2",
+          text: "Does Q2 buffer pH alter fluorescence?",
+          answerSummary: "Q2 prior estimate: {{chk-q2-stale:wt_rise_pct:.1f}}%.",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      checks: {
+        "chk-q1-stale": chkQ1Stale,
+        "chk-q2-stale": chkQ2Stale,
+        "chk-retired-stale": chkRetiredStale,
+        "chk-q1-failed": chkQ1Failed,
+        "chk-boundary": chkBoundary,
+      },
+      claims: [
+        {
+          id: "claim-q1-stale",
+          text: "Q1 TR9 raises WT fluorescence by {{chk-q1-stale:wt_rise_pct:.1f}}%.",
+          questionIds: ["q-1"],
+          evidence: [{ checkId: "chk-q1-stale", role: "primary" }],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-q1-failed",
+          text: "Q1 secondary metric {{chk-q1-failed:wt_rise_pct:.1f}}% holds.",
+          questionIds: ["q-1"],
+          evidence: [{ checkId: "chk-q1-failed", role: "primary" }],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-q2-stale",
+          text: "Q2 buffer shifts baseline by {{chk-q2-stale:wt_rise_pct:.1f}}%.",
+          questionIds: ["q-2"],
+          evidence: [{ checkId: "chk-q2-stale", role: "primary" }],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-retired-stale",
+          text: "Dismissed finding referencing {{chk-retired-stale:wt_rise_pct:.1f}}%.",
+          questionIds: ["q-1"],
+          evidence: [{ checkId: "chk-retired-stale", role: "primary" }],
+          retiredAt: now,
+          retiredKind: "dismissed",
+          retiredReason: "Dismissed by scientist",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-comp-a",
+          text: "Competing hypothesis A predicts non-positive delta.",
+          questionIds: ["q-1"],
+          competingGroupId: "grp-1",
+          evidence: [
+            { checkId: "chk-boundary", role: "primary", predicts: { metric: "delta", low: null, high: 0 } },
+          ],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-comp-b",
+          text: "Competing hypothesis B predicts non-negative delta.",
+          questionIds: ["q-1"],
+          competingGroupId: "grp-1",
+          evidence: [
+            { checkId: "chk-boundary", role: "primary", predicts: { metric: "delta", low: 0, high: null } },
+          ],
+          relevanceRole: "alternative",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-solo",
+          text: "Standalone finding predicts non-negative delta.",
+          questionIds: ["q-1"],
+          evidence: [
+            { checkId: "chk-boundary", role: "primary", predicts: { metric: "delta", low: 0, high: null } },
+          ],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+    await writeProject(projDir, proj);
+    const boundaryRun = await runSandboxedDataCheck(projDir, "chk-boundary", {
+      sandboxMode: "os",
+    });
+    assert.equal(boundaryRun.check.verdict, "supports");
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [createIdleAgent("Claude", "claude-sonnet-4-6")],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const playwrightScript = `
+import json, re, sys
+from playwright.sync_api import sync_playwright
+
+launch_url, proj_title = sys.argv[1:3]
+console_errors = []
+page_errors = []
+rerun_check_ids = []
+q2_add_run_ask_requests = []
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    def track_params(route):
+        m = re.search(r"/checks/([^/]+)/params$", route.request.url)
+        if m:
+            rerun_check_ids.append(m.group(1))
+        route.continue_()
+
+    def track_ask(route):
+        if route.request.method == "POST" and route.request.url.endswith("/ask"):
+            body = json.loads(route.request.post_data or "{}")
+            resp = route.fetch()
+            q2_add_run_ask_requests.append((resp.status, body))
+            route.fulfill(response=resp)
+            return
+        route.continue_()
+
+    page.route("**/checks/*/params", track_params)
+    page.route("**/ask", track_ask)
+
+    page.goto(launch_url, wait_until="networkidle")
+    page.locator(".v2-project-row", has_text=proj_title).locator(".v2-project-row-main").click()
+    page.locator("#v2-claim-claim-q1-stale").wait_for()
+
+    # 1. Astra #24: Rerun stale tests in Q1 Answer scopes strictly to live Q1 claims (never Q2 or dismissed claims),
+    #    and reports failure honestly when chk-q1-failed still returns verdict === "failed".
+    answer_card = page.locator(".v2-answer-card")
+    answer_card.wait_for(timeout=10000)
+    answer_card.get_by_role("button", name="Rerun stale tests", exact=True).click(timeout=5000)
+    err_banner = page.locator(".v2-error-banner")
+    err_banner.wait_for(timeout=15000)
+    assert "still failed" in err_banner.inner_text().lower(), f"Expected failure message, got {err_banner.inner_text()!r}"
+    assert page.locator(".v2-status-toast").count() == 0, "Must not show a false success toast when a rerun failed"
+    assert "chk-q1-stale" in rerun_check_ids, f"Expected Q1 stale check rerun, got {rerun_check_ids!r}"
+    assert "chk-q1-failed" in rerun_check_ids, f"Expected Q1 failed check rerun, got {rerun_check_ids!r}"
+    assert "chk-q2-stale" not in rerun_check_ids, f"Must NOT rerun Q2 check from Q1: {rerun_check_ids!r}"
+    assert "chk-retired-stale" not in rerun_check_ids, f"Must NOT rerun retired claim check: {rerun_check_ids!r}"
+    err_banner.get_by_role("button", name="Dismiss", exact=True).click()
+    err_banner.wait_for(state="detached")
+
+    # 2. Astra #24: Clicking direct Rerun on a Finding with a failed data check reruns it and surfaces real failure.
+    rerun_check_ids.clear()
+    failed_card = page.locator("#v2-claim-claim-q1-failed")
+    failed_card.get_by_role("button", name="Rerun", exact=True).click()
+    err_banner.wait_for(timeout=15000)
+    assert rerun_check_ids == ["chk-q1-failed"], f"Expected chk-q1-failed rerun, got {rerun_check_ids!r}"
+    assert "still failed" in err_banner.inner_text().lower(), f"Expected still failed banner, got {err_banner.inner_text()!r}"
+    assert page.locator(".v2-status-toast").count() == 0
+    err_banner.get_by_role("button", name="Dismiss", exact=True).click()
+    err_banner.wait_for(state="detached")
+
+    # 3. Fable #3 + Astra #14: EvidenceDrawer downgrades point interval [0,0] on closed bound ONLY for competing shared boundary.
+    page.locator("#v2-claim-claim-comp-a").click()
+    comp_check = page.locator("#v2-check-chk-boundary")
+    comp_check.wait_for()
+    assert "Inconclusive" in comp_check.inner_text(), f"Competing shared boundary must show Inconclusive: {comp_check.inner_text()!r}"
+    page.get_by_role("button", name="Findings", exact=True).click()
+
+    page.locator("#v2-claim-claim-solo").click()
+    solo_check = page.locator("#v2-check-chk-boundary")
+    solo_check.wait_for()
+    assert "Inconclusive" not in solo_check.inner_text(), f"Standalone claim must NOT be downgraded to Inconclusive: {solo_check.inner_text()!r}"
+    page.get_by_role("button", name="Findings", exact=True).click()
+
+    # 4. Astra Round 5 #8: Switching to Q2 and clicking "+ Add hypothesis" -> "Add & run" for a brand-new Q2 hypothesis
+    #    must send questionId: "q-2" (never stale Q1 causing 409) and succeed with HTTP 202!
+    page.locator(".v2-question-tab", has_text="Q2").click()
+    page.get_by_role("button", name="+ Add hypothesis", exact=True).click()
+    hyp_input = page.locator(".v2-add-hypothesis-input").first
+    hyp_input.wait_for()
+    hyp_input.fill("Batch order drives a secondary baseline shift.")
+    page.get_by_role("button", name="Add & run", exact=True).click()
+    page.wait_for_timeout(800)
+    assert len(q2_add_run_ask_requests) == 1, f"Expected 1 /ask call for Add & run, got {q2_add_run_ask_requests!r}"
+    ask_status, ask_body = q2_add_run_ask_requests[0]
+    assert ask_status == 202, f"Q2 Add & run /ask must return 202 (never 409), got {ask_status}: {ask_body!r}"
+    assert ask_body.get("questionId") == "q-2", f"Q2 Add & run must send questionId='q-2', got {ask_body!r}"
+
+    browser.close()
+
+assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
+assert len(console_errors) == 0, f"Console errors: {console_errors}"
+print("R2_TRACK_D_UI_TEST_OK")
+`;
+
+    const result = await execFileAsync("python3", ["-c", playwrightScript, server.launchUrl, projTitle], {
+      timeout: 60_000,
+    });
+    assert.ok(
+      result.stdout.includes("R2_TRACK_D_UI_TEST_OK"),
+      `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
+    );
   });
 });

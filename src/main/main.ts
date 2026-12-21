@@ -13,7 +13,13 @@ import { ReleaseChecker } from "../server/release-checker.ts";
 import { SESSION_COOKIE_NAME, startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
 import { parseHttpUrl } from "../shared/card-record.ts";
-import { CHOOSE_EXPORT_FOLDER_CHANNEL, CHOOSE_FILES_CHANNEL, GET_API_TOKEN_CHANNEL, OPEN_EXPORT_FOLDER_CHANNEL } from "./ipc-channels.ts";
+import {
+  CHOOSE_EXPORT_FOLDER_CHANNEL,
+  CHOOSE_FILES_CHANNEL,
+  GET_API_TOKEN_CHANNEL,
+  OPEN_EXPORT_FOLDER_CHANNEL,
+  OPEN_EXTERNAL_URL_CHANNEL,
+} from "./ipc-channels.ts";
 import { InvalidStartupOptionError, parseStartupOptions, type StartupOptions } from "./startup-options.ts";
 import {
   clampWindowState,
@@ -238,6 +244,16 @@ async function openWindow(): Promise<void> {
     }
     const errorMessage = await shell.openPath(folderPath);
     if (errorMessage !== "") throw new Error(errorMessage);
+  });
+  window.webContents.ipc.handle(OPEN_EXTERNAL_URL_CHANNEL, async (event, rawUrl: unknown) => {
+    if (event.senderFrame !== window.webContents.mainFrame) {
+      throw new Error("Only the app's page may open an external link.");
+    }
+    const parsed = parseHttpUrl(rawUrl);
+    if (parsed === undefined) {
+      throw new Error("Refused to open a link that is not http or https.");
+    }
+    await openExternalLink(parsed.toString());
   });
   // Quitting waits until the runs are stopped and the server is closed, bounded by a timeout so wedged I/O never hangs shutdown.
   // The app then exits: once will-quit was prevented, Electron ignores a second app.quit() and the app would keep running.
