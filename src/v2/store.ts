@@ -1667,6 +1667,21 @@ export async function editProjectQuestion(
   });
 }
 
+function validateRelatedClaimIds(ids: unknown, selfClaimId: string, label: string): void {
+  const list = assertStringArray(ids, label);
+  const seen = new Set<string>();
+  for (let i = 0; i < list.length; i += 1) {
+    const relatedId = assertValidId(list[i], `${label}[${i}]`);
+    if (relatedId === selfClaimId) {
+      throw new Error(`${label} cannot reference itself ("${selfClaimId}")`);
+    }
+    if (seen.has(relatedId)) {
+      throw new Error(`${label} contains duplicate claim ID "${relatedId}"`);
+    }
+    seen.add(relatedId);
+  }
+}
+
 export function validateClaim(claim: Claim): void {
   if (!isPlainObject(claim)) {
     throw new Error("claim must be an object");
@@ -1703,6 +1718,9 @@ export function validateClaim(claim: Claim): void {
     if (explainedId === claim.id) {
       throw new Error(`claim("${claim.id}").explainsClaimId cannot reference itself`);
     }
+  }
+  if (claim.relatedClaimIds !== undefined) {
+    validateRelatedClaimIds(claim.relatedClaimIds, claim.id, `claim("${claim.id}").relatedClaimIds`);
   }
   if (claim.mechanismColumn !== undefined) {
     assertNonEmptyString(claim.mechanismColumn, `claim("${claim.id}").mechanismColumn`);
@@ -1798,6 +1816,13 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
       throw new Error(`${label}.proposedExplainsClaimId cannot equal claimId "${change.claimId}"`);
     }
   }
+  if (change.proposedRelatedClaimIds !== undefined) {
+    validateRelatedClaimIds(
+      change.proposedRelatedClaimIds,
+      change.claimId,
+      `${label}.proposedRelatedClaimIds`,
+    );
+  }
   if (change.proposedMechanismColumn !== undefined) {
     assertNonEmptyString(change.proposedMechanismColumn, `${label}.proposedMechanismColumn`);
   }
@@ -1854,6 +1879,7 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
         "proposedCompetingGroupId",
         "proposedRefinedFrom",
         "proposedExplainsClaimId",
+        "proposedRelatedClaimIds",
         "proposedMechanismColumn",
         "proposedNeedsData",
         "proposedRelevanceRole",
@@ -1869,6 +1895,7 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
         "proposedCompetingGroupId",
         "proposedRefinedFrom",
         "proposedExplainsClaimId",
+        "proposedRelatedClaimIds",
         "proposedMechanismColumn",
         "proposedNeedsData",
         "proposedRelevanceRole",
@@ -1884,6 +1911,7 @@ function validateTrackedChange(change: TrackedChange, label: string): void {
         "proposedCompetingGroupId",
         "proposedRefinedFrom",
         "proposedExplainsClaimId",
+        "proposedRelatedClaimIds",
         "proposedMechanismColumn",
         "proposedNeedsData",
         "proposedRelevanceRole",

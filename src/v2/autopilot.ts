@@ -77,6 +77,7 @@ import {
 import {
   applyDirectRunPolicy,
   computeBriefingDiff,
+  orderPendingAddChangesByDependency,
 } from "./tracked-changes.ts";
 import type {
   Check,
@@ -87,6 +88,7 @@ import type {
   EvaluatedProject,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
+  TrackedChange,
 } from "./types.ts";
 
 export const MIN_AUTOPILOT_DURATION_MS = 1_000;
@@ -1141,27 +1143,28 @@ export async function applyFullAutoPolicies(
     const rawPending = currentProject.trackedChanges.filter(
       (c) => c.status === "pending" && (!options?.onlyChangeIds || options.onlyChangeIds.has(c.id)),
     );
-    // Process retire-claim and non-causal existing-claim changes first so retired contradicted
-    // claims free live-claim slots under MAX_FULL_AUTO_LIVE_CLAIMS, then standalone add-claim,
-    // then causal explanation add-claim, and finally reword-claim linking to a newly added finding.
-    const standaloneAddIds: string[] = [];
-    const causalAddIds: string[] = [];
-    const causalRewordIds: string[] = [];
+    // Process retire-claim and non-dependent existing-claim changes first so retired contradicted
+    // claims free live-claim slots under MAX_FULL_AUTO_LIVE_CLAIMS, then topologically ordered
+    // add-claim changes (parents/related findings before dependent hypotheses), and finally
+    // reword-claim changes linking to newly added findings via explainsClaimId or relatedClaimIds.
+    const pendingAddChanges: TrackedChange[] = [];
+    const dependentRewordIds: string[] = [];
     const otherChangeIds: string[] = [];
     for (const change of rawPending) {
       if (change.kind === "add-claim") {
-        if (change.proposedExplainsClaimId === undefined) {
-          standaloneAddIds.push(change.id);
-        } else {
-          causalAddIds.push(change.id);
-        }
-      } else if (change.kind === "reword-claim" && change.proposedExplainsClaimId !== undefined) {
-        causalRewordIds.push(change.id);
+        pendingAddChanges.push(change);
+      } else if (
+        change.kind === "reword-claim" &&
+        (change.proposedExplainsClaimId !== undefined ||
+          (change.proposedRelatedClaimIds !== undefined && change.proposedRelatedClaimIds.length > 0))
+      ) {
+        dependentRewordIds.push(change.id);
       } else {
         otherChangeIds.push(change.id);
       }
     }
-    const pendingIds = [...otherChangeIds, ...standaloneAddIds, ...causalAddIds, ...causalRewordIds];
+    const orderedAddIds = orderPendingAddChangesByDependency(pendingAddChanges).map((c) => c.id);
+    const pendingIds = [...otherChangeIds, ...orderedAddIds, ...dependentRewordIds];
 
     const acceptedChangeIds: string[] = [];
     const rejectedUnresolvedIds: string[] = [];

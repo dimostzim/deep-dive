@@ -314,7 +314,9 @@ function evaluateSingleClaim(
   const referencedCheckIds = new Set(parsedRefs.refs.map((ref) => ref.checkId));
 
   const supportingChecks: Check[] = [];
-  const contextSupportingDataChecks: Check[] = [];
+  const fallbackSupportingDataChecks: Check[] = [];
+  const executedCheckIds: string[] = [];
+  const seenExecutedCheckIds = new Set<string>();
   const contradictingCheckIds: string[] = [];
   const supportingPassageCheckIds: string[] = [];
   const contradictingPassageCheckIds: string[] = [];
@@ -362,6 +364,10 @@ function evaluateSingleClaim(
     const isStale = freshness ? freshness.isStale : check.verdict === "stale";
     const isFailed = check.verdict === "failed";
     const isValid = !isStale && !isFailed;
+    if (!isFailed && !seenExecutedCheckIds.has(check.id)) {
+      seenExecutedCheckIds.add(check.id);
+      executedCheckIds.push(check.id);
+    }
     const sharedBoundaries =
       link.predicts !== undefined
         ? collectSharedCompetingBoundaries(claim, link.predicts.metric, project.claims)
@@ -391,6 +397,10 @@ function evaluateSingleClaim(
       }
     }
 
+    if (isValid && check.kind === "data" && verdict === "inconclusive") {
+      hasInconclusiveData = true;
+    }
+
     if (link.role === "primary" || link.role === "replication") {
       if (isValid && verdict === "supports") {
         if (
@@ -404,28 +414,11 @@ function evaluateSingleClaim(
       } else if (isValid && verdict === "contradicts") {
         hasDirectContradiction = true;
         contradictingCheckIds.push(check.id);
-      } else if (isValid && check.kind === "data" && verdict === "inconclusive") {
-        hasInconclusiveData = true;
       }
     } else if (link.role === "context" && check.kind === "data" && isValid) {
-      // Measured descriptive/audit data checks linked as "context" should still register as measured evidence
-      // when no primary/replication evidence exists, without ever inflating K on claims that already have primary evidence.
-      if (!hasPrimaryOrReplicationLink) {
-        if (verdict === "supports") {
-          if (
-            refinedAncestorCheckIds.length > 0 &&
-            !isDisjointFromAllAncestors(check, refinedAncestorCheckIds, project.checks)
-          ) {
-            refinedSupportBlockedCheckIds.push(check.id);
-          } else {
-            contextSupportingDataChecks.push(check);
-          }
-        } else if (verdict === "contradicts") {
-          hasDirectContradiction = true;
-          contradictingCheckIds.push(check.id);
-        } else if (verdict === "inconclusive") {
-          hasInconclusiveData = true;
-        }
+      if (!hasPrimaryOrReplicationLink && verdict === "contradicts") {
+        hasDirectContradiction = true;
+        contradictingCheckIds.push(check.id);
       }
     } else if (link.role === "control") {
       if (isValid && verdict === "supports") {
@@ -456,11 +449,30 @@ function evaluateSingleClaim(
         }
       }
     }
+
+    // When a claim has no primary/replication link, any valid non-stale supporting data check
+    // (context, control, or break-it) counts as single-dataset measured support without inflating K.
+    if (
+      !hasPrimaryOrReplicationLink &&
+      link.role !== "primary" &&
+      link.role !== "replication" &&
+      check.kind === "data" &&
+      isValid &&
+      verdict === "supports"
+    ) {
+      if (
+        refinedAncestorCheckIds.length > 0 &&
+        !isDisjointFromAllAncestors(check, refinedAncestorCheckIds, project.checks)
+      ) {
+        refinedSupportBlockedCheckIds.push(check.id);
+      } else {
+        fallbackSupportingDataChecks.push(check);
+      }
+    }
   }
 
-  if (supportingChecks.length === 0 && contextSupportingDataChecks.length > 0) {
-    // Credit measured context-only data check as single-dataset support without inflating K.
-    supportingChecks.push(contextSupportingDataChecks[0]!);
+  if (supportingChecks.length === 0 && fallbackSupportingDataChecks.length > 0) {
+    supportingChecks.push(fallbackSupportingDataChecks[0]!);
   }
 
   const clique = computeMaxDisjointClique(supportingChecks);
@@ -502,6 +514,7 @@ function evaluateSingleClaim(
     ...(supportingPassageCheckIds.length > 0 ? { supportingPassageCheckIds } : {}),
     ...(contradictingPassageCheckIds.length > 0 ? { contradictingPassageCheckIds } : {}),
     ...(hasInconclusiveData ? { hasInconclusiveData: true } : {}),
+    executedCheckIds,
     ...(refinedSupportBlockedCheckIds.length > 0 ? { refinedSupportBlockedCheckIds } : {}),
     breakItSummaries,
     staleReasons,

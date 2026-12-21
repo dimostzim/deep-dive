@@ -9,6 +9,8 @@ import {
   formatAnswerProsePlain,
   formatClaimWhySentence,
   formatPlainOutcomeLabel,
+  getLinkedFindingIds,
+  isHypothesisClaim,
   isQuestionAnswerBasisStale,
   renderDraftHtml,
   renderDraftMarkdown,
@@ -25,6 +27,8 @@ import {
   readProject,
   sha256File,
   stripRowFingerprintsForApi,
+  validateClaim,
+  validateProject,
   writeCheckFiles,
   writeProject,
 } from "../../src/v2/store.ts";
@@ -909,6 +913,313 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
       assert.equal(content.fresh, true);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("completed Findings (inconclusive primary, control-only, break-it-only) are never misclassified as Hypotheses", () => {
+    const chkInconclusive = makeDataCheck("chk-inc", {
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Signal did not separate treatment from control.",
+      result: {
+        verdict: "inconclusive",
+        summary: "Signal did not separate treatment from control.",
+        metrics: { delta: 0.1 },
+        needsData: "Additional longitudinal samples",
+      },
+    });
+    const chkControlSupport = makeDataCheck("chk-ctrl-sup", {
+      role: "control",
+      verdict: "supports",
+      summary: "Negative control passed cleanly.",
+    });
+    const chkControlFail = makeDataCheck("chk-ctrl-fail", {
+      role: "control",
+      verdict: "contradicts",
+      summary: "Negative control drifted.",
+      result: {
+        verdict: "contradicts",
+        summary: "Negative control drifted.",
+        metrics: { drift: 2.1 },
+      },
+    });
+    const chkBreakItSupport = makeDataCheck("chk-bi-sup", {
+      role: "break-it",
+      verdict: "supports",
+      summary: "Effect survived leave-one-batch-out stress test.",
+    });
+    const chkFailed = makeDataCheck("chk-failed", {
+      role: "primary",
+      verdict: "failed",
+      summary: "Script crashed.",
+      result: undefined,
+      lastRun: undefined,
+    });
+
+    const claimInconclusive: Claim = {
+      id: "clm-inc",
+      text: "Treatment shifts metabolic rate under low glucose.",
+      evidence: [{ checkId: "chk-inc", role: "primary" }],
+      needsData: "Additional longitudinal samples",
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+    const claimControlOnly: Claim = {
+      id: "clm-ctrl-only",
+      text: "Batch controls remain stable across plates.",
+      evidence: [{ checkId: "chk-ctrl-sup", role: "control" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+    const claimControlFailOnly: Claim = {
+      id: "clm-ctrl-fail-only",
+      text: "Vehicle baseline stays flat over time.",
+      evidence: [{ checkId: "chk-ctrl-fail", role: "control" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+    const claimBreakItOnly: Claim = {
+      id: "clm-bi-only",
+      text: "Growth gain persists when dropping each batch.",
+      evidence: [{ checkId: "chk-bi-sup", role: "break-it" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+    const claimUntested: Claim = {
+      id: "clm-hyp",
+      text: "Untested mechanistic hypothesis.",
+      evidence: [],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+    const claimFailedOnly: Claim = {
+      id: "clm-failed-only",
+      text: "Claim whose only check crashed.",
+      evidence: [{ checkId: "chk-failed", role: "primary" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+
+    const beforeProj = makeBaseProject();
+    const proj = makeBaseProject({
+      claims: [
+        claimInconclusive,
+        claimControlOnly,
+        claimControlFailOnly,
+        claimBreakItOnly,
+        claimUntested,
+        claimFailedOnly,
+      ],
+      checks: {
+        "chk-inc": chkInconclusive,
+        "chk-ctrl-sup": chkControlSupport,
+        "chk-ctrl-fail": chkControlFail,
+        "chk-bi-sup": chkBreakItSupport,
+        "chk-failed": chkFailed,
+      },
+    });
+    const beforeEval = evaluateProject(beforeProj);
+    const evaluated = evaluateProject(proj);
+
+    // (a) verdict: "inconclusive" primary data check -> Finding (isHypothesisClaim === false), tone "inconclusive", label "Inconclusive" even with needsData set.
+    const evInc = evaluated.claims.find((c) => c.claim.id === "clm-inc")!;
+    assert.deepEqual(evInc.executedCheckIds, ["chk-inc"]);
+    assert.equal(evInc.hasInconclusiveData, true);
+    assert.equal(isHypothesisClaim(evInc, proj.checks, evaluated.checkFreshness), false);
+    assert.equal(resolvePlainOutcomeTone(evInc, proj.checks, evaluated.checkFreshness), "inconclusive");
+    assert.equal(formatPlainOutcomeLabel(evInc, proj.checks, evaluated.checkFreshness), "Inconclusive");
+    assert.match(
+      formatClaimWhySentence(evInc, proj.checks, evaluated.checkFreshness),
+      /Additional longitudinal samples/,
+    );
+
+    // Without needsData, inconclusive why-sentence explains checks did not establish a clear direction.
+    const incNoNeedsProj = makeBaseProject({
+      claims: [{ ...claimInconclusive, needsData: undefined }],
+      checks: { "chk-inc": { ...chkInconclusive, result: { ...chkInconclusive.result!, needsData: undefined } } },
+    });
+    const incNoNeedsEval = evaluateProject(incNoNeedsProj);
+    assert.equal(
+      formatClaimWhySentence(incNoNeedsEval.claims[0]!, incNoNeedsProj.checks, incNoNeedsEval.checkFreshness),
+      "Completed checks did not establish a clear direction.",
+    );
+
+    // (b) role: "control"-only supporting data check -> Finding, S=true, K=1, measuredDataK=1, tone "held", label "Supported".
+    const evCtrl = evaluated.claims.find((c) => c.claim.id === "clm-ctrl-only")!;
+    assert.deepEqual(evCtrl.executedCheckIds, ["chk-ctrl-sup"]);
+    assert.equal(evCtrl.predicates.S, true);
+    assert.equal(evCtrl.predicates.K, 1);
+    assert.equal(evCtrl.measuredDataK, 1);
+    assert.equal(evCtrl.controlPassed, true);
+    assert.equal(isHypothesisClaim(evCtrl, proj.checks, evaluated.checkFreshness), false);
+    assert.equal(resolvePlainOutcomeTone(evCtrl, proj.checks, evaluated.checkFreshness), "held");
+    assert.equal(formatPlainOutcomeLabel(evCtrl, proj.checks, evaluated.checkFreshness), "Supported");
+
+    // Control-only failing check (without refutesClaimOnFailure) keeps F=true, D=false, controlPassed=false, tone "fragile".
+    const evCtrlFail = evaluated.claims.find((c) => c.claim.id === "clm-ctrl-fail-only")!;
+    assert.equal(evCtrlFail.predicates.F, true);
+    assert.equal(evCtrlFail.predicates.D, false);
+    assert.equal(evCtrlFail.controlPassed, false);
+    assert.equal(isHypothesisClaim(evCtrlFail, proj.checks, evaluated.checkFreshness), false);
+    assert.equal(resolvePlainOutcomeTone(evCtrlFail, proj.checks, evaluated.checkFreshness), "fragile");
+    assert.equal(formatPlainOutcomeLabel(evCtrlFail, proj.checks, evaluated.checkFreshness), "Fragile");
+
+    // (c) role: "break-it"-only supporting data check -> Finding, S=true, K=1, measuredDataK=1, tone "held", label "Supported".
+    const evBi = evaluated.claims.find((c) => c.claim.id === "clm-bi-only")!;
+    assert.deepEqual(evBi.executedCheckIds, ["chk-bi-sup"]);
+    assert.equal(evBi.predicates.S, true);
+    assert.equal(evBi.predicates.K, 1);
+    assert.equal(evBi.measuredDataK, 1);
+    assert.equal(isHypothesisClaim(evBi, proj.checks, evaluated.checkFreshness), false);
+    assert.equal(resolvePlainOutcomeTone(evBi, proj.checks, evaluated.checkFreshness), "held");
+    assert.equal(formatPlainOutcomeLabel(evBi, proj.checks, evaluated.checkFreshness), "Supported");
+
+    // (d) True untested hypothesis (evidence: []) & failed-only check -> isHypothesisClaim === true.
+    const evHyp = evaluated.claims.find((c) => c.claim.id === "clm-hyp")!;
+    assert.deepEqual(evHyp.executedCheckIds, []);
+    assert.equal(isHypothesisClaim(evHyp, proj.checks, evaluated.checkFreshness), true);
+    assert.equal(resolvePlainOutcomeTone(evHyp, proj.checks, evaluated.checkFreshness), "not-tested");
+
+    const evFailedOnly = evaluated.claims.find((c) => c.claim.id === "clm-failed-only")!;
+    assert.deepEqual(evFailedOnly.executedCheckIds, []);
+    assert.equal(isHypothesisClaim(evFailedOnly, proj.checks, evaluated.checkFreshness), true);
+
+    // Markdown and HTML render "Inconclusive" cleanly.
+    const md = renderDraftMarkdown(evaluated);
+    const html = renderDraftHtml(evaluated);
+    assert.ok(md.includes("### clm-inc — [Inconclusive]"));
+    assert.ok(html.includes('pill-status-inconclusive">Inconclusive<'));
+
+    // briefing.ts: newly added untested hypotheses do NOT inflate "Added N findings", and inconclusive counts as "1 inconclusive".
+    const hypOnlyProj = makeBaseProject({ claims: [claimUntested] });
+    const hypOnlyEval = evaluateProject(hypOnlyProj);
+    const hypOnlyDiff = computeBriefingDiff(beforeEval, hypOnlyEval);
+    const hypOnlySummary = formatCompactRunSummary(hypOnlyProj, hypOnlyEval, hypOnlyDiff, { mode: "single-run" });
+    assert.equal(hypOnlySummary.includes("finding"), false, `Untested hypothesis must not count as finding: ${hypOnlySummary}`);
+    assert.match(hypOnlySummary, /1 hypothesis/i);
+
+    const incFullAutoSummary = formatCompactRunSummary(
+      incNoNeedsProj,
+      incNoNeedsEval,
+      computeBriefingDiff(beforeEval, incNoNeedsEval),
+      { mode: "full-auto", elapsedMs: 12_000 },
+    );
+    assert.match(incFullAutoSummary, /1 inconclusive/);
+    assert.equal(incFullAutoSummary.includes("untested"), false);
+    assert.equal(incFullAutoSummary.includes("needs data"), false);
+
+    // Even when an inconclusive completed check carries needsData, Full Auto counts it as "1 inconclusive", not "needs data".
+    const incWithNeedsProj = makeBaseProject({
+      claims: [claimInconclusive],
+      checks: { "chk-inc": chkInconclusive },
+    });
+    const incWithNeedsEval = evaluateProject(incWithNeedsProj);
+    const incWithNeedsSummary = formatCompactRunSummary(
+      incWithNeedsProj,
+      incWithNeedsEval,
+      computeBriefingDiff(beforeEval, incWithNeedsEval),
+      { mode: "full-auto", elapsedMs: 12_000 },
+    );
+    assert.match(incWithNeedsSummary, /1 inconclusive/);
+    assert.equal(incWithNeedsSummary.includes("needs data"), false);
+  });
+
+  test("getLinkedFindingIds unions explainsClaimId and relatedClaimIds, and store.ts validates & persists relatedClaimIds", async () => {
+    // Union preserves order and deduplicates.
+    assert.deepEqual(
+      getLinkedFindingIds({ explainsClaimId: "clm-1", relatedClaimIds: ["clm-2", "clm-1", "clm-3"] }),
+      ["clm-1", "clm-2", "clm-3"],
+    );
+    assert.deepEqual(getLinkedFindingIds({ relatedClaimIds: ["clm-2", "clm-2"] }), ["clm-2"]);
+    assert.deepEqual(getLinkedFindingIds({}), []);
+
+    const baseClaim: Claim = {
+      id: "clm-hyp",
+      text: "Hypothesis linked to multiple findings.",
+      evidence: [],
+      relatedClaimIds: ["clm-1", "clm-2"],
+      authoredBy: { actor: "scientist" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+    validateClaim(baseClaim);
+
+    // Rejects invalid ID, self-reference, and duplicates on Claim.relatedClaimIds.
+    assert.throws(() => validateClaim({ ...baseClaim, relatedClaimIds: ["BAD ID!"] }), /Invalid/);
+    assert.throws(() => validateClaim({ ...baseClaim, relatedClaimIds: ["clm-hyp"] }), /cannot reference itself/);
+    assert.throws(() => validateClaim({ ...baseClaim, relatedClaimIds: ["clm-1", "clm-1"] }), /duplicate/);
+
+    // TrackedChange validation allows proposedRelatedClaimIds on add-claim / reword-claim and forbids on retire-claim.
+    const validTrackedProj = makeBaseProject({
+      claims: [baseClaim],
+      trackedChanges: [
+        {
+          id: "chg-1",
+          kind: "add-claim",
+          claimId: "clm-new",
+          proposedText: "New hypothesis.",
+          proposedRelatedClaimIds: ["clm-1", "clm-2"],
+          reason: "Connects two findings.",
+          status: "pending",
+          authoredBy: { actor: "agent" },
+          createdAt: "2026-12-20T00:00:00Z",
+        },
+      ],
+    });
+    validateProject(validTrackedProj);
+
+    assert.throws(
+      () =>
+        validateProject(
+          makeBaseProject({
+            trackedChanges: [
+              {
+                id: "chg-bad",
+                kind: "retire-claim",
+                claimId: "clm-1",
+                proposedRelatedClaimIds: ["clm-2"],
+                reason: "Invalid field on retire-claim.",
+                status: "pending",
+                authoredBy: { actor: "agent" },
+                createdAt: "2026-12-20T00:00:00Z",
+              },
+            ],
+          }),
+        ),
+      /must not specify proposedRelatedClaimIds/,
+    );
+
+    // Round-trip persistence tolerates retired (or absent) target IDs on read!
+    const dir = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-related-claims-"));
+    try {
+      const retiredFinding: Claim = {
+        id: "clm-1",
+        text: "Retired finding.",
+        evidence: [],
+        retiredAt: "2026-12-20T01:00:00Z",
+        retiredReason: "Dismissed by scientist.",
+        retiredKind: "dismissed",
+        authoredBy: { actor: "scientist" },
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-20T01:00:00Z",
+      };
+      await createProjectFolder(dir, {
+        id: "proj-related",
+        title: "Related Claims Test",
+        question: "Q?",
+        claims: [retiredFinding, baseClaim],
+      });
+      const reloaded = await readProject(dir);
+      const loadedHyp = reloaded.claims.find((c) => c.id === "clm-hyp");
+      assert.deepEqual(loadedHyp?.relatedClaimIds, ["clm-1", "clm-2"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

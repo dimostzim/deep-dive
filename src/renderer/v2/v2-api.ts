@@ -304,9 +304,27 @@ export const testAllV2NextTests = async (
 export const addV2Recommendation = async (
   id: string,
   recommendationId: string,
-  req?: { analyze?: boolean; choice?: AgentProgramChoice },
-): Promise<{ ok: boolean; relPath?: string; reason?: string; state: V2ProjectStateResponse }> => {
-  return requestV2Json<{ ok: boolean; relPath?: string; reason?: string; state: V2ProjectStateResponse }>(
+  req?: { analyze?: boolean; questionId?: string; choice?: AgentProgramChoice },
+): Promise<{
+  ok: boolean;
+  relPath?: string;
+  alreadyLocal?: boolean;
+  reason?: string;
+  queuedForAnalysis?: boolean;
+  analysisStarted?: boolean;
+  analysisError?: string;
+  state: V2ProjectStateResponse;
+}> => {
+  return requestV2Json<{
+    ok: boolean;
+    relPath?: string;
+    alreadyLocal?: boolean;
+    reason?: string;
+    queuedForAnalysis?: boolean;
+    analysisStarted?: boolean;
+    analysisError?: string;
+    state: V2ProjectStateResponse;
+  }>(
     `${v2ProjectPath(id)}/recommendations/${encodeURIComponent(recommendationId)}/add`,
     {
       method: "POST",

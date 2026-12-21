@@ -3,7 +3,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -17,9 +17,10 @@ import {
   type PublicTableDownloadResult,
 } from "../server/paper-download.ts";
 import { parseHttpUrl } from "../shared/card-record.ts";
+import type { V2SourceInfo } from "./api-types.ts";
 import { isSourceBlocked, normalizeDoi, normalizeSourceUrl, type ProjectSearchState } from "./search-log.ts";
-import { assertSafeRelativePath, detectTabularDelimiter, extractCsvDataUnit } from "./store.ts";
-import type { FetchedSourceRecord } from "./types.ts";
+import { assertSafeRelativePath, detectTabularDelimiter, extractCsvDataUnit, resolveSafeProjectPath } from "./store.ts";
+import type { FetchedSourceRecord, RecommendedSourceRecord } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,6 +37,9 @@ const PDF_VERIFY_TIMEOUT_MS = 15_000;
 const PDF_ACCESSION_MAX_PAGES = 20;
 const MAX_COLLISION_ATTEMPTS = 1000;
 const MAX_SAFE_BASENAME_CHARS = 180;
+const MAX_LOCAL_PDF_IDENTITY_CACHE_ENTRIES = 256;
+const MIN_LOCAL_TITLE_MATCH_COMPACT_CHARS = 25;
+const EMBEDDED_DOI_PATTERN = /10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+/g;
 const BIDI_CONTROL_PATTERN = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
 
 const TITLE_STOPWORDS = new Set([
@@ -287,7 +291,7 @@ async function extractPdfTextRange(
   firstPage: number,
   lastPage: number,
   options: { pdfToolsFolder?: string; signal?: AbortSignal },
-): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; text: string } | { ok: false; reason: string; timedOut?: boolean }> {
   try {
     const { stdout } = await execFileAsync(
       resolvePdfToolBinary("pdftotext", options.pdfToolsFolder),
@@ -301,9 +305,14 @@ async function extractPdfTextRange(
     );
     return { ok: true, text: stdout };
   } catch (err) {
+    const timedOut =
+      typeof err === "object" &&
+      err !== null &&
+      ((err as { killed?: unknown }).killed === true || (err as { signal?: unknown }).signal === "SIGTERM");
     return {
       ok: false,
       reason: `pdftotext failed on pages ${firstPage}-${lastPage}: ${err instanceof Error ? err.message : String(err)}`,
+      ...(timedOut ? { timedOut: true } : {}),
     };
   }
 }
@@ -838,4 +847,230 @@ export async function removeProjectSourceFile(
     }
     throw err;
   }
+}
+
+interface LocalPdfIdentityFingerprint {
+  dois: ReadonlySet<string>;
+  compactText: string;
+  compactTitle: string;
+}
+
+const localPdfIdentityCache = new Map<string, LocalPdfIdentityFingerprint>();
+
+function compactTextForExactTitleMatch(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function extractNormalizedDoisFromText(text: string): Set<string> {
+  const dois = new Set<string>();
+  const cleaned = text.replace(/\u00AD/g, "");
+  for (const match of cleaned.matchAll(EMBEDDED_DOI_PATTERN)) {
+    const normalized = match[0]!.replace(/[.,;:)\]]+$/, "").toLowerCase();
+    if (normalized.length > 0) {
+      dois.add(normalized);
+    }
+  }
+  return dois;
+}
+
+async function extractPdfInfoTitle(
+  pdfPath: string,
+  options: { pdfToolsFolder?: string; signal?: AbortSignal },
+): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(resolvePdfToolBinary("pdfinfo", options.pdfToolsFolder), [pdfPath], {
+      encoding: "utf8",
+      timeout: PDF_VERIFY_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    const match = /^Title:\s*(.+)$/m.exec(stdout);
+    return match !== null ? match[1]!.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+const MAX_LOCAL_PDF_IDENTITY_HEADER_CHARS = 3000;
+const MAX_CONCURRENT_PDF_INSPECTIONS = 4;
+const REFERENCES_HEADING_PATTERN = /^\s*(?:references|bibliography|works cited|literature cited)\b/im;
+
+function extractPdfHeaderTextBeforeReferences(page1Text: string): string {
+  const refMatch = REFERENCES_HEADING_PATTERN.exec(page1Text);
+  const beforeRefs = refMatch !== null ? page1Text.slice(0, refMatch.index) : page1Text;
+  return beforeRefs.slice(0, MAX_LOCAL_PDF_IDENTITY_HEADER_CHARS);
+}
+
+async function readLocalPdfIdentityFingerprint(
+  projectDir: string,
+  sourceName: string,
+  pdfToolsFolder?: string,
+): Promise<LocalPdfIdentityFingerprint | undefined> {
+  let absPath: string;
+  let st: Awaited<ReturnType<typeof stat>>;
+  try {
+    absPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${sourceName}`, "local pdf source");
+    st = await stat(absPath);
+    if (!st.isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  const cacheKey = `${absPath}|${st.size}|${st.mtimeMs}`;
+  const cached = localPdfIdentityCache.get(cacheKey);
+  if (cached !== undefined) {
+    localPdfIdentityCache.delete(cacheKey);
+    localPdfIdentityCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  // Inspect page 1 header/front-matter only (excluding References) so cited papers in a short
+  // commentary or reply's reference list are not treated as the local PDF's own identity.
+  const [pagesResult, pdfInfoTitle] = await Promise.all([
+    extractPdfTextRange(absPath, 1, 1, {
+      ...(pdfToolsFolder !== undefined ? { pdfToolsFolder } : {}),
+    }),
+    extractPdfInfoTitle(absPath, {
+      ...(pdfToolsFolder !== undefined ? { pdfToolsFolder } : {}),
+    }),
+  ]);
+
+  const headerText = pagesResult.ok ? extractPdfHeaderTextBeforeReferences(pagesResult.text) : "";
+  const dois = extractNormalizedDoisFromText(`${headerText}\n${pdfInfoTitle}`);
+  const fingerprint: LocalPdfIdentityFingerprint = {
+    dois,
+    compactText: compactTextForExactTitleMatch(headerText),
+    compactTitle: compactTextForExactTitleMatch(pdfInfoTitle),
+  };
+
+  if (!(!pagesResult.ok && pagesResult.timedOut === true)) {
+    if (localPdfIdentityCache.size >= MAX_LOCAL_PDF_IDENTITY_CACHE_ENTRIES) {
+      const oldestKey = localPdfIdentityCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        localPdfIdentityCache.delete(oldestKey);
+      }
+    }
+    localPdfIdentityCache.set(cacheKey, fingerprint);
+  }
+  return fingerprint;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function filenameMatchesDatasetAccession(fileName: string, accession: string): boolean {
+  const lowerFile = fileName.toLowerCase();
+  const zenodoMatch = /^ZENODO:(\d+)$/i.exec(accession);
+  if (zenodoMatch !== null) {
+    return new RegExp(`(?:^|[^a-z0-9])zenodo[:._-]${zenodoMatch[1]!}(?![0-9])`, "i").test(lowerFile);
+  }
+  const escaped = escapeRegExp(accession.toLowerCase());
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?![0-9])`, "i").test(lowerFile);
+}
+
+/**
+ * Filters out web recommendations that duplicate already-uploaded local sources,
+ * using purely local in-memory PDF page 1 header / metadata inspection (zero network, zero disk cache).
+ */
+export async function filterRecommendationsAgainstLocalSources(
+  projectDir: string,
+  sources: readonly V2SourceInfo[],
+  recommendations: readonly RecommendedSourceRecord[],
+  pdfToolsFolder?: string,
+): Promise<RecommendedSourceRecord[]> {
+  if (recommendations.length === 0 || sources.length === 0) {
+    return [...recommendations];
+  }
+
+  const isLocalSource = (source: V2SourceInfo): boolean =>
+    source.origin !== "fetched" && !source.name.startsWith(`${FETCHED_SOURCES_SUBDIR}/`);
+
+  const localPdfSources = sources.filter((source) => source.kind === "pdf" && isLocalSource(source));
+  const localNonPdfNames = sources
+    .filter((source) => source.kind !== "pdf" && isLocalSource(source))
+    .map((source) => source.name);
+
+  const hasPaperRec = recommendations.some((rec) => rec.kind === "paper");
+  const pdfFingerprints: LocalPdfIdentityFingerprint[] = [];
+  if (hasPaperRec && localPdfSources.length > 0) {
+    let cursor = 0;
+    const workerCount = Math.min(MAX_CONCURRENT_PDF_INSPECTIONS, localPdfSources.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < localPdfSources.length) {
+          const idx = cursor;
+          cursor += 1;
+          const fp = await readLocalPdfIdentityFingerprint(projectDir, localPdfSources[idx]!.name, pdfToolsFolder);
+          if (fp !== undefined) {
+            pdfFingerprints.push(fp);
+          }
+        }
+      }),
+    );
+  }
+
+  const kept: RecommendedSourceRecord[] = [];
+  for (const rec of recommendations) {
+    if (rec.kind === "paper") {
+      if (pdfFingerprints.length > 0) {
+        const candidateDois = new Set<string>();
+        const directDoi = normalizeDoi(rec.doi);
+        if (directDoi !== undefined) {
+          candidateDois.add(directDoi);
+        }
+        let decodedUrl = rec.url;
+        try {
+          decodedUrl = decodeURIComponent(rec.url);
+        } catch {
+          // Keep raw URL when percent-encoding is malformed.
+        }
+        for (const urlDoi of extractNormalizedDoisFromText(decodedUrl)) {
+          candidateDois.add(urlDoi);
+        }
+
+        let matchedPdf = false;
+        if (candidateDois.size > 0) {
+          for (const fp of pdfFingerprints) {
+            for (const doi of candidateDois) {
+              if (fp.dois.has(doi)) {
+                matchedPdf = true;
+                break;
+              }
+            }
+            if (matchedPdf) break;
+          }
+        }
+
+        if (!matchedPdf) {
+          const compactRecTitle = compactTextForExactTitleMatch(rec.title);
+          if (compactRecTitle.length >= MIN_LOCAL_TITLE_MATCH_COMPACT_CHARS) {
+            for (const fp of pdfFingerprints) {
+              if (fp.compactText.includes(compactRecTitle) || fp.compactTitle.includes(compactRecTitle)) {
+                matchedPdf = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (matchedPdf) continue;
+      }
+      kept.push(rec);
+    } else {
+      // Dataset / table recommendation: only match accessions against local non-PDF filenames.
+      if (localNonPdfNames.length > 0) {
+        const accessions = extractDatasetAccessions(
+          `${rec.title} ${rec.url}${rec.accession !== undefined ? ` ${rec.accession}` : ""}`,
+        );
+        const matchedTable = accessions.some((acc) =>
+          localNonPdfNames.some((fileName) => filenameMatchesDatasetAccession(fileName, acc)),
+        );
+        if (matchedTable) continue;
+      }
+      kept.push(rec);
+    }
+  }
+
+  return kept;
 }

@@ -3723,4 +3723,822 @@ out_dir.mkdir(parents=True, exist_ok=True)
       await new Promise((r) => setTimeout(r, 50));
     }
   });
+
+  test("Track 2: POST /claims and PATCH /claims/:claimId validate and persist relatedClaimIds", async () => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Related Claim IDs API",
+        question: "Which findings connect to overarching hypotheses?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+
+    const f1 = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Finding one on site A." },
+    });
+    assert.equal(f1.status, 201);
+    const f1Id = f1.body.evaluated.claims[0]!.claim.id;
+
+    const f2 = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Finding two on site B." },
+    });
+    assert.equal(f2.status, 201);
+    const f2Id = f2.body.evaluated.claims.find((c) => c.claim.id !== f1Id)!.claim.id;
+
+    // Invalid relatedClaimIds rejected with 400
+    const badAdd = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Bad hypothesis", relatedClaimIds: ["non-existent-claim"] },
+    });
+    assert.equal(badAdd.status, 400);
+
+    // Valid POST /claims deduplicates and persists relatedClaimIds
+    const hypRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: {
+        text: "Overarching hypothesis linking both findings.",
+        relatedClaimIds: [f1Id, f2Id, f1Id],
+      },
+    });
+    assert.equal(hypRes.status, 201);
+    const hyp = hypRes.body.evaluated.claims.find((c) => c.claim.text.includes("Overarching hypothesis"))!;
+    assert.ok(hyp);
+    assert.deepEqual(hyp.claim.relatedClaimIds, [f1Id, f2Id]);
+
+    // PATCH self-reference rejected with 400
+    const selfPatch = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/claims/${hyp.claim.id}`, {
+      method: "PATCH",
+      body: { relatedClaimIds: [hyp.claim.id] },
+    });
+    assert.equal(selfPatch.status, 400);
+
+    // PATCH updates relatedClaimIds
+    const updatePatch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/${hyp.claim.id}`, {
+      method: "PATCH",
+      body: { relatedClaimIds: [f2Id] },
+    });
+    assert.equal(updatePatch.status, 200);
+    assert.deepEqual(
+      updatePatch.body.evaluated.claims.find((c) => c.claim.id === hyp.claim.id)?.claim.relatedClaimIds,
+      [f2Id],
+    );
+
+    // PATCH null clears relatedClaimIds
+    const clearPatch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/${hyp.claim.id}`, {
+      method: "PATCH",
+      body: { relatedClaimIds: null },
+    });
+    assert.equal(clearPatch.status, 200);
+    assert.equal(
+      clearPatch.body.evaluated.claims.find((c) => c.claim.id === hyp.claim.id)?.claim.relatedClaimIds,
+      undefined,
+    );
+  });
+
+  test("Track 2: POST /ask with planOnly=true validates claimId and saves planned tests without running checks", async (t) => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Plan Only Route Test",
+        question: "Does treatment improve survival?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+
+    // Missing claimId with planOnly=true returns 400
+    const missingClaimRes = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Plan tests", planOnly: true },
+    });
+    assert.equal(missingClaimRes.status, 400);
+
+    const claimRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Treatment extends median survival." },
+    });
+    assert.equal(claimRes.status, 201);
+    const claimId = claimRes.body.evaluated.claims[0]!.claim.id;
+
+    let capturedOpts: { planOnly?: boolean; claimId?: string } | undefined;
+    const spy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startOrchestratedAskRun",
+      async (_pid: string, projDir: string, _prompt: string, opts?: { planOnly?: boolean; claimId?: string }) => {
+        capturedOpts = opts;
+        const proj = await readProject(projDir);
+        const now = new Date().toISOString();
+        await writeProject(projDir, {
+          ...proj,
+          claims: proj.claims.map((c) =>
+            c.id === claimId
+              ? { ...c, plannedTests: [{ id: "pt-1", text: "Compare survival curves", role: "primary" as const }], updatedAt: now }
+              : c,
+          ),
+          updatedAt: now,
+        });
+        return {
+          runId: "plan-only-run",
+          report: {
+            id: "plan-only-run",
+            kind: "orchestrate" as const,
+            label: "Planning tests",
+            claimId,
+            questionId: "q-1",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: now,
+            progress: "Planning tests…",
+          },
+          done: Promise.resolve({
+            runId: "plan-only-run",
+            kind: "orchestrate" as const,
+            claimId,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+
+    const planRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Plan subtests for survival claim", claimId, planOnly: true },
+    });
+    assert.equal(planRes.status, 202);
+    assert.equal(spy.mock.callCount(), 1);
+    assert.equal(capturedOpts?.planOnly, true);
+    assert.equal(capturedOpts?.claimId, claimId);
+
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const finalState = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    const savedClaim = finalState.body.evaluated.claims.find((c) => c.claim.id === claimId);
+    assert.equal(savedClaim?.claim.plannedTests?.length, 1);
+    assert.equal(savedClaim?.claim.plannedTests?.[0]?.text, "Compare survival curves");
+    assert.equal(Object.keys(finalState.body.evaluated.project.checks).length, 0);
+  });
+
+  test("Track 2: POST /recommendations/:id/add during active run downloads immediately, queues, and drains in one batched read run", async (t) => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Non-Blocking Recommendation Queue",
+        question: "Does treatment work across cohorts?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+
+    // Seed an existing live claim so drained sources launch read-new-sources
+    const claimRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims`, {
+      method: "POST",
+      body: { text: "Baseline cohort shows positive response." },
+    });
+    assert.equal(claimRes.status, 201);
+
+    let releaseActiveRun!: () => void;
+    const activeRunGate = new Promise<void>((resolve) => {
+      releaseActiveRun = resolve;
+    });
+
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startOrchestratedAskRun",
+      async () => ({
+        runId: "active-blocking-run",
+        report: {
+          id: "active-blocking-run",
+          kind: "orchestrate" as const,
+          label: "Active test",
+          questionId: "q-1",
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          startedAt: new Date().toISOString(),
+          progress: "Running…",
+        },
+        done: activeRunGate.then(() => ({
+          runId: "active-blocking-run",
+          kind: "orchestrate" as const,
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          stopped: false,
+          executedCheckCount: 0,
+        })),
+        stop: async () => {
+          releaseActiveRun();
+        },
+      }),
+    );
+
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "addRecommendedSourceToProject",
+      async (_pid: string, projDir: string, recId: string) => {
+        const relPath = `fetched/${recId}.csv`;
+        const abs = path.join(projDir, "sources", relPath);
+        await mkdir(path.dirname(abs), { recursive: true });
+        await writeFile(abs, ASSAY_CSV, "utf8");
+        const now = new Date().toISOString();
+        const sha256 = createHash("sha256").update(ASSAY_CSV, "utf8").digest("hex");
+        const record: FetchedSourceRecord = {
+          relPath,
+          title: `Fetched ${recId}`,
+          requestedUrl: `https://example.org/${recId}.csv`,
+          finalUrl: `https://example.org/${recId}.csv`,
+          host: "example.org",
+          retrievedAt: now,
+          sha256,
+          sizeBytes: Buffer.byteLength(ASSAY_CSV, "utf8"),
+          kind: "table",
+          reason: "Queued recommendation test",
+        };
+        const cur = await readProject(projDir);
+        await writeProject(projDir, {
+          ...cur,
+          fetchedSources: [...(cur.fetchedSources ?? []), record],
+          updatedAt: now,
+        });
+        return { ok: true as const, relPath, record };
+      },
+    );
+
+    const drainedBatches: string[][] = [];
+    const drainedQuestionIds: Array<string | undefined> = [];
+    const readNewSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startReadNewSourcesRun",
+      async (_pid: string, _projDir: string, sourceNames: readonly string[], opts?: { questionId?: string }) => {
+        drainedBatches.push([...sourceNames]);
+        drainedQuestionIds.push(opts?.questionId);
+        return {
+          runId: "drained-read-run",
+          report: {
+            id: "drained-read-run",
+            kind: "ask" as const,
+            label: `Read new sources (${sourceNames.length})`,
+            ...(opts?.questionId !== undefined ? { questionId: opts.questionId } : {}),
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+            progress: "Done",
+          },
+          done: Promise.resolve({
+            runId: "drained-read-run",
+            kind: "ask" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+
+    // 1. Start an active run
+    const askStart = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Long running investigation" },
+    });
+    assert.equal(askStart.status, 202);
+
+    // 2. Add two recommendations WHILE the active run is still running — MUST return 200 + queuedForAnalysis: true (NOT 409!)
+    const add1 = await apiJson<{
+      ok: boolean;
+      relPath: string;
+      queuedForAnalysis?: boolean;
+      analysisStarted?: boolean;
+    }>(`/api/v2/projects/${projectId}/recommendations/rec-1/add`, {
+      method: "POST",
+      body: { analyze: true, questionId: "q-1" },
+    });
+    assert.equal(add1.status, 200, "Add recommendation during active run must NOT return 409");
+    assert.equal(add1.body.ok, true);
+    assert.equal(add1.body.relPath, "fetched/rec-1.csv");
+    assert.equal(add1.body.queuedForAnalysis, true);
+    assert.equal(add1.body.analysisStarted, false);
+
+    const add2 = await apiJson<{
+      ok: boolean;
+      relPath: string;
+      queuedForAnalysis?: boolean;
+      analysisStarted?: boolean;
+    }>(`/api/v2/projects/${projectId}/recommendations/rec-2/add`, {
+      method: "POST",
+      body: { analyze: true, questionId: "q-1" },
+    });
+    assert.equal(add2.status, 200);
+    assert.equal(add2.body.queuedForAnalysis, true);
+    assert.equal(readNewSpy.mock.callCount(), 0, "Queued sources must wait for active run to finish");
+
+    // 3. Finish active run -> both queued sources drain in ONE batched startReadNewSourcesRun!
+    releaseActiveRun();
+    for (let i = 0; i < 80; i += 1) {
+      if (drainedBatches.length > 0) {
+        const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        if (poll.body.activeRuns.length === 0) break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    assert.equal(readNewSpy.mock.callCount(), 1, "Queued recommendations must drain in a single batched read run");
+    assert.deepEqual(drainedBatches[0], ["fetched/rec-1.csv", "fetched/rec-2.csv"]);
+    assert.equal(drainedQuestionIds[0], "q-1");
+  });
+
+  test("Track 2: staleQuestionAnswerIds is suppressed during an active run for that question and reappears after run finishes", async (t) => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Stale Answer Flicker Suppression",
+        question: "Does Q1 hold?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    // Seed Q1 and Q2 both with stale answerBasis
+    const proj = await readProject(projectDir);
+    const now = new Date().toISOString();
+    await writeProject(projectDir, {
+      ...proj,
+      answerSummary: "Old Q1 answer.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Does Q1 hold?",
+          answerSummary: "Old Q1 answer.",
+          answerBasis: "v2:0000000000000001",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-2",
+          text: "Does Q2 hold?",
+          answerSummary: "Old Q2 answer.",
+          answerBasis: "v2:0000000000000002",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      claims: [
+        {
+          id: "c-q1",
+          text: "Q1 finding.",
+          evidence: [],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "c-q2",
+          text: "Q2 finding.",
+          evidence: [],
+          questionIds: ["q-2"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    // Baseline: both Q1 and Q2 are stale when idle
+    const beforeState = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.deepEqual(beforeState.body.staleQuestionAnswerIds, ["q-1", "q-2"]);
+
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startOrchestratedAskRun",
+      async () => ({
+        runId: "q1-scoped-run",
+        report: {
+          id: "q1-scoped-run",
+          kind: "orchestrate" as const,
+          label: "Investigating Q1",
+          questionId: "q-1",
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          startedAt: new Date().toISOString(),
+          progress: "Running…",
+        },
+        done: runGate.then(() => ({
+          runId: "q1-scoped-run",
+          kind: "orchestrate" as const,
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          stopped: false,
+          executedCheckCount: 0,
+        })),
+        stop: async () => {
+          releaseRun();
+        },
+      }),
+    );
+
+    const started = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+      method: "POST",
+      body: { prompt: "Update Q1 analysis", questionId: "q-1" },
+    });
+    assert.equal(started.status, 202);
+    // While Q1 run is active, Q1 is suppressed from staleQuestionAnswerIds while Q2 remains visible!
+    assert.deepEqual(
+      started.body.staleQuestionAnswerIds,
+      ["q-2"],
+      "Active run scoped to q-1 must suppress q-1 from staleQuestionAnswerIds without hiding unrelated q-2",
+    );
+
+    releaseRun();
+    for (let i = 0; i < 60; i += 1) {
+      const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (poll.body.activeRuns.length === 0) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const afterState = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.deepEqual(
+      afterState.body.staleQuestionAnswerIds,
+      ["q-1", "q-2"],
+      "Once the run completes without refreshing Q1 answerBasis, q-1 must reappear in staleQuestionAnswerIds",
+    );
+  });
+
+  test("Council R1 (Fable #1): PATCH /claims/:id unlinks legacy explainsClaimId when removed from relatedClaimIds", async () => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: { title: "Unlink Legacy ExplainsClaimId", question: "Does X cause Y?", startIntake: false },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      claims: [
+        {
+          id: "c-finding-1",
+          text: "Observed finding 1.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "c-finding-2",
+          text: "Observed finding 2.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "c-hyp-legacy",
+          text: "Legacy hypothesis linked via explainsClaimId.",
+          evidence: [],
+          explainsClaimId: "c-finding-1",
+          competingGroupId: "grp-legacy-rivals",
+          authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    // 1. Adding a second finding keeps explainsClaimId intact and stores only the extra ID in relatedClaimIds.
+    const addedLink = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/c-hyp-legacy`, {
+      method: "PATCH",
+      body: { relatedClaimIds: ["c-finding-1", "c-finding-2"] },
+    });
+    assert.equal(addedLink.status, 200);
+    const afterAdd = (await readProject(projectDir)).claims.find((c) => c.id === "c-hyp-legacy");
+    assert.equal(afterAdd?.explainsClaimId, "c-finding-1");
+    assert.deepEqual(afterAdd?.relatedClaimIds, ["c-finding-2"]);
+
+    // 2. Clicking "x" on c-finding-1 (leaving only c-finding-2) clears explainsClaimId!
+    const unlinkedLegacy = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/c-hyp-legacy`, {
+      method: "PATCH",
+      body: { relatedClaimIds: ["c-finding-2"] },
+    });
+    assert.equal(unlinkedLegacy.status, 200);
+    const afterUnlink = (await readProject(projectDir)).claims.find((c) => c.id === "c-hyp-legacy");
+    assert.equal(afterUnlink?.explainsClaimId, undefined, "Unlinking legacy explainsClaimId must clear it");
+    assert.equal(
+      afterUnlink?.competingGroupId,
+      undefined,
+      "Unlinking explainsClaimId must also clear implicit causal competingGroupId",
+    );
+    assert.deepEqual(afterUnlink?.relatedClaimIds, ["c-finding-2"]);
+  });
+
+  test("Council R1 (Astra #4, #5, #6 & Fable #3): queued Adds preserve separate question/provider batches and Stop cancels pending queued reads", async (t) => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: { title: "Queued Add Batching & Stop", question: "Q1?", startIntake: false },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      questions: [
+        { id: "q-1", text: "Q1?", createdAt: now, updatedAt: now },
+        { id: "q-2", text: "Q2?", createdAt: now, updatedAt: now },
+      ],
+      claims: [
+        {
+          id: "c-base",
+          text: "Existing finding.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "addRecommendedSourceToProject",
+      async (_pid: string, projDir: string, recId: string) => {
+        const relPath = `fetched/${recId}.csv`;
+        const abs = path.join(projDir, "sources", relPath);
+        await mkdir(path.dirname(abs), { recursive: true });
+        await writeFile(abs, ASSAY_CSV, "utf8");
+        const record: FetchedSourceRecord = {
+          relPath,
+          title: `Fetched ${recId}`,
+          requestedUrl: `https://example.org/${recId}.csv`,
+          finalUrl: `https://example.org/${recId}.csv`,
+          host: "example.org",
+          retrievedAt: now,
+          sha256: createHash("sha256").update(`${recId}:${ASSAY_CSV}`).digest("hex"),
+          sizeBytes: Buffer.byteLength(ASSAY_CSV, "utf8"),
+          kind: "table",
+          reason: "Batch test",
+        };
+        return { ok: true as const, relPath, record };
+      },
+    );
+
+    const drainedCalls: Array<{ files: string[]; questionId?: string }> = [];
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startReadNewSourcesRun",
+      async (_pid: string, _projDir: string, sourceNames: readonly string[], opts?: { questionId?: string }) => {
+        drainedCalls.push({ files: [...sourceNames], ...(opts?.questionId !== undefined ? { questionId: opts.questionId } : {}) });
+        return {
+          runId: `drain-${drainedCalls.length}`,
+          report: {
+            id: `drain-${drainedCalls.length}`,
+            kind: "ask" as const,
+            label: "Read queued",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+            progress: "Done",
+          },
+          done: Promise.resolve({
+            runId: `drain-${drainedCalls.length}`,
+            kind: "ask" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+
+    let releaseRun1!: () => void;
+    let releaseRun2!: () => void;
+    let stopActiveMock: (() => Promise<void>) | undefined;
+    let runCounter = 0;
+    t.mock.method(V2AgentRunner.prototype, "stopProjectRuns", async () => {
+      await stopActiveMock?.();
+    });
+    t.mock.method(V2AgentRunner.prototype, "startOrchestratedAskRun", async () => {
+      runCounter += 1;
+      const num = runCounter;
+      let stopped = false;
+      const gate = new Promise<void>((resolve) => {
+        if (num === 1) releaseRun1 = resolve;
+        else releaseRun2 = resolve;
+      });
+      const stopFn = async () => {
+        stopped = true;
+        if (num === 1) releaseRun1();
+        else releaseRun2();
+      };
+      stopActiveMock = stopFn;
+      return {
+        runId: `ask-run-${num}`,
+        report: {
+          id: `ask-run-${num}`,
+          kind: "orchestrate" as const,
+          label: `Ask ${num}`,
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          startedAt: new Date().toISOString(),
+          progress: "Running…",
+        },
+        done: gate.then(() => ({
+          runId: `ask-run-${num}`,
+          kind: "orchestrate" as const,
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          stopped,
+          executedCheckCount: 0,
+        })),
+        stop: stopFn,
+      };
+    });
+
+    // Part 1: Separate Q1 and Q2 Adds during active run drain in 2 separate runs preserving each questionId!
+    assert.equal((await apiJson(`/api/v2/projects/${projectId}/ask`, { method: "POST", body: { prompt: "Run 1" } })).status, 202);
+    assert.equal(
+      (await apiJson(`/api/v2/projects/${projectId}/recommendations/rec-q1/add`, { method: "POST", body: { analyze: true, questionId: "q-1" } })).status,
+      200,
+    );
+    assert.equal(
+      (await apiJson(`/api/v2/projects/${projectId}/recommendations/rec-q2/add`, { method: "POST", body: { analyze: true, questionId: "q-2" } })).status,
+      200,
+    );
+    releaseRun1();
+    for (let i = 0; i < 80; i += 1) {
+      if (drainedCalls.length >= 2) {
+        const st = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        if (st.body.activeRuns.length === 0) break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.deepEqual(drainedCalls, [
+      { files: ["fetched/rec-q1.csv"], questionId: "q-1" },
+      { files: ["fetched/rec-q2.csv"], questionId: "q-2" },
+    ]);
+
+    // Part 2: Stop clears pending queued reads while retaining downloaded file on disk!
+    assert.equal((await apiJson(`/api/v2/projects/${projectId}/ask`, { method: "POST", body: { prompt: "Run 2" } })).status, 202);
+    const queuedBeforeStop = await apiJson<{ ok: boolean; relPath: string; queuedForAnalysis?: boolean }>(
+      `/api/v2/projects/${projectId}/recommendations/rec-stop/add`,
+      { method: "POST", body: { analyze: true, questionId: "q-1" } },
+    );
+    assert.equal(queuedBeforeStop.status, 200);
+    assert.equal(queuedBeforeStop.body.queuedForAnalysis, true);
+
+    const stopRes = await apiJson(`/api/v2/projects/${projectId}/runs/stop`, { method: "POST" });
+    assert.equal(stopRes.status, 200);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(drainedCalls.length, 2, "Stop MUST cancel pending queued read analysis");
+    const retainedCsv = await readFile(path.join(projectDir, "sources", "fetched", "rec-stop.csv"), "utf8");
+    assert.equal(retainedCsv, ASSAY_CSV, "Downloaded file must remain on disk after Stop cancels queued analysis");
+
+    // Part 3 (Astra R2/R3 #1): Stop clicked while first download is in flight cancels automatic
+    // reading for BOTH the in-flight Add AND a second Add waiting behind withRecommendationLock!
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    let downloadEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      downloadEntered = resolve;
+    });
+    let downloadCalls = 0;
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "addRecommendedSourceToProject",
+      async (_pid: string, projDir: string, recId: string) => {
+        downloadCalls += 1;
+        if (downloadCalls === 1) {
+          downloadEntered();
+          await downloadGate;
+        }
+        const relPath = `fetched/${recId}.csv`;
+        const abs = path.join(projDir, "sources", relPath);
+        await mkdir(path.dirname(abs), { recursive: true });
+        await writeFile(abs, ASSAY_CSV, "utf8");
+        const record: FetchedSourceRecord = {
+          relPath,
+          title: `Fetched ${recId}`,
+          requestedUrl: `https://example.org/${recId}.csv`,
+          finalUrl: `https://example.org/${recId}.csv`,
+          host: "example.org",
+          retrievedAt: now,
+          sha256: createHash("sha256").update(`${recId}:${ASSAY_CSV}`).digest("hex"),
+          sizeBytes: Buffer.byteLength(ASSAY_CSV, "utf8"),
+          kind: "table",
+          reason: "In-flight Stop test",
+        };
+        return { ok: true as const, relPath, record };
+      },
+    );
+
+    const inflightAdd1 = apiJson<{ ok: boolean; relPath: string; analysisStarted?: boolean; queuedForAnalysis?: boolean }>(
+      `/api/v2/projects/${projectId}/recommendations/rec-inflight-1/add`,
+      { method: "POST", body: { analyze: true, questionId: "q-1" } },
+    );
+    await enteredPromise;
+    // Submit second Add BEFORE pressing Stop — it waits behind withRecommendationLock!
+    const inflightAdd2 = apiJson<{ ok: boolean; relPath: string; analysisStarted?: boolean; queuedForAnalysis?: boolean }>(
+      `/api/v2/projects/${projectId}/recommendations/rec-inflight-2/add`,
+      { method: "POST", body: { analyze: true, questionId: "q-1" } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((await apiJson(`/api/v2/projects/${projectId}/runs/stop`, { method: "POST" })).status, 200);
+    releaseDownload();
+    const [res1, res2] = await Promise.all([inflightAdd1, inflightAdd2]);
+    assert.equal(res1.status, 200);
+    assert.equal(res1.body.ok, true);
+    assert.equal(res1.body.analysisStarted, false);
+    assert.equal(res2.status, 200);
+    assert.equal(res2.body.ok, true);
+    assert.equal(res2.body.analysisStarted, false);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(drainedCalls.length, 2, "Stop during download must cancel reading for both in-flight and lock-queued Adds");
+
+    // Part 4 (Astra R3/R4 #1 Window 2): Stop pressed while direct Add initialization is mid-init
+    // inside startReadNewSourcesRun aborts the signal and stops the launched run immediately!
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    let initEntered!: () => void;
+    const initEnteredPromise = new Promise<void>((resolve) => {
+      initEntered = resolve;
+    });
+    let initSignalAbortedAfterStop = false;
+    let initLaunchedStopCalled = false;
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startReadNewSourcesRun",
+      async (_pid: string, _projDir: string, _sourceNames: readonly string[], opts?: { signal?: AbortSignal }) => {
+        initEntered();
+        await initGate;
+        initSignalAbortedAfterStop = opts?.signal?.aborted === true;
+        return {
+          runId: "aborted-init-run",
+          report: {
+            id: "aborted-init-run",
+            kind: "ask" as const,
+            label: "Aborted init",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+            progress: "Init",
+          },
+          done: Promise.resolve({
+            runId: "aborted-init-run",
+            kind: "ask" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: true,
+            executedCheckCount: 0,
+          }),
+          stop: async () => {
+            initLaunchedStopCalled = true;
+          },
+        };
+      },
+    );
+
+    const addInitPromise = apiJson<{ ok: boolean; relPath: string; analysisStarted?: boolean }>(
+      `/api/v2/projects/${projectId}/recommendations/rec-init-abort/add`,
+      { method: "POST", body: { analyze: true, questionId: "q-1" } },
+    );
+    await initEnteredPromise;
+    assert.equal((await apiJson(`/api/v2/projects/${projectId}/runs/stop`, { method: "POST" })).status, 200);
+    releaseInit();
+    const addInitRes = await addInitPromise;
+    assert.equal(addInitRes.status, 200);
+    assert.equal(addInitRes.body.ok, true);
+    assert.equal(addInitRes.body.analysisStarted, false);
+    assert.equal(initSignalAbortedAfterStop, true, "Stop during runner init must abort the passed signal");
+    assert.equal(initLaunchedStopCalled, true, "Stop during runner init must invoke launched.stop() before registering");
+  });
 });

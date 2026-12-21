@@ -1511,7 +1511,7 @@ export function createWorkerTaskPrompt(
   const isPapersOnlyWorker =
     workstream.kind === "papers" || (csvProfiles.length === 0 && !hasNonPdfSourceFiles(sourceFiles));
   const targetClaimId = context.targetClaimId;
-  const targetTestRole: PlannedTestRole = context.targetTestRole ?? workstream.role ?? "primary";
+  const explicitTargetRole: PlannedTestRole | undefined = context.targetTestRole ?? workstream.role;
 
   const activeQuestionText = (context.activeQuestion?.text ?? project.question).trim();
   const payload: Record<string, unknown> = {
@@ -1532,7 +1532,7 @@ export function createWorkerTaskPrompt(
           targetClaim: {
             id: targetClaimId,
             ...(context.targetClaimText !== undefined ? { text: context.targetClaimText } : {}),
-            role: targetTestRole,
+            ...(explicitTargetRole !== undefined ? { role: explicitTargetRole } : {}),
           },
         }
       : {}),
@@ -1564,8 +1564,12 @@ export function createWorkerTaskPrompt(
   const targetModeInstructions =
     targetClaimId !== undefined
       ? [
-          `TARGET MODE (strictly enforced): You are testing existing claim \`"${targetClaimId}"\` with assigned evidence role \`"${targetTestRole}"\`.`,
-          `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${targetTestRole}" }]\` (use \`"primary"\` for the main test, or \`"break-it"\` / \`"control"\` for subgroup, ablation, sensitivity, or control tests so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it).`,
+          explicitTargetRole !== undefined
+            ? `TARGET MODE (strictly enforced): You are testing existing claim \`"${targetClaimId}"\` with assigned evidence role \`"${explicitTargetRole}"\`.`
+            : `TARGET MODE (strictly enforced): You are testing existing claim \`"${targetClaimId}"\`. Choose the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates.`,
+          explicitTargetRole !== undefined
+            ? `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${explicitTargetRole}" }]\` (use \`"primary"\` for the main test, or \`"break-it"\` / \`"control"\` for subgroup, ablation, sensitivity, or control tests so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it).`
+            : `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "<primary|control|break-it>" }]\` (choose \`"primary"\` for the main test, \`"control"\` for positive/negative controls, or \`"break-it"\` for subgroup, ablation, or sensitivity checks so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it).`,
           `- Do NOT create duplicate \`add-claim\` cards restating \`"${targetClaimId}"\`, and do NOT propose \`reword-claim\` or \`retire-claim\` on \`"${targetClaimId}"\` (a final synthesis pass updates wording/summary once all parallel tests land).`,
           `- Leave \`changes: []\` unless you uncover a genuinely separate side discovery, in which case emit AT MOST ONE \`add-claim\` linked via \`proposedExplainsClaimId: "${targetClaimId}"\`.`,
           ...(context.isStressTest === true
@@ -1591,18 +1595,26 @@ export function createWorkerTaskPrompt(
           "2. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
           ...(targetClaimId !== undefined
             ? [
-                `3. Attach each verified passage check directly to \`"${targetClaimId}"\` via \`targetLinks\` with role \`"${targetTestRole}"\`. Do NOT create duplicate \`add-claim\` cards for the target claim.`,
+                explicitTargetRole !== undefined
+                  ? `3. Attach each verified passage check directly to \`"${targetClaimId}"\` via \`targetLinks\` with role \`"${explicitTargetRole}"\`. Do NOT create duplicate \`add-claim\` cards for the target claim.`
+                  : `3. Attach each verified passage check directly to \`"${targetClaimId}"\` via \`targetLinks\` with the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates. Do NOT create duplicate \`add-claim\` cards for the target claim.`,
               ]
             : [
                 "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) grounded in those verified passages. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no dense parenthetical stats or table citations; keep exact numbers in the quoted passage or check `metrics`). NEVER set `proposedNeedsData` on a finding already supported by a paper excerpt—if an unmeasured follow-up (e.g. runtime, FLOPs, or a missing dataset) is worth tracking, propose it as a separate untested hypothesis (`proposedExplainsClaimId`, no supporting links, with `proposedNeedsData`).",
               ]),
         ]
       : [
-          `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "${targetClaimId !== undefined ? targetTestRole : "primary"}"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`,
+          targetClaimId !== undefined
+            ? explicitTargetRole !== undefined
+              ? `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "${explicitTargetRole}"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`
+              : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role\` to the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates (reserve \`role: "context"\` strictly for auxiliary background excerpts).`
+            : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "primary"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`,
           "2. RUNTIME BUDGET & CLEAN PLOTS: Keep each Python script fast and lean—it MUST finish in under 45 seconds on CPU. Do NOT train slow multi-minute neural networks or run huge grid searches on this first pass; use fast vectorized baselines, concise cross-validation/holdout runs, or lightweight models that complete reliably and emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips.",
           ...(targetClaimId !== undefined
             ? [
-                `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${targetTestRole}" }]\` rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` unless emitting at most 1 genuinely separate side discovery.`,
+                explicitTargetRole !== undefined
+                  ? `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${explicitTargetRole}" }]\` rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` unless emitting at most 1 genuinely separate side discovery.`
+                  : `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "<primary|control|break-it>" }]\` choosing the role matching what this test evaluates, rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` unless emitting at most 1 genuinely separate side discovery.`,
               ]
             : [
                 "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) backed by your checks. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no parenthetical CI dumps or table citations) binding any headline number with a live value reference (`{{checkId:metric}}`) and putting full breakdowns in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a supported finding.",
@@ -1717,7 +1729,8 @@ export function createWaveSynthesisPrompt(
     `Write \`proposal.json\` with \`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "kind": "refine" | "new-question", "text": "...", "rationale": "..." }${crossQuestionSchemaFields}${refinedField} }\`:`,
     `1. Set \`answerSummary\` to ${ANSWER_SUMMARY_STYLE_RULE}, combining the verified findings above for the active \`question\`.`,
     "   - Do NOT invent facts not present in `liveFindings`, and do NOT include raw `{{...}}` placeholders, parenthetical metric dumps, confidence intervals, p-values, or raw column names—leave exact metrics and figures to the Findings below.",
-    "2. Set `hypotheses` to 2 to 4 **overarching scientific or mechanistic hypotheses** to investigate next (NOT tiny routine metric tweaks or narrow parameter nudges). Each item: `{ \"text\": \"1 plain overarching scientific sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\", \"plannedTests\"?: [{ \"text\": \"Concrete test step\", \"role\": \"primary\" | \"control\" | \"break-it\" }] }`.",
+    "2. Set `hypotheses` to 2 to 4 **overarching scientific or mechanistic hypotheses** to investigate next (NOT tiny routine metric tweaks or narrow parameter nudges). Each item: `{ \"text\": \"1 plain overarching scientific sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"relatedClaimIds\"?: [\"<ids from liveFindings>\"], \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\", \"plannedTests\"?: [{ \"text\": \"Concrete test step\", \"role\": \"primary\" | \"control\" | \"break-it\" }] }`.",
+    "   - Set `explainsClaimId` ONLY when proposing a causal rival explanation of one specific finding. Use `relatedClaimIds` (0, 1, or multiple finding IDs from `liveFindings`) for overarching hypotheses connected to findings (or omit both if the hypothesis spans the overall question).",
     "   - Whenever a hypothesis can be tested on the current files (`needsData` omitted), attach as many concrete `plannedTests` as genuinely needed: use `role: \"primary\"` for the main test and `role: \"break-it\"` or `role: \"control\"` for subgroup, ablation, sensitivity, or negative-control angles (so subgroup fragility downgrades a Finding to Fragile rather than falsely marking it Rejected).",
     "   - Include `needsData` ONLY when the current files genuinely lack the measurement needed (omit `plannedTests` when `needsData` is set).",
     "   - Write each `text` and `plannedTests[].text` in plain scientific English with NO `{{...}}` placeholders, NO raw column names, and NO dense parenthetical stats.",
@@ -1740,7 +1753,7 @@ export function createTaskOrchestratorPlanPrompt(
   project: DraftProject,
   evaluated: EvaluatedProject,
   sources: readonly V2SourceInfo[],
-  context: PromptContextOptions & { targetClaim?: EvaluatedClaim; isHypothesis?: boolean } = {},
+  context: PromptContextOptions & { targetClaim?: EvaluatedClaim; isHypothesis?: boolean; planOnly?: boolean } = {},
 ): string {
   const csvProfiles = context.csvProfiles ?? [];
   const hasDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
@@ -1751,13 +1764,18 @@ export function createTaskOrchestratorPlanPrompt(
     context,
     context.targetClaim,
   );
+  const isPlanOnly = context.planOnly === true;
 
   return [
-    context.isHypothesis === true
-      ? "You are the Research Orchestrator deciding how to test a scientist's proposed hypothesis."
-      : "You are the Research Orchestrator deciding how to execute a scientist's test or follow-up request.",
+    isPlanOnly
+      ? "You are the Research Orchestrator planning concrete, editable test steps for a scientist's hypothesis."
+      : context.isHypothesis === true
+        ? "You are the Research Orchestrator deciding how to test a scientist's proposed hypothesis."
+        : "You are the Research Orchestrator deciding how to execute a scientist's test or follow-up request.",
     "Do NOT write Python scripts, do NOT run statistical checks, and do NOT search the web.",
-    "Instead, either split this request into as many distinct, non-overlapping parallel worker subagents as genuinely warranted (when it naturally involves multiple ablations, baselines, subgroups, controls, or data + literature checks) OR mark `{ \"singleWorker\": true }` if a single focused worker is cleaner.",
+    isPlanOnly
+      ? "Return 1 or more concrete, non-overlapping test steps in `workstreams` so the scientist can review and edit the test plan before running."
+      : "Instead, either split this request into as many distinct, non-overlapping parallel worker subagents as genuinely warranted (when it naturally involves multiple ablations, baselines, subgroups, controls, or data + literature checks) OR mark `{ \"singleWorker\": true }` if a single focused worker is cleaner.",
     "",
     "Request to execute:",
     userPrompt.trim(),
@@ -1766,13 +1784,17 @@ export function createTaskOrchestratorPlanPrompt(
     JSON.stringify(contextPayload, null, 2),
     "",
     "Rules:",
-    `- Return \`{ "workstreams": [ ... ] }\` (as many distinct, non-overlapping workstreams as the task genuinely warrants, minimum 2; each \`{ id, title, goal, kind: "data"|"papers"|"mixed", estimatedSpeed: "fast"|"medium"${context.targetClaim !== undefined ? ', role: "primary"|"control"|"break-it"' : ""} }\`) whenever parallel workers will produce stronger or faster results.`,
+    isPlanOnly
+      ? `- ALWAYS return \`{ "workstreams": [ ... ] }\` (1 or more concrete, non-overlapping planned test steps; each \`{ id, title, goal, kind: "data"|"papers"|"mixed", estimatedSpeed: "fast"|"medium"${context.targetClaim !== undefined ? ', role: "primary"|"control"|"break-it"' : ""} }\`). Do NOT return \`{ "singleWorker": true }\`.`
+      : `- Return \`{ "workstreams": [ ... ] }\` (as many distinct, non-overlapping workstreams as the task genuinely warrants, minimum 2; each \`{ id, title, goal, kind: "data"|"papers"|"mixed", estimatedSpeed: "fast"|"medium"${context.targetClaim !== undefined ? ', role: "primary"|"control"|"break-it"' : ""} }\`) whenever parallel workers will produce stronger or faster results.`,
     ...(context.targetClaim !== undefined
       ? [
           `- Because this tests existing claim \`"${context.targetClaim.claim.id}"\`, assign \`role: "primary"\` to the main test and \`role: "break-it"\` or \`role: "control"\` to subgroup, ablation, sensitivity, or control tests so all checks attach cleanly to \`"${context.targetClaim.claim.id}"\`.`,
         ]
       : []),
-    '- Or return `{ "singleWorker": true }` if this is a single self-contained check that does not benefit from splitting.',
+    ...(isPlanOnly
+      ? []
+      : ['- Or return `{ "singleWorker": true }` if this is a single self-contained check that does not benefit from splitting.']),
     ...(hasDataSources
       ? ["- Keep each data workstream lean (< 45s on CPU) with clear, non-overlapping scope."]
       : ['- Because there are no local data files, every workstream MUST have `kind: "papers"`.']),

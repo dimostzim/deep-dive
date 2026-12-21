@@ -30,6 +30,7 @@ import {
   V2AgentRunner,
 } from "../../src/v2/agent-runner.ts";
 import { applyFullAutoPolicies } from "../../src/v2/autopilot.ts";
+import { applyDirectRunPolicy, proposeChange } from "../../src/v2/tracked-changes.ts";
 import {
   countCsvDataRowsStreaming,
   profileCsvFileStreaming,
@@ -2739,7 +2740,7 @@ test("Audit Bug #4 & #6: accurate directFetchable heuristics, recommendations/:i
     assert.equal(pdfRec?.directFetchable, true, "Direct arXiv PDF must be directFetchable: true");
     assert.equal(geoRec?.directFetchable, false, "GEO landing page must be directFetchable: false");
 
-    // Start a gated ask run and verify POST /recommendations/:recId/add returns 409 BEFORE touching sources!
+    // Start a gated ask run and verify POST /recommendations/:recId/add is non-blocking (never 409)!
     gateAsk = true;
     const entered = new Promise<void>((resolve) => {
       markAskEntered = resolve;
@@ -2752,12 +2753,12 @@ test("Audit Bug #4 & #6: accurate directFetchable heuristics, recommendations/:i
     assert.equal(askRes.status, 202);
     await entered;
 
-    const recAddBlocked = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/recommendations/${pdfRec!.id}/add`, {
+    const recAddDuringRun = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/recommendations/${pdfRec!.id}/add`, {
       method: "POST",
       headers,
       body: JSON.stringify({ analyze: true }),
     });
-    assert.equal(recAddBlocked.status, 409, "POST /recommendations/:id/add with analyze=true during active run must return 409");
+    assert.equal(recAddDuringRun.status, 200, "POST /recommendations/:id/add during active run must be non-blocking (200, never 409)");
   } finally {
     releaseAsk?.();
     await env.cleanup();
@@ -4585,6 +4586,990 @@ test("Round 4 regressions (#3a, #5, #8, #9): punctuated paths, unnamed CSV index
       afterPdfSynth.questions?.find((q) => q.id === "q-1")?.answerSummary,
       "Original Q1 answer before context PDF drift.",
       "Dependent Q1 answerSummary must NOT be updated when context-stale cross-link was rejected",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Track 2: omitted reason defaults on add-claim while retire-claim without reason still rejects", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-track2-reason-"));
+  try {
+    const projectDir = path.join(root, "proj-reason");
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "Expected python3 on PATH");
+    const now = new Date().toISOString();
+    await createProjectFolder(projectDir, {
+      id: "proj-reason",
+      title: "Default Reason Study",
+      question: "Does treatment increase assay values?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      claims: [
+        {
+          id: "c-existing",
+          text: "Existing baseline claim.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const stagingDir = path.join(root, "staging-reason");
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    await writeFile(path.join(stagingDir, "scripts", "chk-reason.py"), FAST_CHECK_SCRIPT, "utf8");
+    await writeFile(
+      path.join(stagingDir, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-reason",
+            kind: "data",
+            title: "Treatment assay check",
+            role: "primary",
+            targetClaimIds: ["c-new-no-reason"],
+            declaredInputs: ["assay.csv"],
+            scriptFile: "scripts/chk-reason.py",
+            params: { input_csv: "assay.csv" },
+          },
+        ],
+        changes: [
+          {
+            kind: "add-claim",
+            claimId: "c-new-no-reason",
+            proposedText: "Treatment raises assay output by {{chk-reason:mean_diff}}.",
+            proposedEvidence: [{ checkId: "chk-reason", role: "primary" }],
+            // reason intentionally omitted
+          },
+          {
+            kind: "retire-claim",
+            claimId: "c-existing",
+            // reason intentionally omitted — must still reject!
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const ingestion = await ingestAgentProposal(
+      projectDir,
+      "run-reason-test",
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      {
+        stagingDir,
+        pythonsFolder: path.join(root, "pythons"),
+        uvPath: "uv",
+        pythonCommand: python3Bin,
+        sandboxMode: "workspace-only",
+      },
+    );
+
+    const addChange = ingestion.after.project.trackedChanges.find(
+      (c) => c.kind === "add-claim" && c.claimId === "c-new-no-reason",
+    );
+    assert.ok(addChange, "add-claim with omitted reason must succeed");
+    assert.equal(addChange.reason, "Proposed from verified check evidence.");
+    assert.ok(
+      ingestion.rejectedItems.some(
+        (item) => item.itemRef === "change:c-existing" && /reason/i.test(item.error),
+      ),
+      `retire-claim with omitted reason must still reject; got: ${JSON.stringify(ingestion.rejectedItems)}`,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Track 2: parallel worker failing turn-1 validation triggers 1 repair turn in-place without double-renaming owned IDs", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-track2-worker-repair-"));
+  try {
+    const projectDir = path.join(root, "proj-worker-repair");
+    const cacheDir = path.join(root, "cache");
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "Expected python3 on PATH");
+    await createProjectFolder(projectDir, {
+      id: "proj-worker-repair",
+      title: "Parallel Worker Repair",
+      question: "Does treatment increase assay values across sites?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+
+    const worker1Attempts: string[] = [];
+    let repairProgressSeen = false;
+    const { program } = makeScriptedAgentProgram("fake-worker-repair", async (req, stagingDir) => {
+      if (req.instruction.includes("You are planning the initial scientific intake wave")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "alpha", title: "Alpha site check", goal: "Check treated vs vehicle in alpha", kind: "data", estimatedSpeed: "fast" },
+              { id: "beta", title: "Beta site check", goal: "Check treated vs vehicle in beta", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Treatment elevates values across both sites.",
+            hypotheses: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+
+      const isAlpha = stagingDir.includes("worker-alpha-");
+      if (isAlpha) {
+        const isRepair = req.instruction.includes("Your previous proposal had validation errors");
+        worker1Attempts.push(isRepair ? "repair" : "turn1");
+        await writeFile(path.join(stagingDir, "scripts", "chk-shared.py"), FAST_CHECK_SCRIPT, "utf8");
+        if (!isRepair) {
+          // Turn 1: 1 valid check (ID "chk-shared" collides with beta!) + 1 invalid retire-claim missing reason -> triggers repair!
+          await writeFile(
+            path.join(stagingDir, "proposal.json"),
+            JSON.stringify({
+              checks: [
+                {
+                  id: "chk-shared",
+                  kind: "data",
+                  title: "Alpha check",
+                  role: "primary",
+                  targetClaimIds: ["c-shared"],
+                  declaredInputs: ["assay.csv"],
+                  scriptFile: "scripts/chk-shared.py",
+                  params: { input_csv: "assay.csv" },
+                },
+              ],
+              changes: [
+                {
+                  kind: "add-claim",
+                  claimId: "c-shared",
+                  proposedText: "Alpha treated group rises by {{chk-shared:mean_diff}}.",
+                  proposedEvidence: [{ checkId: "chk-shared", role: "primary" }],
+                  reason: "Alpha turn 1",
+                },
+                {
+                  kind: "retire-claim",
+                  claimId: "c-nonexistent",
+                },
+              ],
+            }),
+            "utf8",
+          );
+          return;
+        }
+        // Repair turn: read current deduped proposal.json (which holds alpha's owned IDs) and fix by dropping bad change!
+        const currentProposal = JSON.parse(await readFile(path.join(stagingDir, "proposal.json"), "utf8")) as {
+          checks: Array<{ id: string }>;
+          changes: Array<{ kind: string; claimId: string }>;
+        };
+        const keptCheckId = currentProposal.checks[0]!.id;
+        const keptClaimId = currentProposal.changes[0]!.claimId;
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: currentProposal.checks,
+            changes: [
+              {
+                kind: "add-claim",
+                claimId: keptClaimId,
+                proposedText: `Alpha treated group rises by {{${keptCheckId}:mean_diff}}.`,
+                proposedEvidence: [{ checkId: keptCheckId, role: "primary" }],
+                reason: "Alpha repaired cleanly",
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+
+      // Beta worker: uses same raw IDs ("chk-shared", "c-shared") cleanly on turn 1
+      await writeFile(path.join(stagingDir, "scripts", "chk-shared.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-shared",
+              kind: "data",
+              title: "Beta check",
+              role: "primary",
+              targetClaimIds: ["c-shared"],
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-shared.py",
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "c-shared",
+              proposedText: "Beta treated group rises by {{chk-shared:mean_diff}}.",
+              proposedEvidence: [{ checkId: "chk-shared", role: "primary" }],
+              reason: "Beta finding",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    runner.on("changed", () => {
+      const runs = runner.listActiveRuns("proj-worker-repair");
+      for (const r of runs) {
+        if (r.workers?.some((w) => w.progress === "Repairing proposal…")) {
+          repairProgressSeen = true;
+        }
+      }
+    });
+
+    const launched = await runner.startOrchestratedIntakeRun("proj-worker-repair", projectDir, undefined, {
+      onWorkerIngested: async (ing) => {
+        if (ing.addedChangeIds.length > 0) {
+          await applyFullAutoPolicies(projectDir, { onlyChangeIds: new Set(ing.addedChangeIds) });
+        }
+      },
+    });
+    assert.equal(launched.report.questionId, "q-1", "Orchestrated intake report must carry active questionId");
+    const outcome = await launched.done;
+    await runner.close();
+
+    assert.equal(outcome.stopped, false);
+    assert.deepEqual(worker1Attempts, ["turn1", "repair"], "Alpha worker must run Turn 1 + 1 repair turn");
+    assert.equal(repairProgressSeen, true, "Worker progress must transition to 'Repairing proposal…'");
+
+    const afterProj = await readProject(projectDir);
+    const checkIds = Object.keys(afterProj.checks);
+    assert.equal(checkIds.length, 2, `Expected both alpha and beta checks to land; got: ${JSON.stringify(checkIds)}`);
+    // Verify NO double-renaming occurred (no "-alpha-alpha" or "-alpha-2" suffix on alpha's owned ID)
+    assert.ok(
+      checkIds.every((id) => !id.includes("-alpha-alpha") && !id.includes("-beta-beta")),
+      `Owned IDs must not be double-renamed after repair: ${JSON.stringify(checkIds)}`,
+    );
+    assert.equal(afterProj.claims.length, 2, "Both alpha and beta findings must land cleanly");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Track 2: planOnly=true on startOrchestratedAskRun saves 1+ plannedTests even with 0 sources without running any worker checks", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-track2-plan-only-"));
+  try {
+    const projectDir = path.join(root, "proj-plan-only");
+    const cacheDir = path.join(root, "cache");
+    const now = new Date().toISOString();
+    await createProjectFolder(projectDir, {
+      id: "proj-plan-only",
+      title: "Plan Only Study",
+      question: "Does mechanism X explain the response?",
+    });
+    // Intentionally leave sources/ EMPTY (0 sources) to verify planOnly skips the sources.length === 0 fallback!
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      claims: [
+        {
+          id: "hyp-target",
+          text: "Mechanism X drives the treatment response.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const { program, calls } = makeScriptedAgentProgram("fake-plan-only", async (_req, stagingDir) => {
+      // Return a SINGLE workstream (verifies planOnly accepts 1 or more workstreams!)
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          workstreams: [
+            {
+              id: "main-mech",
+              title: "Test mechanism X directly",
+              goal: "Compare treated vs control response stratified by mechanism X",
+              kind: "data",
+              estimatedSpeed: "fast",
+              role: "primary",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+
+    const launched = await runner.startOrchestratedAskRun(
+      "proj-plan-only",
+      projectDir,
+      "Plan tests for hypothesis hyp-target",
+      {
+        claimId: "hyp-target",
+        planOnly: true,
+      },
+    );
+    assert.equal(launched.report.label, "Planning tests");
+    assert.equal(launched.report.claimId, "hyp-target");
+    assert.equal(launched.report.questionId, "q-1");
+
+    const outcome = await launched.done;
+    await runner.close();
+
+    assert.equal(outcome.stopped, false);
+    assert.equal(outcome.executedCheckCount, 0);
+    assert.equal(calls.length, 1, "planOnly must run ONLY Stage 1 planner (no Stage 2 workers, no Stage 3 synthesis)");
+
+    const updated = await readProject(projectDir);
+    const updatedClaim = updated.claims.find((c) => c.id === "hyp-target");
+    assert.ok(updatedClaim);
+    assert.equal(updatedClaim.plannedTests?.length, 1);
+    assert.equal(updatedClaim.plannedTests?.[0]?.text, "Compare treated vs control response stratified by mechanism X");
+    assert.equal(updatedClaim.plannedTests?.[0]?.role, "primary");
+    assert.equal(Object.keys(updated.checks).length, 0, "planOnly must execute zero checks");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Track 2: wave synthesis persists multi-finding relatedClaimIds on synthesized hypotheses", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-track2-related-synth-"));
+  try {
+    const projectDir = path.join(root, "proj-related-synth");
+    const cacheDir = path.join(root, "cache");
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "Expected python3 on PATH");
+    await createProjectFolder(projectDir, {
+      id: "proj-related-synth",
+      title: "Multi-Finding Hypothesis Synthesis",
+      question: "What explains the observed site patterns?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+
+    const { program } = makeScriptedAgentProgram("fake-related-synth", async (req, stagingDir) => {
+      if (req.instruction.includes("You are planning the initial scientific intake wave")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "site-a", title: "Site A check", goal: "Check Site A effect", kind: "data", estimatedSpeed: "fast" },
+              { id: "site-b", title: "Site B check", goal: "Check Site B effect", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        const current = await readProject(projectDir);
+        const liveIds = current.claims.filter((c) => c.retiredAt === undefined).map((c) => c.id);
+        assert.ok(liveIds.length >= 2, `Expected >= 2 live findings before synthesis, got ${JSON.stringify(liveIds)}`);
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Both sites show a consistent treatment increase.",
+            hypotheses: [
+              {
+                text: "A shared batch-independent receptor pathway drives both site effects.",
+                relatedClaimIds: [liveIds[0], liveIds[1], "non-existent-id"],
+                plannedTests: [{ text: "Test batch stratification across both sites", role: "break-it" }],
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+
+      const isA = stagingDir.includes("worker-site-a-");
+      const chkid = isA ? "chk-site-a" : "chk-site-b";
+      const cid = isA ? "c-site-a" : "c-site-b";
+      await writeFile(path.join(stagingDir, "scripts", `${chkid}.py`), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkid,
+              kind: "data",
+              title: isA ? "Site A check" : "Site B check",
+              role: "primary",
+              targetClaimIds: [cid],
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${chkid}.py`,
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: cid,
+              proposedText: isA
+                ? "Site A increases by {{chk-site-a:mean_diff}}."
+                : "Site B increases by {{chk-site-b:mean_diff}}.",
+              proposedEvidence: [{ checkId: chkid, role: "primary" }],
+              reason: "Worker finding",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+
+    const launched = await runner.startOrchestratedIntakeRun("proj-related-synth", projectDir, undefined, {
+      onWorkerIngested: async (ing) => {
+        if (ing.addedChangeIds.length > 0) {
+          await applyFullAutoPolicies(projectDir, { onlyChangeIds: new Set(ing.addedChangeIds) });
+        }
+      },
+    });
+    await launched.done;
+    await runner.close();
+
+    const finalProject = await readProject(projectDir);
+    const synthesizedHyp = finalProject.claims.find((c) =>
+      c.text.includes("shared batch-independent receptor pathway"),
+    );
+    assert.ok(synthesizedHyp, "Expected synthesized hypothesis to be persisted");
+    assert.equal(synthesizedHyp.explainsClaimId, undefined, "Overarching hypothesis must not set explainsClaimId");
+    assert.deepEqual(
+      [...(synthesizedHyp.relatedClaimIds ?? [])].sort(),
+      ["c-site-a", "c-site-b"],
+      "Synthesized hypothesis must persist valid unique live relatedClaimIds and drop non-existent IDs",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Council R1 (Astra #1/#2 & Fable #2): repair rollback enforces retained valid IDs and wipes failed repair artifacts", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r1-repair-ids-"));
+  try {
+    const projectDir = path.join(root, "proj-repair-ids");
+    const cacheDir = path.join(root, "cache");
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "python3 must be available");
+    await createProjectFolder(projectDir, {
+      id: "proj-repair-ids",
+      title: "Repair ID Retention & Failure Rollback",
+      question: "Does treatment alter signal?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+
+    // Case 1: Worker A has valid check chk-orig + invalid check chk-bad on Turn 1.
+    // Repair drops chk-orig and writes DIFFERENT valid check chk-swap (same count = 1!).
+    // Rollback MUST restore chk-orig instead of letting chk-swap silently discard chk-orig.
+    // Case 2: Worker B writes invalid JSON on Turn 1 (0 valid items), then during repair writes
+    // a proposal with a primary check before crashing -> rollback MUST wipe the failed repair
+    // proposal so it is never ingested without role normalization.
+    let workerATurns = 0;
+    let workerBTurns = 0;
+    const { program } = makeScriptedAgentProgram("fake-r1-repair", async (req, stagingDir) => {
+      if (req.instruction.includes("You are planning the initial scientific intake wave")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "ws-a", title: "Worker A", goal: "Analyze A", kind: "data", estimatedSpeed: "fast" },
+              { id: "ws-b", title: "Worker B", goal: "Analyze B", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("Synthesis") || req.instruction.includes("Synthesize")) {
+        await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [], answerSummary: "Treatment changes signal." }), "utf8");
+        return;
+      }
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (req.instruction.includes("Analyze A") || req.instruction.includes("chk-orig")) {
+        workerATurns += 1;
+        if (workerATurns === 1) {
+          await writeFile(path.join(stagingDir, "scripts", "chk-orig.py"), FAST_CHECK_SCRIPT, "utf8");
+          await writeFile(
+            path.join(stagingDir, "proposal.json"),
+            JSON.stringify({
+              checks: [
+                {
+                  id: "chk-orig",
+                  kind: "data",
+                  title: "Original valid check",
+                  role: "primary",
+                  targetClaimIds: ["c-orig"],
+                  declaredInputs: ["assay.csv"],
+                  scriptFile: "scripts/chk-orig.py",
+                  params: { input_csv: "assay.csv" },
+                },
+                {
+                  id: "chk-bad",
+                  kind: "data",
+                  title: "Broken missing script check",
+                  role: "primary",
+                  targetClaimIds: ["c-bad"],
+                  declaredInputs: ["assay.csv"],
+                  scriptFile: "scripts/does-not-exist.py",
+                  params: { input_csv: "assay.csv" },
+                },
+              ],
+              changes: [
+                {
+                  kind: "add-claim",
+                  claimId: "c-orig",
+                  proposedText: "Original finding shows {{chk-orig:mean_diff}}.",
+                  proposedEvidence: [{ checkId: "chk-orig", role: "primary" }],
+                  reason: "Turn 1 valid finding",
+                },
+              ],
+            }),
+            "utf8",
+          );
+        } else {
+          // Repair drops chk-orig and substitutes chk-swap (same count = 1!)
+          await writeFile(path.join(stagingDir, "scripts", "chk-swap.py"), FAST_CHECK_SCRIPT, "utf8");
+          await writeFile(
+            path.join(stagingDir, "proposal.json"),
+            JSON.stringify({
+              checks: [
+                {
+                  id: "chk-swap",
+                  kind: "data",
+                  title: "Swapped check",
+                  role: "primary",
+                  targetClaimIds: ["c-swap"],
+                  declaredInputs: ["assay.csv"],
+                  scriptFile: "scripts/chk-swap.py",
+                  params: { input_csv: "assay.csv" },
+                },
+              ],
+              changes: [
+                {
+                  kind: "add-claim",
+                  claimId: "c-swap",
+                  proposedText: "Swapped finding shows {{chk-swap:mean_diff}}.",
+                  proposedEvidence: [{ checkId: "chk-swap", role: "primary" }],
+                  reason: "Swapped finding",
+                },
+              ],
+            }),
+            "utf8",
+          );
+        }
+        return;
+      }
+
+      // Worker B
+      workerBTurns += 1;
+      if (workerBTurns === 1) {
+        await writeFile(path.join(stagingDir, "proposal.json"), "{ invalid json", "utf8");
+      } else {
+        await writeFile(path.join(stagingDir, "scripts", "chk-rogue.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-rogue",
+                kind: "data",
+                title: "Rogue primary check from failed repair",
+                role: "primary",
+                targetClaimIds: ["c-rogue"],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-rogue.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [
+              {
+                kind: "add-claim",
+                claimId: "c-rogue",
+                proposedText: "Rogue finding {{chk-rogue:mean_diff}}.",
+                proposedEvidence: [{ checkId: "chk-rogue", role: "primary" }],
+                reason: "Should never land",
+              },
+            ],
+          }),
+          "utf8",
+        );
+        throw new Error("Simulated repair crash after writing un-normalized proposal");
+      }
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+
+    const launched = await runner.startOrchestratedIntakeRun("proj-repair-ids", projectDir, undefined, {
+      onWorkerIngested: async (ing) => {
+        if (ing.addedChangeIds.length > 0) {
+          await applyFullAutoPolicies(projectDir, { onlyChangeIds: new Set(ing.addedChangeIds) });
+        }
+      },
+    });
+    await launched.done;
+    await runner.close();
+
+    const afterProj = await readProject(projectDir);
+    assert.ok(afterProj.checks["chk-orig"], "Rollback MUST restore original valid check chk-orig when repair replaces it");
+    assert.equal(afterProj.checks["chk-swap"], undefined, "Replacement check chk-swap must be discarded by rollback");
+    assert.equal(afterProj.checks["chk-rogue"], undefined, "Failed repair proposal must be wiped and never ingested");
+    assert.ok(afterProj.claims.some((c) => c.id === "c-orig"), "Original valid claim c-orig must survive");
+    assert.ok(!afterProj.claims.some((c) => c.id === "c-rogue"), "Failed repair claim c-rogue must never land");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Council R1 (Astra #3, #7, #8): Q2 read-new-sources scoping, Inconclusive Finding web privacy guard, and malformed proposedRelatedClaimIds isolation", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r1-scope-privacy-"));
+  try {
+    const projectDir = path.join(root, "proj-r1-guards");
+    const cacheDir = path.join(root, "cache");
+    const now = new Date().toISOString();
+    await createProjectFolder(projectDir, {
+      id: "proj-r1-guards",
+      title: "Multi-Q Scope & Privacy Guards",
+      question: "Question One about alpha pathways?",
+    });
+    await writeFile(path.join(projectDir, "sources", "new-note.pdf"), "%PDF-1.4\n", "utf8");
+    const baseProj = await readProject(projectDir);
+    // Create a genuinely FRESH inconclusive control check (with matching on-disk script/params/result hashes)
+    // AND a STALE previously completed control check (missing lastRun) so BOTH cases are tested!
+    const freshCheckDir = path.join(projectDir, "checks", "chk-inc-fresh");
+    await mkdir(path.join(freshCheckDir, "out"), { recursive: true });
+    const freshScript = "print('ok')\n";
+    const freshParams = "{}\n";
+    const freshResult = JSON.stringify({ metrics: { score: 0.42 }, verdict: "inconclusive", summary: "Fresh inconclusive" });
+    await writeFile(path.join(freshCheckDir, "script.py"), freshScript, "utf8");
+    await writeFile(path.join(freshCheckDir, "params.json"), freshParams, "utf8");
+    await writeFile(path.join(freshCheckDir, "out", "result.json"), freshResult, "utf8");
+    const freshInconclusiveCheck: Check = {
+      id: "chk-inc-fresh",
+      kind: "data",
+      role: "control",
+      title: "Fresh control check",
+      summary: "Fresh inconclusive pilot check",
+      dataUnit: { unitIds: ["s1", "s2"], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: [],
+      verdict: "inconclusive",
+      result: { metrics: { score: 0.42 }, verdict: "inconclusive", summary: "Fresh inconclusive" },
+      lastRun: {
+        ranAt: now,
+        command: "python3",
+        args: ["run.py"],
+        pythonVersion: "3.13",
+        scriptHash: createHash("sha256").update(freshScript, "utf8").digest("hex"),
+        paramsHash: createHash("sha256").update(freshParams, "utf8").digest("hex"),
+        resultHash: createHash("sha256").update(freshResult, "utf8").digest("hex"),
+        inputHashes: {},
+        exitCode: 0,
+        durationMs: 10,
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const staleInconclusiveCheck: Check = {
+      id: "chk-inc-stale",
+      kind: "data",
+      role: "break-it",
+      title: "Stale break-it check",
+      summary: "Stale previously completed check",
+      dataUnit: { unitIds: ["s1", "s2"], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: [],
+      verdict: "inconclusive",
+      result: { metrics: { score: 0.42 }, verdict: "inconclusive", summary: "Stale inconclusive" },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeProject(projectDir, {
+      ...baseProj,
+      questions: [
+        { id: "q-1", text: "Question One about alpha pathways?", createdAt: now, updatedAt: now },
+        { id: "q-2", text: "Question Two about beta conservation?", createdAt: now, updatedAt: now },
+      ],
+      checks: { "chk-inc-fresh": freshInconclusiveCheck, "chk-inc-stale": staleInconclusiveCheck },
+      claims: [
+        {
+          id: "c-q1-only",
+          text: "Alpha finding belonging only to Q1.",
+          evidence: [],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "c-inc-finding-fresh",
+          text: "Secret unpublished fresh inconclusive pilot outcome from internal cohort.",
+          evidence: [{ checkId: "chk-inc-fresh", role: "control" }],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "c-inc-finding-stale",
+          text: "Secret unpublished stale previously completed pilot outcome from internal cohort.",
+          evidence: [{ checkId: "chk-inc-stale", role: "break-it" }],
+          questionIds: ["q-1"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "c-q2-live",
+          text: "Beta finding belonging to Q2.",
+          evidence: [],
+          questionIds: ["q-2"],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    // 1. Astra #3 + #8: startReadNewSourcesRun scoped to q-2 must pass Q2 text in prompt,
+    // reject cross-question edit to c-q1-only, and drop malformed proposedRelatedClaimIds on retire-claim
+    // without losing valid sibling add-claim!
+    const seenPrompts: string[] = [];
+    const { program } = makeScriptedAgentProgram("fake-r1-read", async (req, stagingDir) => {
+      seenPrompts.push(req.instruction);
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [],
+          changes: [
+            {
+              kind: "retire-claim",
+              claimId: "c-q2-live",
+              proposedRelatedClaimIds: ["nonexistent-id"],
+              reason: "Malformed retire with forbidden proposedRelatedClaimIds",
+            },
+            {
+              kind: "reword-claim",
+              claimId: "c-q1-only",
+              proposedText: "Should be blocked because c-q1-only is outside Q2 scope.",
+              reason: "Cross-question edit",
+            },
+            {
+              kind: "add-claim",
+              claimId: "c-q2-new",
+              proposedText: "Beta conservation holds in the new source.",
+              proposedRelatedClaimIds: ["c-q2-live"],
+              reason: "Valid Q2 sibling finding",
+            },
+          ],
+          answerSummary: "Beta conservation is supported by the new note.",
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+
+    const readLaunch = await runner.startReadNewSourcesRun("proj-r1-guards", projectDir, ["new-note.pdf"], {
+      questionId: "q-2",
+    });
+    const readOutcome = await readLaunch.done;
+    assert.equal(readOutcome.stopped, false);
+    assert.equal(readOutcome.error, undefined, `Read new source must not fail on malformed sibling: ${readOutcome.error}`);
+    assert.ok(seenPrompts[0]?.includes("Question Two about beta conservation?"), "Prompt must use Q2 text, not Q1");
+    assert.ok(seenPrompts[0]?.includes('"activeQuestionId": "q-2"'), "Prompt must carry activeQuestionId q-2");
+
+    const afterRead = await readProject(projectDir);
+    assert.ok(
+      afterRead.trackedChanges.some((c) => c.claimId === "c-q2-new" && c.kind === "add-claim"),
+      "Valid sibling add-claim c-q2-new must survive when malformed retire-claim is dropped",
+    );
+    assert.ok(
+      !afterRead.trackedChanges.some((c) => c.claimId === "c-q1-only"),
+      "Cross-question edit to Q1-only claim must be blocked during Q2 read-new-sources",
+    );
+    assert.ok(
+      !afterRead.trackedChanges.some((c) => c.kind === "retire-claim" && c.claimId === "c-q2-live"),
+      "Malformed retire-claim carrying proposedRelatedClaimIds must be dropped cleanly",
+    );
+
+    // 2. Astra #7: Completed Inconclusive Finding (executedCheckIds non-empty, primaryStatus === 'untested')
+    // must NOT leak verbatim into Turn A discovery dataGaps.nextTest!
+    const searchPrompts: string[] = [];
+    const { program: searchProg } = makeScriptedAgentProgram("fake-r1-search", async (req, stagingDir) => {
+      searchPrompts.push(req.instruction);
+      await writeFile(path.join(stagingDir, "candidates.json"), JSON.stringify({ candidates: [] }), "utf8");
+    });
+    const searchRunner = new V2AgentRunner({
+      agentPrograms: [searchProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const searchLaunch = await searchRunner.startSearchRun("proj-r1-guards", projectDir, {
+      recommendOnly: true,
+      questionId: "q-1",
+    });
+    await searchLaunch.done;
+    await searchRunner.close();
+    await runner.close();
+
+    // Verify preconditions: c-inc-finding-fresh has isStale=false & primaryStatus="untested",
+    // while c-inc-finding-stale has isStale=true & primaryStatus="untested".
+    const preSearchProj = await readProject(projectDir);
+    const preSearchEval = evaluateProject(preSearchProj, await readOnDiskCheckHashes(projectDir, preSearchProj));
+    assert.equal(preSearchEval.checkFreshness["chk-inc-fresh"]?.isStale, false);
+    assert.equal(preSearchEval.checkFreshness["chk-inc-stale"]?.isStale, true);
+    assert.equal(preSearchEval.claims.find((c) => c.claim.id === "c-inc-finding-fresh")?.primaryStatus, "untested");
+    assert.equal(preSearchEval.claims.find((c) => c.claim.id === "c-inc-finding-stale")?.primaryStatus, "untested");
+
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.includes("Secret unpublished fresh inconclusive pilot outcome")),
+      "Fresh completed Inconclusive Finding must never leak into Turn A web discovery brief",
+    );
+    assert.ok(
+      searchPrompts.every((p) => !p.includes("Secret unpublished stale previously completed pilot outcome")),
+      "Stale previously completed Finding must never leak into Turn A web discovery brief",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Council R2 (Astra #4): topological acceptance order preserves proposedRelatedClaimIds and explainsClaimId chains in both applyDirectRunPolicy and applyFullAutoPolicies", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r2-topo-order-"));
+  try {
+    const projectDir = path.join(root, "proj-topo");
+    const now = new Date().toISOString();
+    await createProjectFolder(projectDir, {
+      id: "proj-topo",
+      title: "Dependency Ordering",
+      question: "How do findings and hypotheses chain?",
+    });
+
+    // Deliberately put dependent claims BEFORE the claims they depend on:
+    // 1. hyp-rival explains c-mid (proposedExplainsClaimId: c-mid)
+    // 2. c-mid relates to c-root (proposedRelatedClaimIds: [c-root])
+    // 3. c-root has no dependencies
+    // Topological order MUST accept c-root -> c-mid -> hyp-rival so BOTH links survive!
+    let proj = await readProject(projectDir);
+    proj = proposeChange(
+      proj,
+      {
+        id: "chg-hyp-rival",
+        kind: "add-claim",
+        claimId: "hyp-rival",
+        proposedText: "Rival hypothesis explaining mid finding.",
+        proposedExplainsClaimId: "c-mid",
+        proposedNeedsData: "Need independent replication cohort to test rival.",
+        reason: "Rival explanation",
+      },
+      "agent",
+      now,
+    );
+    proj = proposeChange(
+      proj,
+      {
+        id: "chg-c-mid",
+        kind: "add-claim",
+        claimId: "c-mid",
+        proposedText: "Mid finding related to root finding.",
+        proposedRelatedClaimIds: ["c-root"],
+        reason: "Mid finding",
+      },
+      "agent",
+      now,
+    );
+    proj = proposeChange(
+      proj,
+      {
+        id: "chg-c-root",
+        kind: "add-claim",
+        claimId: "c-root",
+        proposedText: "Root finding.",
+        reason: "Root finding",
+      },
+      "agent",
+      now,
+    );
+
+    // 1. Verify applyDirectRunPolicy preserves the entire dependency chain.
+    const directResult = applyDirectRunPolicy(proj, evaluateProject(proj));
+    assert.equal(directResult.rejectedPolicyIds.length, 0);
+    assert.equal(directResult.acceptedChangeIds.length, 3);
+    assert.deepEqual(
+      directResult.project.claims.find((c) => c.id === "c-mid")?.relatedClaimIds,
+      ["c-root"],
+      "applyDirectRunPolicy must preserve proposedRelatedClaimIds when target appears later",
+    );
+    assert.equal(
+      directResult.project.claims.find((c) => c.id === "hyp-rival")?.explainsClaimId,
+      "c-mid",
+      "applyDirectRunPolicy must accept causal rival whose parent finding also has relatedClaimIds",
+    );
+
+    // 2. Verify applyFullAutoPolicies preserves the exact same dependency chain.
+    await writeProject(projectDir, proj);
+    const autoResult = await applyFullAutoPolicies(projectDir);
+    assert.equal(autoResult.rejectedPolicyIds.length, 0);
+    assert.equal(autoResult.acceptedChangeIds.length, 3);
+    const afterAuto = await readProject(projectDir);
+    assert.deepEqual(
+      afterAuto.claims.find((c) => c.id === "c-mid")?.relatedClaimIds,
+      ["c-root"],
+      "applyFullAutoPolicies must preserve proposedRelatedClaimIds when target appears later",
+    );
+    assert.equal(
+      afterAuto.claims.find((c) => c.id === "hyp-rival")?.explainsClaimId,
+      "c-mid",
+      "applyFullAutoPolicies must accept causal rival whose parent finding appears later",
     );
   } finally {
     await rm(root, { recursive: true, force: true });

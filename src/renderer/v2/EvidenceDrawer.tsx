@@ -11,7 +11,6 @@ import {
   Loader2,
   Pencil,
   Play,
-  Plus,
   RotateCcw,
   X,
 } from "lucide-react";
@@ -32,11 +31,14 @@ import {
   formatPlainOutcomeLabel,
   formatStaleReasonsPlain,
   getEffectiveNeedsData,
+  getLinkedFindingIds,
+  isHypothesisClaim,
   resolveEffectiveCheckVerdictForClaim,
   resolveEffectiveLinkVerdict,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
   stripClaimProsePrefix,
+  truncatePlainText,
   type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
 import type {
@@ -56,7 +58,6 @@ import type {
 } from "../../v2/types.ts";
 import {
   formatFindingTestSummary,
-  isUntestedHypothesisTone,
   openExternalUrlSafely,
 } from "./DraftDocument.tsx";
 import { openV2SourcePage, readV2CheckDetail, updateV2CheckParams } from "./v2-api.ts";
@@ -85,16 +86,14 @@ export interface EvidenceDrawerProps {
   onDismissClaim?: (claimId: string, reason?: string) => Promise<void>;
   onChallengeClaim?: (claimId: string) => Promise<void>;
   onTestClaim?: (claimId: string) => Promise<void>;
+  onPlanTests?: (claimId: string) => Promise<void>;
   isRunning?: boolean;
   onUpdatePlannedTests?: (
     claimId: string,
     plannedTests: Array<{ id?: string; text: string; role?: PlannedTestRole }>,
   ) => Promise<void>;
   onRunPlannedTests?: (claimId: string) => Promise<void>;
-  onAddHypothesis?: (
-    text: string,
-    options?: { explainsClaimId?: string; testImmediately?: boolean },
-  ) => Promise<void>;
+  onUpdateRelatedFindings?: (claimId: string, relatedClaimIds: string[]) => Promise<void>;
 }
 
 interface ParamFieldDraft {
@@ -116,7 +115,7 @@ interface RerunFeedback {
   verdictAfter: CheckVerdict;
 }
 
-type StatusDotTone = "good" | "warn" | "danger" | "neutral" | "accent";
+type StatusDotTone = "good" | "warn" | "danger" | "inconclusive" | "neutral" | "accent";
 
 const CHECK_ROLE_ORDER: Record<CheckRole, number> = {
   primary: 0,
@@ -286,8 +285,9 @@ function mapPlainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
       return "warn";
     case "ruled-out":
       return "danger";
-    case "not-tested":
     case "inconclusive":
+      return "inconclusive";
+    case "not-tested":
     case "retired":
       return "neutral";
   }
@@ -310,7 +310,7 @@ function formatEffectiveVerdictDisplay(
     case "failed":
       return { label: "Failed", tone: "danger" };
     case "inconclusive":
-      return { label: "Inconclusive", tone: "neutral" };
+      return { label: "Inconclusive", tone: "inconclusive" };
   }
 }
 
@@ -490,10 +490,11 @@ export function EvidenceDrawer({
   onDismissClaim,
   onChallengeClaim,
   onTestClaim,
+  onPlanTests,
   isRunning = false,
   onUpdatePlannedTests,
   onRunPlannedTests,
-  onAddHypothesis,
+  onUpdateRelatedFindings,
 }: EvidenceDrawerProps) {
   const [detailsByCheckId, setDetailsByCheckId] = useState<Record<string, V2CheckDetailResponse>>({});
   const [loadingCheckIds, setLoadingCheckIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -514,22 +515,19 @@ export function EvidenceDrawer({
   const [isDismissing, setIsDismissing] = useState(false);
   const [dismissReason, setDismissReason] = useState("");
   const [isSubmittingDismiss, setIsSubmittingDismiss] = useState(false);
-  const [isAddingHypothesis, setIsAddingHypothesis] = useState(false);
-  const [hypothesisDraft, setHypothesisDraft] = useState("");
-  const [isSubmittingHypothesis, setIsSubmittingHypothesis] = useState(false);
-  const [headerBusyAction, setHeaderBusyAction] = useState<"pin" | "challenge" | "test">();
+  const [headerBusyAction, setHeaderBusyAction] = useState<"pin" | "challenge" | "test" | "plan">();
   const [headerError, setHeaderError] = useState<string>();
+  const [isUpdatingRelatedFindings, setIsUpdatingRelatedFindings] = useState(false);
 
   // Planned tests inline editor states
   const [showPlannedTestsForFinding, setShowPlannedTestsForFinding] = useState(false);
   const [editingPlannedTestId, setEditingPlannedTestId] = useState<string>();
   const [editingPlannedTestDraft, setEditingPlannedTestDraft] = useState("");
-  const [editingPlannedTestRole, setEditingPlannedTestRole] = useState<PlannedTestRole>("primary");
   const [newPlannedTestDraft, setNewPlannedTestDraft] = useState("");
-  const [newPlannedTestRole, setNewPlannedTestRole] = useState<PlannedTestRole>("primary");
   const [isSavingPlannedTests, setIsSavingPlannedTests] = useState(false);
   const [plannedTestsError, setPlannedTestsError] = useState<string>();
   const [isRunningPlannedTests, setIsRunningPlannedTests] = useState(false);
+  const [isPlanningTests, setIsPlanningTests] = useState(false);
 
   const mountedProjectRef = useRef(projectId);
   mountedProjectRef.current = projectId;
@@ -552,18 +550,44 @@ export function EvidenceDrawer({
     evaluatedClaim !== undefined
       ? resolvePlainOutcomeTone(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness)
       : undefined;
-  const isUntestedHypothesis =
+  const isHypothesis =
     evaluatedClaim !== undefined &&
-    claimRawTone !== undefined &&
-    isUntestedHypothesisTone(claimRawTone);
+    isHypothesisClaim(evaluatedClaim, evaluated.project.checks, evaluated.checkFreshness);
+
+  const activeFindings = useMemo(
+    () =>
+      evaluated.claims.filter(
+        (item) =>
+          item.claim.retiredAt === undefined &&
+          item.claim.id !== evaluatedClaim?.claim.id &&
+          !isHypothesisClaim(item, evaluated.project.checks, evaluated.checkFreshness),
+      ),
+    [evaluated.claims, evaluated.project.checks, evaluated.checkFreshness, evaluatedClaim?.claim.id],
+  );
+
+  const linkedFindings = useMemo(() => {
+    if (evaluatedClaim === undefined || !isHypothesis) return [];
+    const linkedIds = new Set(getLinkedFindingIds(evaluatedClaim.claim));
+    return activeFindings.filter((item) => linkedIds.has(item.claim.id));
+  }, [evaluatedClaim, isHypothesis, activeFindings]);
+
+  const linkableFindings = useMemo(() => {
+    if (evaluatedClaim === undefined || !isHypothesis) return [];
+    const linkedIds = new Set(linkedFindings.map((item) => item.claim.id));
+    return activeFindings.filter((item) => !linkedIds.has(item.claim.id));
+  }, [evaluatedClaim, isHypothesis, activeFindings, linkedFindings]);
 
   const linkedHypotheses = useMemo(() => {
-    if (evaluatedClaim === undefined) return [];
+    if (evaluatedClaim === undefined || isHypothesis) return [];
     const targetId = evaluatedClaim.claim.id;
     return evaluated.claims.filter(
-      (item) => item.claim.retiredAt === undefined && item.claim.explainsClaimId === targetId,
+      (item) =>
+        item.claim.retiredAt === undefined &&
+        item.claim.id !== targetId &&
+        isHypothesisClaim(item, evaluated.project.checks, evaluated.checkFreshness) &&
+        getLinkedFindingIds(item.claim).includes(targetId),
     );
-  }, [evaluatedClaim, evaluated.claims]);
+  }, [evaluatedClaim, isHypothesis, evaluated.claims, evaluated.project.checks, evaluated.checkFreshness]);
 
   // Reset inline header and planned-test forms when switching findings.
   useEffect(() => {
@@ -571,16 +595,12 @@ export function EvidenceDrawer({
     setEditDraft("");
     setIsDismissing(false);
     setDismissReason("");
-    setIsAddingHypothesis(false);
-    setHypothesisDraft("");
     setHeaderError(undefined);
     setOpenPdfError(undefined);
     setShowPlannedTestsForFinding(false);
     setEditingPlannedTestId(undefined);
     setEditingPlannedTestDraft("");
-    setEditingPlannedTestRole("primary");
     setNewPlannedTestDraft("");
-    setNewPlannedTestRole("primary");
     setPlannedTestsError(undefined);
   }, [projectId, claimId]);
 
@@ -638,16 +658,15 @@ export function EvidenceDrawer({
     return map;
   }, [evaluated.project.fetchedSources, sources]);
 
-  // Escape closes inline form first (even while focused inside it), otherwise returns to findings.
+  // Escape closes inline form first (even while focused inside it), otherwise returns to list.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (document.querySelector(".v2-lightbox-backdrop") !== null) return;
-      if (isEditing || isDismissing || isAddingHypothesis || editingPlannedTestId !== undefined) {
+      if (isEditing || isDismissing || editingPlannedTestId !== undefined) {
         event.preventDefault();
         setIsEditing(false);
         setIsDismissing(false);
-        setIsAddingHypothesis(false);
         setEditingPlannedTestId(undefined);
         return;
       }
@@ -656,7 +675,7 @@ export function EvidenceDrawer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, isEditing, isDismissing, isAddingHypothesis, editingPlannedTestId]);
+  }, [onClose, isEditing, isDismissing, editingPlannedTestId]);
 
   // Scroll smoothly to initialCheckId on mount or when target check changes.
   useEffect(() => {
@@ -924,23 +943,18 @@ export function EvidenceDrawer({
     }
   }
 
-  async function handleSubmitHypothesis(testImmediately: boolean) {
-    if (onAddHypothesis === undefined || isSubmittingHypothesis) return;
-    const trimmed = hypothesisDraft.trim();
-    if (trimmed === "") return;
-    setIsSubmittingHypothesis(true);
+  async function handleUpdateRelatedFindingIds(nextIds: string[]) {
+    if (evaluatedClaim === undefined || onUpdateRelatedFindings === undefined || isUpdatingRelatedFindings) {
+      return;
+    }
+    setIsUpdatingRelatedFindings(true);
     setHeaderError(undefined);
     try {
-      await onAddHypothesis(trimmed, {
-        ...(evaluatedClaim !== undefined ? { explainsClaimId: evaluatedClaim.claim.id } : {}),
-        testImmediately,
-      });
-      setHypothesisDraft("");
-      setIsAddingHypothesis(false);
+      await onUpdateRelatedFindings(evaluatedClaim.claim.id, nextIds);
     } catch (err) {
       setHeaderError((err as Error).message);
     } finally {
-      setIsSubmittingHypothesis(false);
+      setIsUpdatingRelatedFindings(false);
     }
   }
 
@@ -964,13 +978,10 @@ export function EvidenceDrawer({
     setIsSavingPlannedTests(true);
     setPlannedTestsError(undefined);
     try {
-      const next = [
-        ...toPlannedTestPayload(plannedTests),
-        { text: trimmed, role: newPlannedTestRole },
-      ];
+      // Omit role on user-added tests so the worker infers it automatically.
+      const next = [...toPlannedTestPayload(plannedTests), { text: trimmed }];
       await onUpdatePlannedTests(evaluatedClaim.claim.id, next);
       setNewPlannedTestDraft("");
-      setNewPlannedTestRole("primary");
     } catch (err) {
       setPlannedTestsError((err as Error).message);
     } finally {
@@ -996,9 +1007,10 @@ export function EvidenceDrawer({
     setIsSavingPlannedTests(true);
     setPlannedTestsError(undefined);
     try {
+      // Preserve any existing internal role metadata behind the scenes when saving text edits.
       const next = plannedTests.map((item) =>
         item.id === editingPlannedTestId
-          ? { id: item.id, text: trimmed, role: editingPlannedTestRole }
+          ? { id: item.id, text: trimmed, ...(item.role !== undefined ? { role: item.role } : {}) }
           : { id: item.id, text: item.text, ...(item.role !== undefined ? { role: item.role } : {}) },
       );
       await onUpdatePlannedTests(evaluatedClaim.claim.id, next);
@@ -1043,6 +1055,19 @@ export function EvidenceDrawer({
     }
   }
 
+  async function handlePlanTestsClick() {
+    if (evaluatedClaim === undefined || onPlanTests === undefined || isPlanningTests || isRunning) return;
+    setIsPlanningTests(true);
+    setPlannedTestsError(undefined);
+    try {
+      await onPlanTests(evaluatedClaim.claim.id);
+    } catch (err) {
+      setPlannedTestsError((err as Error).message);
+    } finally {
+      setIsPlanningTests(false);
+    }
+  }
+
   function findFetchedMetaForCheck(check: Check): FetchedSourceRecord | undefined {
     if (check.passage !== undefined) {
       const hit = fetchedByRelPath.get(check.passage.sourceFile);
@@ -1068,11 +1093,13 @@ export function EvidenceDrawer({
     evaluatedClaim !== undefined
       ? formatEvidenceSourceLabel(evaluatedClaim, evaluated.project.checks)
       : undefined;
+  const cleanedClaimEvidenceSource =
+    claimEvidenceSource === "Data check" ? undefined : claimEvidenceSource;
   const claimTestSummary =
     evaluatedClaim !== undefined
       ? formatFindingTestSummary(evaluatedClaim, evaluated.project.checks)
       : undefined;
-  const claimHeaderSuffix = claimTestSummary ?? claimEvidenceSource;
+  const claimHeaderSuffix = claimTestSummary ?? cleanedClaimEvidenceSource;
   const claimNeedsData =
     evaluatedClaim !== undefined && claimRawTone === "needs-data"
       ? getEffectiveNeedsData(evaluatedClaim, evaluated.project.checks)
@@ -1081,57 +1108,89 @@ export function EvidenceDrawer({
   const canStressTestFinding =
     evaluatedClaim !== undefined &&
     !isRetired &&
-    !isUntestedHypothesis &&
+    !isHypothesis &&
     hasDataCheck &&
     (claimRawTone === "held" || claimRawTone === "fragile");
+  const canPlanHypothesis =
+    evaluatedClaim !== undefined &&
+    !isRetired &&
+    isHypothesis &&
+    claimRawTone !== "needs-data" &&
+    plannedTests.length === 0 &&
+    onPlanTests !== undefined;
   const canRunHypothesis =
     evaluatedClaim !== undefined &&
     !isRetired &&
-    isUntestedHypothesis &&
-    claimRawTone === "not-tested" &&
+    isHypothesis &&
+    claimRawTone !== "needs-data" &&
+    (plannedTests.length > 0 || onPlanTests === undefined) &&
     onTestClaim !== undefined;
   const showPlannedTestsBlock =
     evaluatedClaim !== undefined &&
-    (isUntestedHypothesis || plannedTests.length > 0 || showPlannedTestsForFinding);
+    (isHypothesis || plannedTests.length > 0 || showPlannedTestsForFinding);
+  const hasNavArrows = navIndex !== undefined && navTotal !== undefined && navTotal > 1;
 
   return (
-    <section className="v2-detail-page" aria-label="Evidence inspector">
+    <section
+      className={hasNavArrows ? "v2-detail-page v2-detail-shell" : "v2-detail-page"}
+      aria-label="Evidence inspector"
+    >
+      {hasNavArrows && (
+        <div className="v2-detail-side-col v2-detail-side-col--left">
+          <button
+            type="button"
+            className="v2-detail-side-arrow"
+            disabled={onPrevClaim === undefined || navIndex <= 0}
+            onClick={onPrevClaim}
+            aria-label="Previous"
+            title="Previous (←)"
+          >
+            <ChevronLeft size={28} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      <div className="v2-detail-content">
       <div className="v2-detail-topbar">
         <button
           type="button"
-          className="v2-row-action-btn v2-detail-back-btn"
+          className="v2-btn v2-btn--secondary v2-detail-back-btn"
           onClick={onClose}
-          title="Return to findings (Esc)"
+          title="Back (Esc)"
         >
-          <ArrowLeft size={14} strokeWidth={2} aria-hidden="true" />
-          <span>Findings</span>
+          <ArrowLeft size={15} strokeWidth={2.1} aria-hidden="true" />
+          <span>Back</span>
         </button>
 
         {navIndex !== undefined && navTotal !== undefined && navTotal > 0 && (
-          <div className="v2-detail-nav" aria-label="Navigate findings">
+          <div className="v2-detail-nav" aria-label="Navigate items">
             <span className="v2-detail-nav-counter">
               {navIndex + 1} of {navTotal}
             </span>
-            <button
-              type="button"
-              className="v2-icon-btn"
-              disabled={onPrevClaim === undefined || navIndex <= 0}
-              onClick={onPrevClaim}
-              aria-label="Previous"
-              title="Previous (↑)"
-            >
-              <ChevronLeft size={15} strokeWidth={2} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="v2-icon-btn"
-              disabled={onNextClaim === undefined || navIndex >= navTotal - 1}
-              onClick={onNextClaim}
-              aria-label="Next"
-              title="Next (↓)"
-            >
-              <ChevronRight size={15} strokeWidth={2} aria-hidden="true" />
-            </button>
+            {navTotal > 1 && (
+              <div className="v2-detail-nav-arrows">
+                <button
+                  type="button"
+                  className="v2-detail-nav-btn"
+                  disabled={onPrevClaim === undefined || navIndex <= 0}
+                  onClick={onPrevClaim}
+                  aria-label="Previous"
+                  title="Previous (←)"
+                >
+                  <ChevronLeft size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="v2-detail-nav-btn"
+                  disabled={onNextClaim === undefined || navIndex >= navTotal - 1}
+                  onClick={onNextClaim}
+                  aria-label="Next"
+                  title="Next (→)"
+                >
+                  <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1154,7 +1213,28 @@ export function EvidenceDrawer({
               </div>
 
               {!isRetired && (
-                <div className="v2-row-actions v2-row-actions--visible">
+                <div className="v2-row-actions">
+                  {canPlanHypothesis && (
+                    <button
+                      type="button"
+                      className="v2-row-action-btn v2-row-action-btn--primary-inline"
+                      disabled={headerBusyAction !== undefined || isRunning}
+                      onClick={async () => {
+                        setHeaderBusyAction("plan");
+                        setHeaderError(undefined);
+                        try {
+                          await onPlanTests!(evaluatedClaim.claim.id);
+                        } catch (err) {
+                          setHeaderError((err as Error).message);
+                        } finally {
+                          setHeaderBusyAction(undefined);
+                        }
+                      }}
+                    >
+                      {headerBusyAction === "plan" ? "Planning…" : "Plan tests"}
+                    </button>
+                  )}
+
                   {canRunHypothesis && (
                     <button
                       type="button"
@@ -1180,7 +1260,7 @@ export function EvidenceDrawer({
                     <div className="v2-hover-explain-anchor">
                       <button
                         type="button"
-                        className="v2-row-action-btn"
+                        className="v2-row-action-btn v2-row-action-btn--primary-inline"
                         disabled={headerBusyAction !== undefined}
                         onClick={async () => {
                           setHeaderBusyAction("challenge");
@@ -1207,7 +1287,7 @@ export function EvidenceDrawer({
                   {onPinClaim !== undefined && (
                     <button
                       type="button"
-                      className="v2-row-action-btn"
+                      className={isPinned ? "v2-row-action-btn v2-row-action-btn--pinned" : "v2-row-action-btn"}
                       disabled={headerBusyAction !== undefined}
                       onClick={async () => {
                         setHeaderBusyAction("pin");
@@ -1349,6 +1429,88 @@ export function EvidenceDrawer({
                 </button>
               </form>
             )}
+
+            {isHypothesis &&
+              (linkedFindings.length > 0 ||
+                (!isRetired && onUpdateRelatedFindings !== undefined && linkableFindings.length > 0)) && (
+                <div className="v2-related-findings-bar" aria-label="Related findings">
+                  <span className="v2-related-findings-label">Related findings</span>
+                  <div className="v2-related-findings-chips">
+                    {linkedFindings.map((finding) => {
+                      const label = truncatePlainText(
+                        formatClaimProsePlain(finding, evaluated.project.checks, evaluated.checkFreshness),
+                        68,
+                      );
+                      return (
+                        <span key={finding.claim.id} className="v2-related-finding-chip">
+                          <button
+                            type="button"
+                            className="v2-related-finding-link"
+                            title={formatClaimProsePlain(
+                              finding,
+                              evaluated.project.checks,
+                              evaluated.checkFreshness,
+                            )}
+                            onClick={() => onSelectClaim?.(finding.claim.id)}
+                          >
+                            {label}
+                          </button>
+                          {!isRetired && onUpdateRelatedFindings !== undefined && (
+                            <button
+                              type="button"
+                              className="v2-related-finding-unlink"
+                              disabled={isUpdatingRelatedFindings}
+                              aria-label={`Unlink finding: ${label}`}
+                              title="Unlink finding"
+                              onClick={() => {
+                                const nextIds = linkedFindings
+                                  .map((item) => item.claim.id)
+                                  .filter((id) => id !== finding.claim.id);
+                                void handleUpdateRelatedFindingIds(nextIds);
+                              }}
+                            >
+                              <X size={12} strokeWidth={2} aria-hidden="true" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                    {!isRetired &&
+                      onUpdateRelatedFindings !== undefined &&
+                      linkableFindings.length > 0 && (
+                        <select
+                          className="v2-select v2-related-finding-select"
+                          aria-label="Link finding"
+                          value=""
+                          disabled={isUpdatingRelatedFindings}
+                          onChange={(event) => {
+                            const selectedId = event.target.value;
+                            if (selectedId === "") return;
+                            const nextIds = [
+                              ...linkedFindings.map((item) => item.claim.id),
+                              selectedId,
+                            ];
+                            void handleUpdateRelatedFindingIds(nextIds);
+                          }}
+                        >
+                          <option value="">+ Link finding</option>
+                          {linkableFindings.map((finding) => (
+                            <option key={finding.claim.id} value={finding.claim.id}>
+                              {truncatePlainText(
+                                formatClaimProsePlain(
+                                  finding,
+                                  evaluated.project.checks,
+                                  evaluated.checkFreshness,
+                                ),
+                                72,
+                              )}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                  </div>
+                </div>
+              )}
 
             {headerError !== undefined && <p className="v2-inline-error">{headerError}</p>}
           </>
@@ -1966,18 +2128,28 @@ export function EvidenceDrawer({
                     </span>
                   </button>
                 )}
+              {!isRetired && plannedTests.length === 0 && onPlanTests !== undefined && (
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--primary v2-btn--xs"
+                  disabled={
+                    isRunning ||
+                    isPlanningTests ||
+                    isSavingPlannedTests ||
+                    headerBusyAction !== undefined
+                  }
+                  onClick={() => void handlePlanTestsClick()}
+                >
+                  {isPlanningTests && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+                  <span>{isPlanningTests ? "Planning…" : "Plan tests"}</span>
+                </button>
+              )}
             </div>
 
             {plannedTests.length > 0 ? (
               <ul className="v2-planned-tests-list">
                 {plannedTests.map((pt) => {
                   const isEditingThis = editingPlannedTestId === pt.id;
-                  const roleTag =
-                    pt.role === "control"
-                      ? "Control"
-                      : pt.role === "break-it"
-                        ? "Stress check"
-                        : undefined;
                   const resolvedPtText = resolveDrawerText(pt.text);
                   return (
                     <li key={pt.id} className="v2-planned-test-row">
@@ -1995,19 +2167,6 @@ export function EvidenceDrawer({
                             aria-label="Edit planned test"
                             autoFocus
                           />
-                          <select
-                            className="v2-select v2-select--compact v2-planned-test-role-select"
-                            value={editingPlannedTestRole}
-                            disabled={isSavingPlannedTests}
-                            onChange={(event) =>
-                              setEditingPlannedTestRole(event.target.value as PlannedTestRole)
-                            }
-                            aria-label="Edit planned test role"
-                          >
-                            <option value="primary">Primary</option>
-                            <option value="control">Control</option>
-                            <option value="break-it">Stress check</option>
-                          </select>
                           <button
                             type="submit"
                             className="v2-btn v2-btn--primary v2-btn--xs"
@@ -2033,7 +2192,6 @@ export function EvidenceDrawer({
                               onClick={() => {
                                 setEditingPlannedTestId(pt.id);
                                 setEditingPlannedTestDraft(pt.text);
-                                setEditingPlannedTestRole(pt.role ?? "primary");
                                 setPlannedTestsError(undefined);
                               }}
                               title="Click to edit test"
@@ -2042,9 +2200,6 @@ export function EvidenceDrawer({
                             </button>
                           ) : (
                             <span className="v2-planned-test-text">{resolvedPtText}</span>
-                          )}
-                          {roleTag !== undefined && (
-                            <span className="v2-planned-test-role">{roleTag}</span>
                           )}
                           {!isRetired && onUpdatePlannedTests !== undefined && (
                             <div className="v2-planned-test-row-actions">
@@ -2057,7 +2212,6 @@ export function EvidenceDrawer({
                                 onClick={() => {
                                   setEditingPlannedTestId(pt.id);
                                   setEditingPlannedTestDraft(pt.text);
-                                  setEditingPlannedTestRole(pt.role ?? "primary");
                                   setPlannedTestsError(undefined);
                                 }}
                               >
@@ -2082,7 +2236,7 @@ export function EvidenceDrawer({
                 })}
               </ul>
             ) : (
-              <p className="v2-section-hint">No tests planned yet. Add one below to run.</p>
+              <p className="v2-section-hint">No tests planned yet. Plan tests or add one below.</p>
             )}
 
             {!isRetired && onUpdatePlannedTests !== undefined && (
@@ -2100,17 +2254,6 @@ export function EvidenceDrawer({
                   aria-label="Add planned test"
                   autoFocus={showPlannedTestsForFinding && plannedTests.length === 0}
                 />
-                <select
-                  className="v2-select v2-select--compact v2-planned-test-role-select"
-                  value={newPlannedTestRole}
-                  disabled={isSavingPlannedTests}
-                  onChange={(event) => setNewPlannedTestRole(event.target.value as PlannedTestRole)}
-                  aria-label="Planned test role"
-                >
-                  <option value="primary">Primary</option>
-                  <option value="control">Control</option>
-                  <option value="break-it">Stress check</option>
-                </select>
                 <button
                   type="submit"
                   className="v2-btn v2-btn--secondary v2-btn--xs"
@@ -2131,97 +2274,36 @@ export function EvidenceDrawer({
         )}
       </section>
 
-      {evaluatedClaim !== undefined && (!isUntestedHypothesis || linkedHypotheses.length > 0) && (
-        <section className="v2-detail-section v2-detail-section--hypotheses" aria-label="Hypotheses from this finding">
+      {evaluatedClaim !== undefined && !isHypothesis && linkedHypotheses.length > 0 && (
+        <section className="v2-detail-section v2-detail-section--hypotheses" aria-label="Related hypotheses">
           <div className="v2-detail-section-head">
             <h2 className="v2-detail-section-heading">
-              Hypotheses from this finding{" "}
-              {linkedHypotheses.length > 0 && (
-                <span className="v2-detail-section-count">({linkedHypotheses.length})</span>
-              )}
+              Related hypotheses <span className="v2-detail-section-count">({linkedHypotheses.length})</span>
             </h2>
-            {!isRetired && onAddHypothesis !== undefined && (
-              <button
-                type="button"
-                className="v2-row-action-btn"
-                onClick={() => setIsAddingHypothesis((open) => !open)}
-              >
-                <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
-                <span>Add hypothesis</span>
-              </button>
-            )}
           </div>
 
-          {isAddingHypothesis && (
-            <form
-              className="v2-add-hypothesis-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void handleSubmitHypothesis(false);
-              }}
-            >
-              <input
-                type="text"
-                className="v2-input v2-input--sm v2-add-hypothesis-input"
-                value={hypothesisDraft}
-                onChange={(event) => setHypothesisDraft(event.target.value)}
-                placeholder="Propose an explanation for this finding…"
-                aria-label="New hypothesis"
-                autoFocus
-              />
-              <button
-                type="submit"
-                className="v2-btn v2-btn--secondary v2-btn--xs"
-                disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
-              >
-                Add
-              </button>
-              <button
-                type="button"
-                className="v2-btn v2-btn--primary v2-btn--xs"
-                disabled={isSubmittingHypothesis || hypothesisDraft.trim() === ""}
-                onClick={() => void handleSubmitHypothesis(true)}
-              >
-                {isSubmittingHypothesis ? "Working…" : "Add & run"}
-              </button>
-              <button
-                type="button"
-                className="v2-btn v2-btn--ghost v2-btn--xs"
-                onClick={() => setIsAddingHypothesis(false)}
-              >
-                Cancel
-              </button>
-            </form>
-          )}
-
-          {linkedHypotheses.length === 0 ? (
-            !isAddingHypothesis && (
-              <p className="v2-section-hint">No hypotheses linked to this finding yet.</p>
-            )
-          ) : (
-            <ul className="v2-detail-hyp-list">
-              {linkedHypotheses.map((hyp) => {
-                const hypTone = resolvePlainOutcomeTone(hyp, evaluated.project.checks, evaluated.checkFreshness);
-                const hypLabel = formatPlainOutcomeLabel(hyp, evaluated.project.checks, evaluated.checkFreshness);
-                const hypText = formatClaimProsePlain(hyp, evaluated.project.checks, evaluated.checkFreshness);
-                return (
-                  <li key={hyp.claim.id}>
-                    <button
-                      type="button"
-                      className="v2-detail-hyp-item"
-                      onClick={() => onSelectClaim?.(hyp.claim.id)}
-                    >
-                      <span className={`v2-status-dot-row v2-status-dot-row--${mapPlainOutcomeToDotTone(hypTone)}`}>
-                        <span className="v2-status-dot" aria-hidden="true" />
-                        <span className="v2-status-dot-label">{hypLabel}</span>
-                      </span>
-                      <span className="v2-detail-hyp-text">{hypText}</span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+          <ul className="v2-detail-hyp-list">
+            {linkedHypotheses.map((hyp) => {
+              const hypTone = resolvePlainOutcomeTone(hyp, evaluated.project.checks, evaluated.checkFreshness);
+              const hypLabel = formatPlainOutcomeLabel(hyp, evaluated.project.checks, evaluated.checkFreshness);
+              const hypText = formatClaimProsePlain(hyp, evaluated.project.checks, evaluated.checkFreshness);
+              return (
+                <li key={hyp.claim.id}>
+                  <button
+                    type="button"
+                    className="v2-detail-hyp-item"
+                    onClick={() => onSelectClaim?.(hyp.claim.id)}
+                  >
+                    <span className={`v2-status-dot-row v2-status-dot-row--${mapPlainOutcomeToDotTone(hypTone)}`}>
+                      <span className="v2-status-dot" aria-hidden="true" />
+                      <span className="v2-status-dot-label">{hypLabel}</span>
+                    </span>
+                    <span className="v2-detail-hyp-text">{hypText}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </section>
       )}
 
@@ -2258,6 +2340,22 @@ export function EvidenceDrawer({
           </details>
         );
       })()}
+      </div>
+
+      {hasNavArrows && (
+        <div className="v2-detail-side-col v2-detail-side-col--right">
+          <button
+            type="button"
+            className="v2-detail-side-arrow"
+            disabled={onNextClaim === undefined || navIndex >= navTotal - 1}
+            onClick={onNextClaim}
+            aria-label="Next"
+            title="Next (→)"
+          >
+            <ChevronRight size={28} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </section>
   );
 }

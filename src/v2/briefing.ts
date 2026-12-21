@@ -8,6 +8,7 @@ import {
   formatStopReasonPlain,
   getEffectiveNeedsData,
   hasOpenDirectionBrief,
+  isHypothesisClaim,
   stripClaimProsePrefix,
 } from "./draft-renderer.ts";
 import { formatTextWithLiveValues } from "./live-values.ts";
@@ -416,15 +417,18 @@ export function formatCompactRunSummary(
   let reportedCount = 0;
   let fragileCount = 0;
   let ruledOutCount = 0;
+  let inconclusiveCount = 0;
   let needsDataCount = 0;
   let untestedCount = 0;
 
   for (const claim of liveClaims) {
+    const isHyp = isHypothesisClaim(claim, project.checks, evaluated.checkFreshness);
     if (claim.primaryStatus === "contradicted") {
       ruledOutCount += 1;
-    } else if (getEffectiveNeedsData(claim, project.checks) !== undefined) {
-      needsDataCount += 1;
-    } else if (claim.primaryStatus === "fragile") {
+    } else if (
+      claim.primaryStatus === "fragile" ||
+      (!isHyp && claim.primaryStatus === "untested" && claim.predicates.F)
+    ) {
       fragileCount += 1;
     } else if (claim.primaryStatus === "replicated" || claim.primaryStatus === "observed") {
       if (getEffectiveMeasuredDataK(claim, project) === 0 && hasValidSupportingPassage(claim, evaluated)) {
@@ -432,14 +436,37 @@ export function formatCompactRunSummary(
       } else {
         heldCount += 1;
       }
+    } else if (!isHyp && claim.primaryStatus === "untested") {
+      if (hasValidSupportingPassage(claim, evaluated)) {
+        reportedCount += 1;
+      } else {
+        inconclusiveCount += 1;
+      }
+    } else if (getEffectiveNeedsData(claim, project.checks) !== undefined) {
+      needsDataCount += 1;
     } else if (claim.primaryStatus === "untested") {
       untestedCount += 1;
     }
   }
 
-  const newlyAddedClaimCount = diff.statusTransitions.filter(
+  const liveClaimsById = new Map(liveClaims.map((c) => [c.claim.id, c]));
+  const newlyAddedTransitions = diff.statusTransitions.filter(
     (tr) => tr.beforeStatus === undefined && tr.afterStatus !== undefined,
-  ).length;
+  );
+  const newlyAddedClaimCount = newlyAddedTransitions.length;
+  let addedFindings = 0;
+  let addedHypothesesWithoutNeedsData = 0;
+  for (const tr of newlyAddedTransitions) {
+    const added = liveClaimsById.get(tr.claimId);
+    if (added === undefined) continue;
+    if (isHypothesisClaim(added, project.checks, evaluated.checkFreshness)) {
+      if (getEffectiveNeedsData(added, project.checks) === undefined) {
+        addedHypothesesWithoutNeedsData += 1;
+      }
+    } else {
+      addedFindings += 1;
+    }
+  }
   const failedNewChecks = diff.addedCheckIds.filter((checkId) => {
     const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
     return check?.verdict === "failed";
@@ -454,6 +481,7 @@ export function formatCompactRunSummary(
     if (heldCount > 0) parts.push(`${heldCount} supported`);
     if (reportedCount > 0) parts.push(`${reportedCount} reported`);
     if (fragileCount > 0) parts.push(`${fragileCount} fragile`);
+    if (inconclusiveCount > 0) parts.push(`${inconclusiveCount} inconclusive`);
     if (ruledOutCount > 0) parts.push(`${ruledOutCount} rejected`);
     if (needsDataCount > 0) parts.push(`${needsDataCount} ${needsDataCount === 1 ? "needs" : "need"} data`);
     if (parts.length === 0 && untestedCount > 0) parts.push(`${untestedCount} untested`);
@@ -486,15 +514,22 @@ export function formatCompactRunSummary(
 
   if (newlyAddedClaimCount > 0) {
     const parts: string[] = [];
-    const addedFindings = Math.max(0, newlyAddedClaimCount - needsDataCount);
     if (addedFindings > 0) {
       parts.push(`Added ${addedFindings} ${addedFindings === 1 ? "finding" : "findings"}`);
+    }
+    if (addedHypothesesWithoutNeedsData > 0) {
+      parts.push(
+        `${addedFindings > 0 ? "" : "Added "}${addedHypothesesWithoutNeedsData} ${addedHypothesesWithoutNeedsData === 1 ? "hypothesis" : "hypotheses"}`,
+      );
     }
     if (needsDataCount > 0) {
       parts.push(`${needsDataCount} ${needsDataCount === 1 ? "hypothesis needs" : "hypotheses need"} data`);
     }
     if (fragileCount > 0) {
       parts.push(`${fragileCount} fragile`);
+    }
+    if (inconclusiveCount > 0) {
+      parts.push(`${inconclusiveCount} inconclusive`);
     }
     if (parts.length > 0) {
       return cleanScientificProse(parts.join(", "), project, staleCheckIds);
@@ -505,6 +540,7 @@ export function formatCompactRunSummary(
   if (heldCount > 0) stateParts.push(`${heldCount} ${heldCount === 1 ? "finding" : "findings"} supported`);
   if (reportedCount > 0) stateParts.push(`${reportedCount} reported`);
   if (fragileCount > 0) stateParts.push(`${fragileCount} fragile`);
+  if (inconclusiveCount > 0) stateParts.push(`${inconclusiveCount} inconclusive`);
   if (ruledOutCount > 0) stateParts.push(`${ruledOutCount} rejected`);
   if (needsDataCount > 0) {
     stateParts.push(`${needsDataCount} ${needsDataCount === 1 ? "hypothesis needs" : "hypotheses need"} data`);
@@ -596,6 +632,10 @@ export function buildPersistedBriefing(
         detail = "Needs a fresh rerun because inputs or settings changed";
       } else if (needsData !== undefined) {
         detail = `Needs additional data: ${clipText(needsData, 140)}`;
+      } else if (!isHypothesisClaim(claim, project.checks, after.checkFreshness)) {
+        detail = claim.predicates.F
+          ? "Fragile under robustness checks"
+          : "Completed checks did not establish a clear direction";
       } else {
         detail = "Not yet tested by a decisive data check";
       }

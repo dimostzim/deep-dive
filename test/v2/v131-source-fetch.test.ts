@@ -37,17 +37,20 @@ import {
   SEARCH_STATE_REL_PATH,
   setAllowWebSearch,
 } from "../../src/v2/search-log.ts";
+import type { V2SourceInfo } from "../../src/v2/api-types.ts";
 import {
   downloadAndStageFetchedSource,
   extractDatasetAccessions,
   extractPublicAccessions,
   FETCHED_SOURCES_SUBDIR,
   type FetchSessionBudget,
+  filterRecommendationsAgainstLocalSources,
   MAX_FETCH_SESSION_BYTES,
   promoteFetchedSourceToProject,
   removeProjectSourceFile,
 } from "../../src/v2/source-fetch.ts";
 import { createProjectFolder } from "../../src/v2/store.ts";
+import type { RecommendedSourceRecord } from "../../src/v2/types.ts";
 
 const STAND_IN_CLAUDE = fileURLToPath(new URL("../stand-in-claude.ts", import.meta.url));
 const STAND_IN_CODEX = fileURLToPath(new URL("../stand-in-codex.ts", import.meta.url));
@@ -1028,6 +1031,169 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
     } finally {
       await rm(projectDir, { recursive: true, force: true });
       await rm(stagingDir, { recursive: true, force: true });
+    }
+  });
+
+  test("filterRecommendationsAgainstLocalSources deduplicates local PDFs by DOI or full 25+ char title, fails open on corrupt PDFs, and matches dataset accessions only against local non-PDF filenames", async () => {
+    const projectDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-local-dedup-")));
+    try {
+      await createProjectFolder(projectDir, {
+        id: "proj-local-dedup",
+        title: "Local Recommendation Deduplication",
+        question: "Does heat stress rewire flux?",
+      });
+      const sourcesDir = path.join(projectDir, "sources");
+      await mkdir(path.join(sourcesDir, FETCHED_SOURCES_SUBDIR), { recursive: true });
+
+      // Write local PDF with DOI, full title, and cited GSE54321 accession on page 2 (must NOT filter GSE54321 table rec!).
+      const localPdfDoc = await PDFDocument.create();
+      localPdfDoc.setTitle("Metadata Only Title For Ribosome Profiling Across Thermal Stress");
+      const font = await localPdfDoc.embedFont(StandardFonts.Helvetica);
+      const p1 = localPdfDoc.addPage([612, 792]);
+      p1.drawText("Metabolic Flux Rewiring Under Heat Stress in Yeast", { x: 50, y: 740, size: 12, font });
+      p1.drawText("DOI: 10.1038/s41586-025-12345-6.", { x: 50, y: 720, size: 11, font });
+      const p2 = localPdfDoc.addPage([612, 792]);
+      p2.drawText("Sequencing dataset GSE54321 is cited in Methods.", { x: 50, y: 740, size: 11, font });
+      p2.drawText("References: Cited Paper On Page Two Should Never Be Filtered 10.1093/nar/gkz9999", {
+        x: 50,
+        y: 710,
+        size: 10,
+        font,
+      });
+      const localPdfBytes = Buffer.from(await localPdfDoc.save());
+
+      // Also write a 1-page commentary PDF with a References section on page 1 citing another DOI & title.
+      const commentPdfDoc = await PDFDocument.create();
+      const cp1 = commentPdfDoc.addPage([612, 792]);
+      cp1.drawText("Short Commentary on Thermal Adaptation", { x: 50, y: 740, size: 12, font });
+      cp1.drawText("References", { x: 50, y: 690, size: 11, font });
+      cp1.drawText("1. Cited Reference Paper Title Beyond Twenty Five Characters (10.1126/science.abc1234)", {
+        x: 50,
+        y: 670,
+        size: 10,
+        font,
+      });
+      const commentPdfBytes = Buffer.from(await commentPdfDoc.save());
+
+      await writeFile(path.join(sourcesDir, "local-paper.pdf"), localPdfBytes);
+      await writeFile(path.join(sourcesDir, "short-commentary.pdf"), commentPdfBytes);
+      await writeFile(path.join(sourcesDir, "corrupt-scan.pdf"), Buffer.from("NOT_A_VALID_PDF_BYTES"));
+      await writeFile(path.join(sourcesDir, "GSE99887_counts.csv"), "gene,val\nACT1,10\n", "utf8");
+      await writeFile(path.join(sourcesDir, FETCHED_SOURCES_SUBDIR, "fetched-paper.pdf"), localPdfBytes);
+
+      const sources: V2SourceInfo[] = [
+        { name: "local-paper.pdf", sizeBytes: localPdfBytes.byteLength, kind: "pdf", origin: "local" },
+        { name: "short-commentary.pdf", sizeBytes: commentPdfBytes.byteLength, kind: "pdf", origin: "local" },
+        { name: "corrupt-scan.pdf", sizeBytes: 21, kind: "pdf", origin: "local" },
+        { name: "GSE99887_counts.csv", sizeBytes: 17, kind: "csv", origin: "local" },
+        { name: "fetched/fetched-paper.pdf", sizeBytes: localPdfBytes.byteLength, kind: "pdf", origin: "fetched" },
+      ];
+
+      const now = "2026-12-21T00:00:00Z";
+      const recs: RecommendedSourceRecord[] = [
+        {
+          id: "rec-doi-field",
+          url: "https://example.org/paper-a",
+          kind: "paper",
+          title: "Short alias title",
+          doi: "https://doi.org/10.1038/S41586-025-12345-6",
+          reason: "Matches local PDF DOI field",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-doi-url",
+          url: "https://doi.org/10.1038/s41586-025-12345-6",
+          kind: "paper",
+          title: "Another short alias",
+          reason: "Matches local PDF DOI extracted from URL",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-full-title-text",
+          url: "https://example.org/mirror-no-doi",
+          kind: "paper",
+          title: "Metabolic Flux Rewiring Under Heat Stress in Yeast!",
+          reason: "Matches full 25+ char title on page 1",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-pdfinfo-title",
+          url: "https://example.org/pdfinfo-mirror",
+          kind: "paper",
+          title: "Metadata Only Title For Ribosome Profiling Across Thermal Stress",
+          reason: "Matches pdfinfo Title metadata",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-three-shared-words",
+          url: "https://example.org/unrelated-follow-up",
+          kind: "paper",
+          title: "Metabolic Flux Rewiring in Mammalian Cardiac Tissue During Hypoxia",
+          reason: "Shares 3+ words ('Metabolic', 'Flux', 'Rewiring') but is a different paper",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-dataset-in-pdf-only",
+          url: "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE54321",
+          kind: "table",
+          title: "GSE54321 raw RNA-seq counts",
+          reason: "Cited inside local PDF only — must NOT be filtered out",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-dataset-local-csv",
+          url: "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE99887",
+          kind: "table",
+          title: "GSE99887 expression table",
+          reason: "Already present as local GSE99887_counts.csv",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-dataset-prefix-nonmatch",
+          url: "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE9988",
+          kind: "table",
+          title: "GSE9988 distinct shorter accession",
+          reason: "Must not false-match GSE99887_counts.csv",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-cited-on-page-2",
+          url: "https://doi.org/10.1093/nar/gkz9999",
+          doi: "10.1093/nar/gkz9999",
+          kind: "paper",
+          title: "Cited Paper On Page Two Should Never Be Filtered",
+          reason: "Cited on page 2 only — must remain recommended",
+          discoveredAt: now,
+        },
+        {
+          id: "rec-cited-in-page1-refs",
+          url: "https://doi.org/10.1126/science.abc1234",
+          doi: "10.1126/science.abc1234",
+          kind: "paper",
+          title: "Cited Reference Paper Title Beyond Twenty Five Characters",
+          reason: "Cited inside References section of short commentary — must remain recommended",
+          discoveredAt: now,
+        },
+      ];
+
+      const filtered = await filterRecommendationsAgainstLocalSources(projectDir, sources, recs);
+      const keptIds = filtered.map((r) => r.id);
+      assert.deepEqual(keptIds, [
+        "rec-three-shared-words",
+        "rec-dataset-in-pdf-only",
+        "rec-dataset-prefix-nonmatch",
+        "rec-cited-on-page-2",
+        "rec-cited-in-page1-refs",
+      ]);
+
+      // Calling a second time exercises the in-memory LRU cache with identical results.
+      const filteredCached = await filterRecommendationsAgainstLocalSources(projectDir, sources, recs);
+      assert.deepEqual(
+        filteredCached.map((r) => r.id),
+        keptIds,
+      );
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
     }
   });
 });

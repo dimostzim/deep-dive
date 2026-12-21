@@ -66,6 +66,7 @@ export interface ProposeChangeInput {
   proposedCompetingGroupId?: string;
   proposedRefinedFrom?: string;
   proposedExplainsClaimId?: string;
+  proposedRelatedClaimIds?: string[];
   proposedMechanismColumn?: string;
   proposedNeedsData?: string;
   proposedRelevanceRole?: ClaimRelevanceRole;
@@ -219,11 +220,37 @@ export function proposeChange(
 
   const existingClaim = project.claims.find((c) => c.id === proposal.claimId);
 
+  let normalizedRelatedClaimIds: string[] | undefined;
   const validateCausalFields = (): void => {
     if (proposal.proposedExplainsClaimId !== undefined) {
       const explainedId = assertValidId(proposal.proposedExplainsClaimId, "proposal.proposedExplainsClaimId");
       if (explainedId === proposal.claimId) {
         throw new Error(`${proposal.kind} proposal proposedExplainsClaimId cannot equal claimId "${proposal.claimId}"`);
+      }
+    }
+    if (proposal.proposedRelatedClaimIds !== undefined) {
+      if (!Array.isArray(proposal.proposedRelatedClaimIds)) {
+        throw new Error(`${proposal.kind} proposal proposedRelatedClaimIds must be an array`);
+      }
+      const seen = new Set<string>();
+      const parsed: string[] = [];
+      for (let idx = 0; idx < proposal.proposedRelatedClaimIds.length; idx += 1) {
+        const relId = assertValidId(
+          proposal.proposedRelatedClaimIds[idx],
+          `proposal.proposedRelatedClaimIds[${idx}]`,
+        );
+        if (relId === proposal.claimId) {
+          throw new Error(
+            `${proposal.kind} proposal proposedRelatedClaimIds cannot equal claimId "${proposal.claimId}"`,
+          );
+        }
+        if (!seen.has(relId)) {
+          seen.add(relId);
+          parsed.push(relId);
+        }
+      }
+      if (parsed.length > 0) {
+        normalizedRelatedClaimIds = parsed;
       }
     }
     if (proposal.proposedMechanismColumn !== undefined) {
@@ -328,6 +355,7 @@ export function proposeChange(
         "proposedCompetingGroupId",
         "proposedRefinedFrom",
         "proposedExplainsClaimId",
+        "proposedRelatedClaimIds",
         "proposedMechanismColumn",
         "proposedNeedsData",
         "proposedRelevanceRole",
@@ -345,6 +373,7 @@ export function proposeChange(
         "proposedCompetingGroupId",
         "proposedRefinedFrom",
         "proposedExplainsClaimId",
+        "proposedRelatedClaimIds",
         "proposedMechanismColumn",
         "proposedNeedsData",
         "proposedRelevanceRole",
@@ -362,6 +391,7 @@ export function proposeChange(
         "proposedCompetingGroupId",
         "proposedRefinedFrom",
         "proposedExplainsClaimId",
+        "proposedRelatedClaimIds",
         "proposedMechanismColumn",
         "proposedNeedsData",
         "proposedRelevanceRole",
@@ -387,6 +417,9 @@ export function proposeChange(
     ...(proposal.proposedCompetingGroupId !== undefined ? { proposedCompetingGroupId: proposal.proposedCompetingGroupId } : {}),
     ...(proposal.proposedRefinedFrom !== undefined ? { proposedRefinedFrom: proposal.proposedRefinedFrom } : {}),
     ...(proposal.proposedExplainsClaimId !== undefined ? { proposedExplainsClaimId: proposal.proposedExplainsClaimId } : {}),
+    ...(normalizedRelatedClaimIds !== undefined && normalizedRelatedClaimIds.length > 0
+      ? { proposedRelatedClaimIds: normalizedRelatedClaimIds }
+      : {}),
     ...(proposal.proposedMechanismColumn !== undefined ? { proposedMechanismColumn: proposal.proposedMechanismColumn.trim() } : {}),
     ...(proposal.proposedNeedsData !== undefined ? { proposedNeedsData: proposal.proposedNeedsData.trim() } : {}),
     ...(proposal.proposedRelevanceRole !== undefined ? { proposedRelevanceRole: proposal.proposedRelevanceRole } : {}),
@@ -525,6 +558,15 @@ function applyAcceptedChange(
       ) {
         throw new TrackedChangeConflictError("The finding this hypothesis explains has not been accepted yet.");
       }
+      const acceptedRelatedClaimIds =
+        change.proposedRelatedClaimIds !== undefined
+          ? change.proposedRelatedClaimIds.filter(
+              (relId) =>
+                relId !== change.claimId &&
+                relId !== change.proposedExplainsClaimId &&
+                project.claims.some((c) => c.id === relId && c.retiredAt === undefined),
+            )
+          : undefined;
       const newClaim: Claim = {
         id: change.claimId,
         text: change.proposedText,
@@ -532,6 +574,9 @@ function applyAcceptedChange(
         ...(change.proposedCompetingGroupId !== undefined ? { competingGroupId: change.proposedCompetingGroupId } : {}),
         ...(change.proposedRefinedFrom !== undefined ? { refinedFrom: change.proposedRefinedFrom } : {}),
         ...(change.proposedExplainsClaimId !== undefined ? { explainsClaimId: change.proposedExplainsClaimId } : {}),
+        ...(acceptedRelatedClaimIds !== undefined && acceptedRelatedClaimIds.length > 0
+          ? { relatedClaimIds: acceptedRelatedClaimIds }
+          : {}),
         ...(change.proposedMechanismColumn !== undefined ? { mechanismColumn: change.proposedMechanismColumn } : {}),
         ...(change.proposedNeedsData !== undefined ? { needsData: change.proposedNeedsData } : {}),
         ...(change.proposedRelevanceRole !== undefined ? { relevanceRole: change.proposedRelevanceRole } : {}),
@@ -580,8 +625,19 @@ function applyAcceptedChange(
         mechanismColumn: currentMechanismColumn,
         needsDataClearedCheckIds: currentClearedCheckIds,
         needsDataClearedSnapshots: currentClearedSnapshots,
+        relatedClaimIds: currentRelatedClaimIds,
         ...baseClaim
       } = currentClaim;
+      const effectiveExplainsId = change.proposedExplainsClaimId ?? currentClaim.explainsClaimId;
+      const nextRelatedClaimIds =
+        change.proposedRelatedClaimIds !== undefined
+          ? change.proposedRelatedClaimIds.filter(
+              (relId) =>
+                relId !== currentClaim.id &&
+                relId !== effectiveExplainsId &&
+                project.claims.some((c) => c.id === relId && c.retiredAt === undefined),
+            )
+          : currentRelatedClaimIds;
       const clearingNeedsData = change.proposedNeedsData === "";
       const settingNeedsData = change.proposedNeedsData !== undefined && !clearingNeedsData;
       const nextMechanismColumn =
@@ -626,6 +682,9 @@ function applyAcceptedChange(
           : {}),
         ...(change.proposedExplainsClaimId !== undefined
           ? { explainsClaimId: change.proposedExplainsClaimId }
+          : {}),
+        ...(nextRelatedClaimIds !== undefined && nextRelatedClaimIds.length > 0
+          ? { relatedClaimIds: nextRelatedClaimIds }
           : {}),
         ...(nextMechanismColumn !== undefined ? { mechanismColumn: nextMechanismColumn } : {}),
         ...(nextNeedsData !== undefined ? { needsData: nextNeedsData } : {}),
@@ -913,6 +972,73 @@ function rejectChangeWithNote(
  *   remove-evidence, reclassify-evidence, and retiring non-contradicted claims, and blocking
  *   broken value references on rewords).
  */
+/**
+ * Topologically orders pending `add-claim` changes so any claim referenced by another
+ * pending change's `proposedExplainsClaimId`, `proposedRefinedFrom`, or
+ * `proposedRelatedClaimIds` is accepted first. Ties (and any residual cycle) preserve
+ * original array order.
+ */
+export function orderPendingAddChangesByDependency(addChanges: readonly TrackedChange[]): TrackedChange[] {
+  if (addChanges.length <= 1) return [...addChanges];
+  const indexByClaimId = new Map<string, number>();
+  for (let i = 0; i < addChanges.length; i += 1) {
+    const cid = addChanges[i]!.claimId;
+    if (!indexByClaimId.has(cid)) {
+      indexByClaimId.set(cid, i);
+    }
+  }
+  const inDegree = new Array<number>(addChanges.length).fill(0);
+  const dependents: number[][] = Array.from({ length: addChanges.length }, () => []);
+
+  for (let i = 0; i < addChanges.length; i += 1) {
+    const ch = addChanges[i]!;
+    const depIndices = new Set<number>();
+    const addDep = (refClaimId?: string): void => {
+      if (refClaimId === undefined || refClaimId === ch.claimId) return;
+      const depIdx = indexByClaimId.get(refClaimId);
+      if (depIdx !== undefined && depIdx !== i) {
+        depIndices.add(depIdx);
+      }
+    };
+    addDep(ch.proposedExplainsClaimId);
+    addDep(ch.proposedRefinedFrom);
+    if (ch.proposedRelatedClaimIds !== undefined) {
+      for (const relId of ch.proposedRelatedClaimIds) {
+        addDep(relId);
+      }
+    }
+    inDegree[i] = depIndices.size;
+    for (const depIdx of depIndices) {
+      dependents[depIdx]!.push(i);
+    }
+  }
+
+  const ready: number[] = [];
+  for (let i = 0; i < addChanges.length; i += 1) {
+    if (inDegree[i] === 0) ready.push(i);
+  }
+  const orderedIndices: number[] = [];
+  const emitted = new Set<number>();
+  while (ready.length > 0) {
+    ready.sort((a, b) => a - b);
+    const idx = ready.shift()!;
+    orderedIndices.push(idx);
+    emitted.add(idx);
+    for (const nextIdx of dependents[idx]!) {
+      inDegree[nextIdx] = (inDegree[nextIdx] ?? 1) - 1;
+      if (inDegree[nextIdx] === 0) {
+        ready.push(nextIdx);
+      }
+    }
+  }
+  for (let i = 0; i < addChanges.length; i += 1) {
+    if (!emitted.has(i)) {
+      orderedIndices.push(i);
+    }
+  }
+  return orderedIndices.map((idx) => addChanges[idx]!);
+}
+
 export function applyDirectRunPolicy(
   project: DraftProject,
   evaluated: EvaluatedProject,
@@ -928,23 +1054,19 @@ export function applyDirectRunPolicy(
   const rawCandidates = project.trackedChanges.filter(
     (change) => change.status === "pending" && (!options?.onlyChangeIds || options.onlyChangeIds.has(change.id)),
   );
-  // Process standalone add-claim changes BEFORE causal explanation add-claims so dependent hypotheses
-  // can resolve their parent finding (or cleanly auto-reject if the parent finding was rejected).
-  const standaloneAddIds: string[] = [];
-  const causalAddIds: string[] = [];
+  // Order pending add-claim changes topologically so parent/related findings are always
+  // accepted before hypotheses referencing them via explainsClaimId, refinedFrom, or relatedClaimIds.
+  const pendingAddChanges: TrackedChange[] = [];
   const otherChangeIds: string[] = [];
   for (const change of rawCandidates) {
     if (change.kind === "add-claim") {
-      if (change.proposedExplainsClaimId === undefined) {
-        standaloneAddIds.push(change.id);
-      } else {
-        causalAddIds.push(change.id);
-      }
+      pendingAddChanges.push(change);
     } else {
       otherChangeIds.push(change.id);
     }
   }
-  const candidateIds = [...standaloneAddIds, ...causalAddIds, ...otherChangeIds];
+  const orderedAddIds = orderPendingAddChangesByDependency(pendingAddChanges).map((c) => c.id);
+  const candidateIds = [...orderedAddIds, ...otherChangeIds];
 
   let currentProject = project;
   const acceptedChangeIds: string[] = [];

@@ -106,6 +106,7 @@ import {
 import {
   downloadAndStageFetchedSource,
   FETCHED_SOURCES_SUBDIR,
+  filterRecommendationsAgainstLocalSources,
   MAX_FETCH_PAPERS_PER_RUN,
   MAX_FETCH_SESSION_BYTES,
   MAX_FETCH_SOURCES_PER_PROJECT,
@@ -177,6 +178,7 @@ import type {
   ProjectQuestion,
   QuestionSuggestion,
   QuestionSuggestionKind,
+  RecommendedSourceRecord,
   TrackedChangeKind,
 } from "./types.ts";
 
@@ -300,6 +302,7 @@ export interface ProposedChangeEntry {
   proposedCompetingGroupId?: string;
   proposedRefinedFrom?: string;
   proposedExplainsClaimId?: string;
+  proposedRelatedClaimIds?: string[];
   proposedMechanismColumn?: string;
   proposedNeedsData?: string;
   proposedRelevanceRole?: ClaimRelevanceRole;
@@ -486,6 +489,8 @@ export interface StartAskRunOptions extends V2RunControlOptions {
   isHypothesis?: boolean;
   /** Active question ID when running in a multi-question project (defaults to Q1). */
   questionId?: string;
+  /** When true with claimId, runs ONLY the planner turn to populate editable plannedTests without executing checks. */
+  planOnly?: boolean;
   /** Permits Python data checks on papers-only projects when published-value comparison is explicitly requested. */
   allowPublishedValueDataChecks?: boolean;
   onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
@@ -506,6 +511,7 @@ export interface StartLiteratureRunOptions extends V2RunControlOptions {
 
 export interface StartReadNewSourcesRunOptions extends V2RunControlOptions {
   choice?: AgentProgramChoice;
+  questionId?: string;
   onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
 }
 
@@ -906,20 +912,71 @@ function buildOrchestratorPlanProtocolInstructions(
   stagingRelDir: string,
   taskPrompt: string,
   allowSingleWorker = false,
+  planOnly = false,
 ): string {
   return [
-    allowSingleWorker
-      ? "You are planning how to execute a scientific test or request as a Research Orchestrator."
-      : "You are planning the initial scientific intake wave as a Research Orchestrator.",
+    planOnly
+      ? "You are planning editable test steps for a hypothesis as a Research Orchestrator."
+      : allowSingleWorker
+        ? "You are planning how to execute a scientific test or request as a Research Orchestrator."
+        : "You are planning the initial scientific intake wave as a Research Orchestrator.",
     taskPrompt.trim(),
     "",
     "Workspace and staging rules (strictly enforced):",
     "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     "- Do NOT write Python scripts, do NOT execute analyses, and do NOT propose `checks` or `changes` (omit `checks` and `changes` or set them to `[]`).",
-    allowSingleWorker
-      ? `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with either \`{ "workstreams": [ ... ] }\` (as many distinct non-overlapping entries as warranted) OR \`{ "singleWorker": true }\`.`
-      : `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with \`workstreams\` (as many distinct non-overlapping entries as warranted).`,
+    planOnly
+      ? `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with \`{ "workstreams": [ ... ] }\` (1 or more distinct non-overlapping test steps).`
+      : allowSingleWorker
+        ? `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with either \`{ "workstreams": [ ... ] }\` (as many distinct non-overlapping entries as warranted) OR \`{ "singleWorker": true }\`.`
+        : `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with \`workstreams\` (as many distinct non-overlapping entries as warranted).`,
   ].join("\n");
+}
+
+function parsePlanOnlyWorkstreams(raw: unknown, hasTabularSources: boolean): V2WorkstreamSpec[] {
+  if (!isPlainObject(raw) || !Array.isArray(raw.workstreams)) return [];
+  const validRoles: ReadonlySet<string> = new Set<PlannedTestRole>(["primary", "control", "break-it"]);
+  const usedIds = new Set<string>();
+  const seenTitles = new Set<string>();
+  const valid: V2WorkstreamSpec[] = [];
+  for (let i = 0; i < raw.workstreams.length && valid.length < 10; i += 1) {
+    const entry = raw.workstreams[i];
+    if (!isPlainObject(entry)) continue;
+    const rawTitle = typeof entry.title === "string" ? entry.title.trim().replace(/\s+/g, " ") : "";
+    const rawGoal = typeof entry.goal === "string" ? entry.goal.trim().replace(/\s+/g, " ") : "";
+    if (rawTitle === "" || rawGoal === "") continue;
+    if (rawTitle.includes("{{") || rawGoal.includes("{{")) continue;
+    const title = rawTitle.slice(0, 80);
+    const titleKey = title.toLowerCase();
+    if (seenTitles.has(titleKey)) continue;
+    seenTitles.add(titleKey);
+    const goal = rawGoal.slice(0, 320);
+    const base =
+      typeof entry.id === "string"
+        ? entry.id.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40)
+        : "";
+    let id = base !== "" && isValidId(base) ? base : `plan-${i + 1}`;
+    if (usedIds.has(id)) {
+      for (let suffix = 2; suffix < 100; suffix += 1) {
+        const next = `${id.slice(0, 36)}-${suffix}`;
+        if (!usedIds.has(next) && isValidId(next)) {
+          id = next;
+          break;
+        }
+      }
+    }
+    usedIds.add(id);
+    const kind: V2WorkstreamSpec["kind"] = !hasTabularSources
+      ? "papers"
+      : entry.kind === "data" || entry.kind === "papers" || entry.kind === "mixed"
+        ? entry.kind
+        : "mixed";
+    const estimatedSpeed: V2WorkstreamSpec["estimatedSpeed"] = entry.estimatedSpeed === "fast" ? "fast" : "medium";
+    const role =
+      typeof entry.role === "string" && validRoles.has(entry.role) ? (entry.role as PlannedTestRole) : undefined;
+    valid.push({ id, title, goal, kind, estimatedSpeed, ...(role !== undefined ? { role } : {}) });
+  }
+  return valid;
 }
 
 function isProviderAuthOrQuotaError(message: string): boolean {
@@ -1275,7 +1332,7 @@ async function isCheckReferencedInClaimsOnDisk(projectDir: string, checkId: stri
 interface PlannedTestSnapshot {
   id: string;
   text: string;
-  role: PlannedTestRole;
+  role?: PlannedTestRole;
 }
 
 function didWorkerLandVerifiedCheckOnClaim(
@@ -1323,7 +1380,7 @@ async function removeCompletedPlannedTestIfUnchanged(
     if (!target.plannedTests || target.plannedTests.length === 0) return;
     const current = target.plannedTests.find((pt) => pt.id === snapshot.id);
     if (!current) return;
-    if (current.text.trim() !== snapshot.text.trim() || (current.role ?? "primary") !== snapshot.role) {
+    if (current.text.trim() !== snapshot.text.trim() || current.role !== snapshot.role) {
       return;
     }
     const remaining = target.plannedTests.filter((pt) => pt.id !== snapshot.id);
@@ -1405,7 +1462,7 @@ function buildWaveSynthesisProtocolInstructions(
     ? ', "crossLinks"?: [{ "claimId": "...", "questionId": "..." }], "updatedOtherAnswers"?: { "<questionId>": "..." }'
     : "";
   const refinedField = allowTargetReword ? ', "refinedTargetClaimText"?: "..."' : "";
-  const schemaLine = `\`{ "answerSummary": "...", "hypotheses": [...], "questionSuggestion"?: { "kind": "refine" | "new-question", "text": "...", "rationale": "..." }${crossFields}${refinedField} }\``;
+  const schemaLine = `\`{ "answerSummary": "...", "hypotheses": [{ "text": "...", "explainsClaimId"?: "...", "relatedClaimIds"?: ["..."], "competingGroupId"?: "...", "needsData"?: "...", "plannedTests"?: [...] }], "questionSuggestion"?: { "kind": "refine" | "new-question", "text": "...", "rationale": "..." }${crossFields}${refinedField} }\``;
   return [
     taskPrompt.trim(),
     "",
@@ -1471,13 +1528,15 @@ function remapValueRefsInString(text: string, checkIdMap: ReadonlyMap<string, st
 /**
  * Prevents parallel workers from colliding on check IDs or newly proposed add-claim IDs.
  * Mutates `reservedCheckIds` and `reservedClaimIds` synchronously after reading `proposal.json`
- * so concurrent sibling workers never claim the same IDs.
+ * so concurrent sibling workers never claim the same IDs. When `ownedIds` is provided,
+ * a second call after a repair turn skips IDs this worker already reserved to prevent double-renaming.
  */
 async function deduplicateWorkerStagedProposal(
   stagingDir: string,
   workstreamId: string,
   reservedCheckIds: Set<string>,
   reservedClaimIds: Set<string>,
+  ownedIds?: { checks: Set<string>; claims: Set<string> },
 ): Promise<void> {
   let proposalPath: string;
   try {
@@ -1495,12 +1554,20 @@ async function deduplicateWorkerStagedProposal(
 
   const checkIdMap = new Map<string, string>();
   const claimIdMap = new Map<string, string>();
+  const seenChecksInPass = new Set<string>();
+  const seenClaimsInPass = new Set<string>();
 
   if (Array.isArray(parsed.checks)) {
     for (const rawCheck of parsed.checks) {
       if (!isPlainObject(rawCheck) || typeof rawCheck.id !== "string" || rawCheck.id.trim() === "") continue;
       const origId = rawCheck.id.trim();
+      if (ownedIds?.checks.has(origId) && !seenChecksInPass.has(origId)) {
+        seenChecksInPass.add(origId);
+        continue;
+      }
       const nextId = allocateUniqueRemappedId(origId, workstreamId, reservedCheckIds);
+      ownedIds?.checks.add(nextId);
+      seenChecksInPass.add(nextId);
       if (nextId !== origId) {
         checkIdMap.set(origId, nextId);
       }
@@ -1518,7 +1585,13 @@ async function deduplicateWorkerStagedProposal(
         continue;
       }
       const origClaimId = rawChange.claimId.trim();
+      if (ownedIds?.claims.has(origClaimId) && !seenClaimsInPass.has(origClaimId)) {
+        seenClaimsInPass.add(origClaimId);
+        continue;
+      }
       const nextClaimId = allocateUniqueRemappedId(origClaimId, workstreamId, reservedClaimIds);
+      ownedIds?.claims.add(nextClaimId);
+      seenClaimsInPass.add(nextClaimId);
       if (nextClaimId !== origClaimId) {
         claimIdMap.set(origClaimId, nextClaimId);
       }
@@ -1564,6 +1637,11 @@ async function deduplicateWorkerStagedProposal(
         const remapped = claimIdMap.get(rawChange.proposedExplainsClaimId.trim());
         if (remapped !== undefined) rawChange.proposedExplainsClaimId = remapped;
       }
+      if (Array.isArray(rawChange.proposedRelatedClaimIds)) {
+        rawChange.proposedRelatedClaimIds = rawChange.proposedRelatedClaimIds.map((cid) =>
+          typeof cid === "string" ? (claimIdMap.get(cid.trim()) ?? cid) : cid,
+        );
+      }
       if (typeof rawChange.proposedRefinedFrom === "string") {
         const remapped = claimIdMap.get(rawChange.proposedRefinedFrom.trim());
         if (remapped !== undefined) rawChange.proposedRefinedFrom = remapped;
@@ -1607,7 +1685,7 @@ async function deduplicateWorkerStagedProposal(
 async function prepareTargetModeWorkerProposal(
   stagingDir: string,
   targetClaimId: string,
-  plannedRole: PlannedTestRole = "primary",
+  plannedRole?: PlannedTestRole,
   allowedExistingClaimIds?: ReadonlySet<string>,
 ): Promise<{ reportedNeedsData?: string }> {
   let proposalPath: string;
@@ -1746,11 +1824,16 @@ async function prepareTargetModeWorkerProposal(
 
       const linksTarget = existingIds.has(targetClaimId);
       const linksKeptSide = Array.from(existingIds).some((cid) => keptSideClaimIds.has(cid));
+      const isPlannedTestRole = (val: unknown): val is PlannedTestRole =>
+        val === "primary" || val === "control" || val === "break-it";
 
       if (linksTarget) {
-        // Always enforce `plannedRole` on the link to `targetClaimId` (never let a planned
-        // `control` or `break-it` test slip through as `primary` even if the worker emitted a link).
-        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : plannedRole;
+        // When `plannedRole` is explicitly assigned (planner-generated test), enforce it on the
+        // link to `targetClaimId`. When `plannedRole` is undefined (user-added untagged test),
+        // preserve the worker's chosen evidence role ("primary" | "control" | "break-it").
+        const resolvedRole: PlannedTestRole =
+          plannedRole ?? (isPlannedTestRole(rawCheck.role) ? rawCheck.role : "primary");
+        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : resolvedRole;
         const nextLinks: Array<Record<string, unknown>> = [];
         let linksChanged = false;
         let sawTargetLink = false;
@@ -1760,8 +1843,10 @@ async function prepareTargetModeWorkerProposal(
             if (!isPlainObject(link)) continue;
             if (typeof link.claimId === "string" && link.claimId.trim() === targetClaimId) {
               sawTargetLink = true;
-              if (link.role !== plannedRole) {
-                nextLinks.push({ ...link, claimId: targetClaimId, role: plannedRole });
+              const effectiveLinkRole: PlannedTestRole =
+                plannedRole ?? (isPlannedTestRole(link.role) ? link.role : resolvedRole);
+              if (link.role !== effectiveLinkRole) {
+                nextLinks.push({ ...link, claimId: targetClaimId, role: effectiveLinkRole });
                 linksChanged = true;
               } else {
                 nextLinks.push(link);
@@ -1778,7 +1863,7 @@ async function prepareTargetModeWorkerProposal(
             if (trimmedCid === targetClaimId) {
               if (!sawTargetLink) {
                 sawTargetLink = true;
-                nextLinks.push({ claimId: targetClaimId, role: plannedRole });
+                nextLinks.push({ claimId: targetClaimId, role: resolvedRole });
                 linksChanged = true;
               }
             } else if (!nextLinks.some((l) => typeof l.claimId === "string" && l.claimId.trim() === trimmedCid)) {
@@ -1793,13 +1878,15 @@ async function prepareTargetModeWorkerProposal(
           rawCheck.targetLinks = nextLinks;
           modified = true;
         }
-        if (rawCheck.role !== plannedRole) {
+        if (plannedRole !== undefined && rawCheck.role !== plannedRole) {
           rawCheck.role = plannedRole;
           modified = true;
         }
       } else if (!linksKeptSide) {
+        const resolvedRole: PlannedTestRole =
+          plannedRole ?? (isPlannedTestRole(rawCheck.role) ? rawCheck.role : "primary");
         const nextLinks: Array<Record<string, unknown>> = [];
-        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : plannedRole;
+        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : resolvedRole;
         if (Array.isArray(rawCheck.targetLinks)) {
           for (const link of rawCheck.targetLinks) {
             if (isPlainObject(link)) nextLinks.push(link);
@@ -1811,10 +1898,10 @@ async function prepareTargetModeWorkerProposal(
             }
           }
         }
-        nextLinks.push({ claimId: targetClaimId, role: plannedRole });
+        nextLinks.push({ claimId: targetClaimId, role: resolvedRole });
         delete rawCheck.targetClaimIds;
         rawCheck.targetLinks = nextLinks;
-        if (rawCheck.role !== plannedRole) {
+        if (plannedRole !== undefined && rawCheck.role !== plannedRole) {
           rawCheck.role = plannedRole;
         }
         modified = true;
@@ -3280,6 +3367,9 @@ function buildProposeChangeInput(
     ...(entry.proposedExplainsClaimId !== undefined
       ? { proposedExplainsClaimId: entry.proposedExplainsClaimId }
       : {}),
+    ...(entry.proposedRelatedClaimIds !== undefined && entry.proposedRelatedClaimIds.length > 0
+      ? { proposedRelatedClaimIds: entry.proposedRelatedClaimIds }
+      : {}),
     ...(entry.proposedMechanismColumn !== undefined
       ? { proposedMechanismColumn: entry.proposedMechanismColumn }
       : {}),
@@ -3811,7 +3901,10 @@ async function validateProposalDocument(
       if (kind !== "add-claim" && allowedExistingClaimIds !== undefined && !allowedExistingClaimIds.has(claimId)) {
         throw new Error(`proposal.changes[${i}] targets existing claim "${claimId}" outside active question scope`);
       }
-      const reason = assertNonEmptyString(raw.reason, `proposal.changes[${i}].reason`);
+      const reason =
+        kind === "add-claim" && (typeof raw.reason !== "string" || raw.reason.trim().length === 0)
+          ? "Proposed from verified check evidence."
+          : assertNonEmptyString(raw.reason, `proposal.changes[${i}].reason`);
       const id = raw.id !== undefined ? assertValidId(raw.id, `proposal.changes[${i}].id`) : undefined;
       if (id !== undefined && seenChangeIds.has(id)) {
         throw new Error(`Tracked change ID "${id}" already exists`);
@@ -3888,6 +3981,44 @@ async function validateProposalDocument(
         raw.proposedExplainsClaimId !== undefined
           ? assertValidId(raw.proposedExplainsClaimId, `proposal.changes[${i}].proposedExplainsClaimId`)
           : undefined;
+      let proposedRelatedClaimIds: string[] | undefined;
+      if (raw.proposedRelatedClaimIds !== undefined) {
+        if (kind !== "add-claim" && kind !== "reword-claim") {
+          throw new Error(
+            `proposal.changes[${i}].proposedRelatedClaimIds is only allowed on add-claim or reword-claim`,
+          );
+        }
+        if (!Array.isArray(raw.proposedRelatedClaimIds)) {
+          throw new Error(`proposal.changes[${i}].proposedRelatedClaimIds must be an array`);
+        }
+        const seenRelated = new Set<string>();
+        const parsedRelated: string[] = [];
+        for (let relIdx = 0; relIdx < raw.proposedRelatedClaimIds.length; relIdx += 1) {
+          const relId = assertValidId(
+            raw.proposedRelatedClaimIds[relIdx],
+            `proposal.changes[${i}].proposedRelatedClaimIds[${relIdx}]`,
+          );
+          if (relId === claimId) {
+            throw new Error(`proposal.changes[${i}].proposedRelatedClaimIds cannot reference itself ("${claimId}")`);
+          }
+          if (
+            allowedExistingClaimIds !== undefined &&
+            existingClaimsById.has(relId) &&
+            !allowedExistingClaimIds.has(relId)
+          ) {
+            throw new Error(
+              `proposal.changes[${i}] references relatedClaimId "${relId}" outside active question scope`,
+            );
+          }
+          if (!seenRelated.has(relId)) {
+            seenRelated.add(relId);
+            parsedRelated.push(relId);
+          }
+        }
+        if (parsedRelated.length > 0) {
+          proposedRelatedClaimIds = parsedRelated;
+        }
+      }
       const proposedMechanismColumn =
         raw.proposedMechanismColumn !== undefined
           ? assertNonEmptyString(raw.proposedMechanismColumn, `proposal.changes[${i}].proposedMechanismColumn`)
@@ -3958,6 +4089,7 @@ async function validateProposalDocument(
         ...(proposedCompetingGroupId !== undefined ? { proposedCompetingGroupId } : {}),
         ...(proposedRefinedFrom !== undefined ? { proposedRefinedFrom } : {}),
         ...(proposedExplainsClaimId !== undefined ? { proposedExplainsClaimId } : {}),
+        ...(proposedRelatedClaimIds !== undefined ? { proposedRelatedClaimIds } : {}),
         ...(proposedMechanismColumn !== undefined ? { proposedMechanismColumn } : {}),
         ...(proposedNeedsData !== undefined ? { proposedNeedsData } : {}),
         ...(proposedRelevanceRole !== undefined ? { proposedRelevanceRole } : {}),
@@ -4169,11 +4301,25 @@ async function validateProposalDocument(
       return merged;
     };
 
-    // 3. Enforce causal rival validation rules 1-8 on add-claim and reword-claim entries.
+    // 3. Enforce causal rival validation rules 1-8 and relatedClaimIds existence on add-claim and reword-claim entries.
     for (const ch of [...validChanges]) {
       if (ch.kind !== "add-claim" && ch.kind !== "reword-claim") continue;
       const meta = effectiveMetaByClaimId.get(ch.claimId);
       if (!meta) continue;
+
+      if (ch.proposedRelatedClaimIds !== undefined && ch.proposedRelatedClaimIds.length > 0) {
+        const missingOrRetiredRel = ch.proposedRelatedClaimIds.find((relId) => {
+          const relMeta = effectiveMetaByClaimId.get(relId);
+          return relMeta === undefined || relMeta.retired;
+        });
+        if (missingOrRetiredRel !== undefined) {
+          dropChange(
+            ch,
+            `Claim "${ch.claimId}" references non-existent or retired relatedClaimId "${missingOrRetiredRel}"`,
+          );
+          continue;
+        }
+      }
 
       if (meta.explainsClaimId === undefined) {
         if (ch.proposedMechanismColumn !== undefined) {
@@ -5350,6 +5496,14 @@ export async function ingestAgentProposal(
         });
         return false;
       }
+      if (entry.proposedRelatedClaimIds !== undefined) {
+        const filteredRelated = entry.proposedRelatedClaimIds.filter((id) => !excludedAddClaimIds.has(id));
+        if (filteredRelated.length > 0) {
+          entry.proposedRelatedClaimIds = filteredRelated;
+        } else {
+          delete entry.proposedRelatedClaimIds;
+        }
+      }
       return true;
     });
   }
@@ -6093,7 +6247,6 @@ async function snapshotTurn1ValidArtifacts(
  * cannot plant symlinks to write outside `stagingDir`.
  */
 async function restoreTurn1Snapshot(stagingDir: string, snapshot: Turn1ArtifactSnapshot): Promise<void> {
-  if (snapshot.proposalText === undefined) return;
   const stagingInfo = await lstat(stagingDir).catch(() => undefined);
   if (!stagingInfo || stagingInfo.isSymbolicLink() || !stagingInfo.isDirectory()) {
     throw new Error("Staging directory was tampered with during repair");
@@ -6102,8 +6255,9 @@ async function restoreTurn1Snapshot(stagingDir: string, snapshot: Turn1ArtifactS
   const scriptsPath = path.join(stagingDir, SCRIPTS_SUBDIR);
   await rm(proposalPath, { recursive: true, force: true });
   await rm(scriptsPath, { recursive: true, force: true });
-  await writeFile(proposalPath, snapshot.proposalText, { encoding: "utf8", flag: "wx" });
   await mkdir(scriptsPath, { recursive: false });
+  if (snapshot.proposalText === undefined) return;
+  await writeFile(proposalPath, snapshot.proposalText, { encoding: "utf8", flag: "wx" });
   for (const [subRel, bytes] of snapshot.scripts) {
     const targetPath = path.join(scriptsPath, subRel);
     const parentDir = path.dirname(targetPath);
@@ -6873,6 +7027,7 @@ export class V2AgentRunner extends EventEmitter {
       id: runId,
       kind: "orchestrate",
       label: "Investigating in parallel",
+      questionId: qCtx.activeQuestionId,
       agentProgram: choice.agentProgram,
       model: choice.model,
       startedAt: new Date().toISOString(),
@@ -7331,64 +7486,67 @@ export class V2AgentRunner extends EventEmitter {
                 requireFigure: workerRequireFigure,
               },
             );
-            const workerRequest: RunRequest = {
-              boardFolder: workerWs.workDir,
-              instruction: workerInstruction,
-              model: choice.model,
-              ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
-              runLogFile: workerWs.runLogFile,
-              packageCacheFolder: this.packageCacheFolder,
-              pythonsFolder: this.pythonsFolder,
-              uvPath: this.uvPath,
-              ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-              extraWritableFolders: [workerWs.stagingDir],
-              webAccess: false,
-            };
 
             let lastProgressEmitAt = 0;
-            const workerRun = program.startRun(workerRequest, (message: string) => {
-              const cleaned = cleanWorkerProgress(message);
-              if (cleaned.length === 0) return;
-              const current = workerItems[idx];
-              if (!current || current.status !== "running") return;
-              current.progress = cleaned;
-              const nowMs = Date.now();
-              if (nowMs - lastProgressEmitAt >= 250) {
-                lastProgressEmitAt = nowMs;
-                this.emit("changed", projectId);
-              }
+            const workerTurnResult = await this.runWorkerWithPreflightRepair({
+              projectId,
+              projectDir,
+              workDir: workerWs.workDir,
+              stagingDir: workerWs.stagingDir,
+              stagingRelDir: workerWs.stagingRelDir,
+              runLogFile: workerWs.runLogFile,
+              instruction: workerInstruction,
+              program,
+              choice,
+              runKind: report.kind,
+              isStopped: () => tracked.stopped,
+              signal: waveAbortController.signal,
+              ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+              liveAgentRuns,
+              onProgress: (cleaned) => {
+                const current = workerItems[idx];
+                if (!current || current.status !== "running") return;
+                current.progress = cleaned;
+                const nowMs = Date.now();
+                if (nowMs - lastProgressEmitAt >= 250) {
+                  lastProgressEmitAt = nowMs;
+                  this.emit("changed", projectId);
+                }
+              },
+              onRepairStart: () => {
+                const current = workerItems[idx];
+                if (current && current.status === "running") {
+                  current.progress = "Repairing proposal…";
+                  this.emit("changed", projectId);
+                }
+              },
+              preflightOptions: {
+                ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+                ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+              },
+              dedup: {
+                workstreamId: ws.id,
+                reservedCheckIds,
+                reservedClaimIds,
+              },
             });
-            liveAgentRuns.add(workerRun);
 
-            let workerError: string | undefined;
-            let workerCutShort = false;
-            try {
-              await workerRun.done;
-            } catch (err) {
-              if (err instanceof RunCutShort) {
-                workerCutShort = true;
-                workerError = err.message;
-              } else {
-                workerError = err instanceof Error ? err.message : String(err);
-              }
-            } finally {
-              liveAgentRuns.delete(workerRun);
-            }
-
-            if (tracked.stopped || waveAbortController.signal.aborted) {
+            if (workerTurnResult.stopped) {
               workerItems[idx] = { id: ws.id, title: ws.title, status: "stopped" };
               this.emit("changed", projectId);
               return { stopped: true, executedCheckCount: 0 };
             }
 
-            if (workerError !== undefined && !workerCutShort) {
-              workerItems[idx] = { id: ws.id, title: ws.title, status: "failed", error: workerError };
+            if (workerTurnResult.fatalTurn1Error !== undefined) {
+              workerItems[idx] = {
+                id: ws.id,
+                title: ws.title,
+                status: "failed",
+                error: workerTurnResult.fatalTurn1Error,
+              };
               this.emit("changed", projectId);
-              return { error: workerError, executedCheckCount: 0 };
+              return { error: workerTurnResult.fatalTurn1Error, executedCheckCount: 0 };
             }
-
-            // Remap any colliding check/claim IDs synchronously before ingestion.
-            await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
 
             const currentItem = workerItems[idx];
             if (currentItem && currentItem.status === "running") {
@@ -7996,6 +8154,7 @@ export class V2AgentRunner extends EventEmitter {
       interface SynthHypothesis {
         text: string;
         explainsClaimId?: string;
+        relatedClaimIds?: string[];
         competingGroupId?: string;
         needsData?: string;
         plannedTests?: PlannedTest[];
@@ -8015,6 +8174,21 @@ export class V2AgentRunner extends EventEmitter {
 
           const rawExplains =
             typeof rawHyp.explainsClaimId === "string" ? rawHyp.explainsClaimId.trim() : undefined;
+          let relatedClaimIds: string[] | undefined;
+          if (Array.isArray(rawHyp.relatedClaimIds)) {
+            const seenRelated = new Set<string>();
+            const parsedRelated: string[] = [];
+            for (const rawRel of rawHyp.relatedClaimIds) {
+              if (typeof rawRel !== "string") continue;
+              const trimmedRel = rawRel.trim();
+              if (!isValidId(trimmedRel) || seenRelated.has(trimmedRel)) continue;
+              seenRelated.add(trimmedRel);
+              parsedRelated.push(trimmedRel);
+            }
+            if (parsedRelated.length > 0) {
+              relatedClaimIds = parsedRelated;
+            }
+          }
           const rawGroup =
             typeof rawHyp.competingGroupId === "string" ? rawHyp.competingGroupId.trim() : undefined;
           const rawNeeds =
@@ -8043,6 +8217,7 @@ export class V2AgentRunner extends EventEmitter {
           validHypotheses.push({
             text,
             ...(rawExplains !== undefined && isValidId(rawExplains) ? { explainsClaimId: rawExplains } : {}),
+            ...(relatedClaimIds !== undefined && relatedClaimIds.length > 0 ? { relatedClaimIds } : {}),
             ...(rawGroup !== undefined && isValidId(rawGroup) ? { competingGroupId: rawGroup } : {}),
             ...(validNeeds !== undefined ? { needsData: validNeeds } : {}),
             ...(plannedTests !== undefined && plannedTests.length > 0 ? { plannedTests } : {}),
@@ -8292,6 +8467,10 @@ export class V2AgentRunner extends EventEmitter {
                 hyp.explainsClaimId !== undefined && liveClaimIds.has(hyp.explainsClaimId)
                   ? hyp.explainsClaimId
                   : undefined;
+              const validRelatedIds =
+                hyp.relatedClaimIds !== undefined
+                  ? hyp.relatedClaimIds.filter((id) => id !== hypClaimId && liveClaimIds.has(id))
+                  : [];
 
               nextClaims.push({
                 id: hypClaimId,
@@ -8304,6 +8483,7 @@ export class V2AgentRunner extends EventEmitter {
                 relevanceRole: "alternative",
                 reviewState: "unreviewed",
                 ...(validExplainsId !== undefined ? { explainsClaimId: validExplainsId } : {}),
+                ...(validRelatedIds.length > 0 ? { relatedClaimIds: validRelatedIds } : {}),
                 ...(hyp.competingGroupId !== undefined ? { competingGroupId: hyp.competingGroupId } : {}),
                 ...(hyp.needsData !== undefined ? { needsData: hyp.needsData } : {}),
                 authoredBy: synthAuthor,
@@ -8318,6 +8498,7 @@ export class V2AgentRunner extends EventEmitter {
                 proposedEvidence: [],
                 proposedRelevanceRole: "alternative",
                 ...(validExplainsId !== undefined ? { proposedExplainsClaimId: validExplainsId } : {}),
+                ...(validRelatedIds.length > 0 ? { proposedRelatedClaimIds: validRelatedIds } : {}),
                 ...(hyp.competingGroupId !== undefined ? { proposedCompetingGroupId: hyp.competingGroupId } : {}),
                 ...(hyp.needsData !== undefined ? { proposedNeedsData: hyp.needsData } : {}),
                 reason: "Synthesized overarching hypothesis from completed parallel wave.",
@@ -8436,7 +8617,7 @@ export class V2AgentRunner extends EventEmitter {
       inspectSourcesQuick(projectDir),
       profileProjectCsvSources(projectDir),
     ]);
-    if (sources.length === 0) {
+    if (sources.length === 0 && options.planOnly !== true) {
       return this.startAskRun(projectId, projectDir, trimmedPrompt, options);
     }
 
@@ -8454,6 +8635,10 @@ export class V2AgentRunner extends EventEmitter {
         throw new Error(`Cannot target retired claim "${safeClaimId}"`);
       }
       targetClaim = found;
+    }
+    const isPlanOnly = options.planOnly === true;
+    if (isPlanOnly && targetClaim === undefined) {
+      throw new Error("planOnly requires a target claimId");
     }
 
     const { qCtx, effectiveRequestedQuestionId, allowedExistingClaimIds } = resolveTargetClaimQuestionScope(
@@ -8501,17 +8686,17 @@ export class V2AgentRunner extends EventEmitter {
 
     const existingPlannedTests = targetClaim?.claim.plannedTests ?? [];
     const directPlannedWorkstreams: TargetedWorkstream[] | undefined =
-      targetClaim !== undefined && existingPlannedTests.length > 0
+      !isPlanOnly && targetClaim !== undefined && existingPlannedTests.length > 0
         ? existingPlannedTests.map((pt, idx) => {
-            const role: PlannedTestRole = pt.role ?? "primary";
+            const role: PlannedTestRole | undefined = pt.role;
             return {
               id: isValidId(pt.id) ? pt.id : `plan-${idx + 1}`,
               title: pt.text.slice(0, 80),
               goal: pt.text,
               kind: hasLocalDataSources ? ("mixed" as const) : ("papers" as const),
               estimatedSpeed: idx === 0 ? ("fast" as const) : ("medium" as const),
-              role,
-              plannedTestSnapshot: { id: pt.id, text: pt.text, role },
+              ...(role !== undefined ? { role } : {}),
+              plannedTestSnapshot: { id: pt.id, text: pt.text, ...(role !== undefined ? { role } : {}) },
             };
           })
         : undefined;
@@ -8519,18 +8704,21 @@ export class V2AgentRunner extends EventEmitter {
     const report: V2ActiveRunReport = {
       id: runId,
       kind: "orchestrate",
-      label:
-        directPlannedWorkstreams !== undefined
+      label: isPlanOnly
+        ? "Planning tests"
+        : directPlannedWorkstreams !== undefined
           ? "Testing in parallel"
           : targetClaim !== undefined
             ? "Testing hypothesis"
             : trimmedPrompt.slice(0, 80),
       ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
+      questionId: qCtx.activeQuestionId,
       agentProgram: choice.agentProgram,
       model: choice.model,
       startedAt: new Date().toISOString(),
-      progress:
-        directPlannedWorkstreams !== undefined
+      progress: isPlanOnly
+        ? "Planning tests…"
+        : directPlannedWorkstreams !== undefined
           ? `Running ${directPlannedWorkstreams.length} planned test(s)…`
           : "Planning analysis…",
       workers:
@@ -8565,11 +8753,13 @@ export class V2AgentRunner extends EventEmitter {
             : {}),
           ...(targetClaim !== undefined ? { targetClaim } : {}),
           ...(options.isHypothesis === true ? { isHypothesis: true } : {}),
+          ...(isPlanOnly ? { planOnly: true } : {}),
         });
         const plannerInstruction = buildOrchestratorPlanProtocolInstructions(
           plannerWs.stagingRelDir,
           planPrompt,
-          true,
+          !isPlanOnly,
+          isPlanOnly,
         );
         plannerAgentRun = program.startRun(
           {
@@ -8686,37 +8876,48 @@ export class V2AgentRunner extends EventEmitter {
       }
       report.progress = targetClaim !== undefined ? "Running test on your files…" : "Running analysis…";
       this.emit("changed", projectId);
-      const singleRun = program.startRun(
-        {
-          boardFolder: ws.workDir,
-          instruction: buildStagingProtocolInstructions(ws.stagingRelDir, singlePrompt, undefined, {
-            ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-            requireFigure: requireFigureForRun,
-          }),
-          model: choice.model,
-          ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
-          runLogFile: ws.runLogFile,
-          packageCacheFolder: this.packageCacheFolder,
-          pythonsFolder: this.pythonsFolder,
-          uvPath: this.uvPath,
-          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-          extraWritableFolders: [ws.stagingDir],
-          webAccess: false,
-        },
-        (message: string) => {
-          const cleaned = cleanWorkerProgress(message);
-          if (cleaned.length === 0) return;
+      const singleInstruction = buildStagingProtocolInstructions(ws.stagingRelDir, singlePrompt, undefined, {
+        ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+        requireFigure: requireFigureForRun,
+      });
+      const singleTurnResult = await this.runWorkerWithPreflightRepair({
+        projectId,
+        projectDir,
+        workDir: ws.workDir,
+        stagingDir: ws.stagingDir,
+        stagingRelDir: ws.stagingRelDir,
+        runLogFile: ws.runLogFile,
+        instruction: singleInstruction,
+        program,
+        choice,
+        runKind: report.kind,
+        isStopped: () => tracked.stopped,
+        signal: waveAbortController.signal,
+        ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+        liveAgentRuns,
+        onProgress: (cleaned) => {
           report.progress = cleaned;
           this.emit("changed", projectId);
         },
-      );
-      liveAgentRuns.add(singleRun);
-      try {
-        await singleRun.done;
-      } finally {
-        liveAgentRuns.delete(singleRun);
-      }
-      if (tracked.stopped || waveAbortController.signal.aborted) {
+        onRepairStart: () => {
+          report.progress = "Repairing proposal…";
+          this.emit("changed", projectId);
+        },
+        preflightOptions: {
+          ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+          ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+          ...(options.allowPublishedValueDataChecks !== undefined
+            ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
+            : {}),
+        },
+        ...(targetClaim !== undefined
+          ? {
+              prepareProposal: () =>
+                prepareTargetModeWorkerProposal(ws.stagingDir, targetClaim.claim.id, "primary", allowedExistingClaimIds),
+            }
+          : {}),
+      });
+      if (singleTurnResult.stopped) {
         return {
           runId,
           kind: "orchestrate",
@@ -8727,14 +8928,21 @@ export class V2AgentRunner extends EventEmitter {
           executedCheckCount: 0,
         };
       }
+      if (singleTurnResult.fatalTurn1Error !== undefined) {
+        return {
+          runId,
+          kind: "orchestrate",
+          ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped: false,
+          executedCheckCount: 0,
+          error: singleTurnResult.fatalTurn1Error,
+        };
+      }
       const targetPrep =
-        targetClaim !== undefined
-          ? await prepareTargetModeWorkerProposal(
-              ws.stagingDir,
-              targetClaim.claim.id,
-              "primary",
-              allowedExistingClaimIds,
-            )
+        singleTurnResult.reportedNeedsData !== undefined
+          ? { reportedNeedsData: singleTurnResult.reportedNeedsData }
           : {};
       const ingestion = await ingestAgentProposal(projectDir, runId, author, {
         stagingDir: ws.stagingDir,
@@ -8820,67 +9028,90 @@ export class V2AgentRunner extends EventEmitter {
         }
 
         const planResult = parseOrchestratorPlan(rawPlan, { hasTabularSources: hasLocalDataSources });
-        const isDirectProposalObject =
-          isPlainObject(rawPlan) &&
-          !Array.isArray(rawPlan.workstreams) &&
-          rawPlan.singleWorker !== true &&
-          (Array.isArray(rawPlan.checks) || Array.isArray(rawPlan.changes));
+        const planOnlyWorkstreams =
+          isPlanOnly
+            ? planResult.kind === "plan"
+              ? planResult.workstreams
+              : parsePlanOnlyWorkstreams(rawPlan, hasLocalDataSources)
+            : [];
 
-        // Direct proposal (including single-turn agents or no-op `{ checks: [], changes: [] }` responses).
-        if ((planResult.kind === "direct-proposal" || isDirectProposalObject) && plannerWs !== undefined) {
-          const directTargetPrep =
-            targetClaim !== undefined
-              ? await prepareTargetModeWorkerProposal(
-                  plannerWs.stagingDir,
-                  targetClaim.claim.id,
-                  "primary",
-                  allowedExistingClaimIds,
-                )
-              : {};
-          const ingestion = await ingestAgentProposal(projectDir, runId, author, {
-            stagingDir: plannerWs.stagingDir,
-            pythonsFolder: this.pythonsFolder,
-            uvPath: this.uvPath,
-            sandboxMode: this.sandboxMode,
-            requireFigure: requireFigureForRun,
-            ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
-            ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
-            ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-            signal: waveAbortController.signal,
-            ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
-            ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
-            ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
-            ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
-            expectedQuestion: questionAtLaunch,
-            questionId: qCtx.activeQuestionId,
-          });
-          if (targetClaim !== undefined && directTargetPrep.reportedNeedsData !== undefined) {
-            await persistTargetNeedsDataIfUnverified(
-              projectDir,
-              targetClaim.claim.id,
-              directTargetPrep.reportedNeedsData,
-              ingestion,
-            );
+        if (isPlanOnly) {
+          if (planOnlyWorkstreams.length === 0 || targetClaim === undefined) {
+            return {
+              runId,
+              kind: "orchestrate",
+              ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
+              agentProgram: choice.agentProgram,
+              model: choice.model,
+              stopped: false,
+              executedCheckCount: 0,
+              ...(plannerErr !== undefined ? { error: plannerErr } : {}),
+            };
           }
-          await options.onWorkerIngested?.(ingestion);
-          this.emit("changed", projectId);
-          return {
-            runId,
-            kind: "orchestrate",
-            ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
-            agentProgram: choice.agentProgram,
-            model: choice.model,
-            stopped: false,
-            ingestion,
-            executedCheckCount: ingestion.executedCheckCount,
-          };
-        }
+          workstreams = planOnlyWorkstreams.map((ws) => ({ ...ws }));
+        } else {
+          const isDirectProposalObject =
+            isPlainObject(rawPlan) &&
+            !Array.isArray(rawPlan.workstreams) &&
+            rawPlan.singleWorker !== true &&
+            (Array.isArray(rawPlan.checks) || Array.isArray(rawPlan.changes));
 
-        if (planResult.kind !== "plan") {
-          return runSingleWorker();
-        }
+          // Direct proposal (including single-turn agents or no-op `{ checks: [], changes: [] }` responses).
+          if ((planResult.kind === "direct-proposal" || isDirectProposalObject) && plannerWs !== undefined) {
+            const directTargetPrep =
+              targetClaim !== undefined
+                ? await prepareTargetModeWorkerProposal(
+                    plannerWs.stagingDir,
+                    targetClaim.claim.id,
+                    "primary",
+                    allowedExistingClaimIds,
+                  )
+                : {};
+            const ingestion = await ingestAgentProposal(projectDir, runId, author, {
+              stagingDir: plannerWs.stagingDir,
+              pythonsFolder: this.pythonsFolder,
+              uvPath: this.uvPath,
+              sandboxMode: this.sandboxMode,
+              requireFigure: requireFigureForRun,
+              ...(this.pythonCommand !== undefined ? { pythonCommand: this.pythonCommand } : {}),
+              ...(this.resolvePythonEnv !== undefined ? { resolvePythonEnv: this.resolvePythonEnv } : {}),
+              ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+              signal: waveAbortController.signal,
+              ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+              ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+              ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+              ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
+              expectedQuestion: questionAtLaunch,
+              questionId: qCtx.activeQuestionId,
+            });
+            if (targetClaim !== undefined && directTargetPrep.reportedNeedsData !== undefined) {
+              await persistTargetNeedsDataIfUnverified(
+                projectDir,
+                targetClaim.claim.id,
+                directTargetPrep.reportedNeedsData,
+                ingestion,
+              );
+            }
+            await options.onWorkerIngested?.(ingestion);
+            this.emit("changed", projectId);
+            return {
+              runId,
+              kind: "orchestrate",
+              ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
+              agentProgram: choice.agentProgram,
+              model: choice.model,
+              stopped: false,
+              ingestion,
+              executedCheckCount: ingestion.executedCheckCount,
+            };
+          }
 
-        workstreams = planResult.workstreams.map((ws) => ({ ...ws }));
+          if (planResult.kind !== "plan") {
+            return runSingleWorker();
+          }
+
+          workstreams = planResult.workstreams.map((ws) => ({ ...ws }));
+        }
 
         // In target mode with previously empty plannedTests, persist the planned workstreams onto
         // targetClaim.plannedTests before running so the user sees the test checklist and executed
@@ -8929,6 +9160,19 @@ export class V2AgentRunner extends EventEmitter {
             }
           }
         }
+
+        if (isPlanOnly) {
+          this.emit("changed", projectId);
+          return {
+            runId,
+            kind: "orchestrate",
+            ...(options.claimId !== undefined ? { claimId: options.claimId } : {}),
+            agentProgram: choice.agentProgram,
+            model: choice.model,
+            stopped: false,
+            executedCheckCount: 0,
+          };
+        }
       }
 
       // Stage 2: Execute planned parallel workstreams with progressive landing, shared ID reservation, and shared budget.
@@ -8973,7 +9217,7 @@ export class V2AgentRunner extends EventEmitter {
               updateWorkerState(ws.id, { status: "stopped" });
               return { ws, stopped: true as const };
             }
-            const plannedRole: PlannedTestRole = ws.role ?? "primary";
+            const plannedRole: PlannedTestRole | undefined = ws.role;
             const scopedGoal =
               targetClaim !== undefined
                 ? ws.goal
@@ -8999,7 +9243,7 @@ export class V2AgentRunner extends EventEmitter {
                   ? {
                       targetClaimId: targetClaim.claim.id,
                       targetClaimText: targetClaim.renderedText,
-                      targetTestRole: plannedRole,
+                      ...(plannedRole !== undefined ? { targetTestRole: plannedRole } : {}),
                     }
                   : {}),
               },
@@ -9013,47 +9257,62 @@ export class V2AgentRunner extends EventEmitter {
                 requireFigure: ws.kind === "papers" ? false : requireFigureForRun,
               },
             );
-            const workerAgentRun = program.startRun(
-              {
-                boardFolder: workerWs.workDir,
-                instruction: workerInstruction,
-                model: choice.model,
-                ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
-                runLogFile: workerWs.runLogFile,
-                packageCacheFolder: this.packageCacheFolder,
-                pythonsFolder: this.pythonsFolder,
-                uvPath: this.uvPath,
-                ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-                extraWritableFolders: [workerWs.stagingDir],
-                webAccess: false,
+            const workerTurnResult = await this.runWorkerWithPreflightRepair({
+              projectId,
+              projectDir,
+              workDir: workerWs.workDir,
+              stagingDir: workerWs.stagingDir,
+              stagingRelDir: workerWs.stagingRelDir,
+              runLogFile: workerWs.runLogFile,
+              instruction: workerInstruction,
+              program,
+              choice,
+              runKind: report.kind,
+              isStopped: () => tracked.stopped,
+              signal: waveAbortController.signal,
+              ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+              liveAgentRuns,
+              onProgress: (cleaned) => {
+                updateWorkerState(ws.id, { progress: cleaned });
               },
-              (message: string) => {
-                const cleaned = cleanWorkerProgress(message);
-                if (cleaned.length > 0) {
-                  updateWorkerState(ws.id, { progress: cleaned });
-                }
+              onRepairStart: () => {
+                updateWorkerState(ws.id, { progress: "Repairing proposal…" });
               },
-            );
-            liveAgentRuns.add(workerAgentRun);
-            try {
-              await workerAgentRun.done;
-            } finally {
-              liveAgentRuns.delete(workerAgentRun);
-            }
-            if (tracked.stopped || waveAbortController.signal.aborted) {
+              preflightOptions: {
+                ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+                ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+                ...(options.allowPublishedValueDataChecks !== undefined
+                  ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
+                  : {}),
+              },
+              dedup: {
+                workstreamId: ws.id,
+                reservedCheckIds,
+                reservedClaimIds,
+              },
+              ...(targetClaim !== undefined
+                ? {
+                    prepareProposal: () =>
+                      prepareTargetModeWorkerProposal(
+                        workerWs.stagingDir,
+                        targetClaim.claim.id,
+                        plannedRole,
+                        allowedExistingClaimIds,
+                      ),
+                  }
+                : {}),
+            });
+            if (workerTurnResult.stopped) {
               updateWorkerState(ws.id, { status: "stopped" });
               return { ws, stopped: true as const };
             }
-
-            await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
+            if (workerTurnResult.fatalTurn1Error !== undefined) {
+              updateWorkerState(ws.id, { status: "failed", error: workerTurnResult.fatalTurn1Error });
+              return { ws, error: workerTurnResult.fatalTurn1Error };
+            }
             const targetPrep =
-              targetClaim !== undefined
-                ? await prepareTargetModeWorkerProposal(
-                    workerWs.stagingDir,
-                    targetClaim.claim.id,
-                    plannedRole,
-                    allowedExistingClaimIds,
-                  )
+              workerTurnResult.reportedNeedsData !== undefined
+                ? { reportedNeedsData: workerTurnResult.reportedNeedsData }
                 : {};
 
             updateWorkerState(ws.id, { progress: "Validating and running checks…" });
@@ -9312,7 +9571,7 @@ export class V2AgentRunner extends EventEmitter {
       workerId: string;
       claim: EvaluatedClaim;
       plannedTestSnapshot?: PlannedTestSnapshot;
-      role: PlannedTestRole;
+      role?: PlannedTestRole;
       ws: V2WorkstreamSpec;
     }
 
@@ -9323,20 +9582,23 @@ export class V2AgentRunner extends EventEmitter {
       if (planned.length > 0) {
         for (let ptIdx = 0; ptIdx < planned.length; ptIdx += 1) {
           const pt = planned[ptIdx]!;
-          const role: PlannedTestRole = pt.role ?? "primary";
+          const role: PlannedTestRole | undefined = pt.role;
           const workerId = `${cid}-${isValidId(pt.id) ? pt.id : `pt-${ptIdx + 1}`}`.slice(0, 64);
           workItems.push({
             workerId,
             claim: target,
-            plannedTestSnapshot: { id: pt.id, text: pt.text, role },
-            role,
+            plannedTestSnapshot: { id: pt.id, text: pt.text, ...(role !== undefined ? { role } : {}) },
+            ...(role !== undefined ? { role } : {}),
             ws: {
               id: workerId,
               title: pt.text.slice(0, 78),
-              goal: `Execute this planned ${role} test for hypothesis "${cid}" (${target.renderedText}): ${pt.text} (or report proposedNeedsData if the current files lack the measurement).`,
+              goal:
+                role !== undefined
+                  ? `Execute this planned ${role} test for hypothesis "${cid}" (${target.renderedText}): ${pt.text} (or report proposedNeedsData if the current files lack the measurement).`
+                  : `Execute this planned test for hypothesis "${cid}" (${target.renderedText}): ${pt.text} (choose the appropriate evidence role: primary, control, or break-it; or report proposedNeedsData if the current files lack the measurement).`,
               kind: hasLocalDataSources ? "mixed" : "papers",
               estimatedSpeed: ptIdx === 0 ? "fast" : "medium",
-              role,
+              ...(role !== undefined ? { role } : {}),
             },
           });
         }
@@ -9374,6 +9636,7 @@ export class V2AgentRunner extends EventEmitter {
       id: runId,
       kind: "orchestrate",
       label: `Running ${workItems.length} tests in parallel`,
+      ...(options.questionId !== undefined ? { questionId: qCtx.activeQuestionId } : {}),
       agentProgram: choice.agentProgram,
       model: choice.model,
       startedAt: new Date().toISOString(),
@@ -9482,48 +9745,57 @@ export class V2AgentRunner extends EventEmitter {
                 : {}),
               targetClaimId: cid,
               targetClaimText: item.claim.renderedText,
-              targetTestRole: item.role,
+              ...(item.role !== undefined ? { targetTestRole: item.role } : {}),
             });
-            const workerAgentRun = program.startRun(
-              {
-                boardFolder: workDir,
-                instruction: buildStagingProtocolInstructions(stagingRelDir, taskPrompt, sourcesSummaryText, {
-                  ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-                  requireFigure: requireFigureForRun,
-                }),
-                model: choice.model,
-                ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
-                runLogFile,
-                packageCacheFolder: this.packageCacheFolder,
-                pythonsFolder: this.pythonsFolder,
-                uvPath: this.uvPath,
-                ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-                extraWritableFolders: [stagingDir],
-                webAccess: false,
+            const workerInstruction = buildStagingProtocolInstructions(stagingRelDir, taskPrompt, sourcesSummaryText, {
+              ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+              requireFigure: requireFigureForRun,
+            });
+            const workerTurnResult = await this.runWorkerWithPreflightRepair({
+              projectId,
+              projectDir,
+              workDir,
+              stagingDir,
+              stagingRelDir,
+              runLogFile,
+              instruction: workerInstruction,
+              program,
+              choice,
+              runKind: report.kind,
+              isStopped: () => tracked.stopped,
+              signal: waveAbortController.signal,
+              ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+              liveAgentRuns,
+              onProgress: (cleaned) => {
+                updateWorkerState(wid, { progress: cleaned });
               },
-              (message: string) => {
-                const cleaned = cleanWorkerProgress(message);
-                if (cleaned.length > 0) updateWorkerState(wid, { progress: cleaned });
+              onRepairStart: () => {
+                updateWorkerState(wid, { progress: "Repairing proposal…" });
               },
-            );
-            liveAgentRuns.add(workerAgentRun);
-            try {
-              await workerAgentRun.done;
-            } finally {
-              liveAgentRuns.delete(workerAgentRun);
-            }
-            if (tracked.stopped || waveAbortController.signal.aborted) {
+              preflightOptions: {
+                ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+                ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+              },
+              dedup: {
+                workstreamId: wid,
+                reservedCheckIds,
+                reservedClaimIds,
+              },
+              prepareProposal: () =>
+                prepareTargetModeWorkerProposal(stagingDir, cid, item.role, allowedExistingClaimIds),
+            });
+            if (workerTurnResult.stopped) {
               updateWorkerState(wid, { status: "stopped" });
               return { cid, stopped: true as const };
             }
-
-            await deduplicateWorkerStagedProposal(stagingDir, wid, reservedCheckIds, reservedClaimIds);
-            const targetPrep = await prepareTargetModeWorkerProposal(
-              stagingDir,
-              cid,
-              item.role,
-              allowedExistingClaimIds,
-            );
+            if (workerTurnResult.fatalTurn1Error !== undefined) {
+              updateWorkerState(wid, { status: "failed", error: workerTurnResult.fatalTurn1Error });
+              return { cid, error: workerTurnResult.fatalTurn1Error };
+            }
+            const targetPrep =
+              workerTurnResult.reportedNeedsData !== undefined
+                ? { reportedNeedsData: workerTurnResult.reportedNeedsData }
+                : {};
 
             updateWorkerState(wid, { progress: "Validating check…" });
             const ingestion = await ingestAgentProposal(projectDir, subRunId, author, {
@@ -9724,6 +9996,15 @@ export class V2AgentRunner extends EventEmitter {
     const project = await readProject(projectDir);
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
+    const qCtx = resolveRunQuestionContext(project, evaluated, options.questionId);
+    const expectedQuestion = qCtx.activeQuestionText;
+    const scopedQuestionId = options.questionId !== undefined ? qCtx.activeQuestionId : undefined;
+    const effectiveAllowedExistingClaimIds = resolveAllowedExistingClaimIds(
+      project,
+      qCtx.activeQuestionId,
+      options.questionId,
+      options.allowedExistingClaimIds,
+    );
     const [sources, { profiles: csvProfiles }] = await Promise.all([
       inspectSourcesQuick(projectDir),
       profileProjectCsvSources(projectDir),
@@ -9737,6 +10018,8 @@ export class V2AgentRunner extends EventEmitter {
         csvProfiles,
         guidance,
         rejectedNotes,
+        ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+        ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
       });
       const hasNewTabular = safeNames.some((n) => isTabularSourceFile(n));
       const requireFigureForRun = hasNewTabular ? this.requireFigure : false;
@@ -9750,12 +10033,13 @@ export class V2AgentRunner extends EventEmitter {
         choice,
         webAccess: false,
         requireFigure: requireFigureForRun,
-        expectedQuestion: project.question,
+        expectedQuestion,
+        ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
         ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
         ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
-        ...(options.allowedExistingClaimIds !== undefined
-          ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+        ...(effectiveAllowedExistingClaimIds !== undefined
+          ? { allowedExistingClaimIds: effectiveAllowedExistingClaimIds }
           : {}),
         ...(options.maxCheckExecutions !== undefined ? { maxCheckExecutions: options.maxCheckExecutions } : {}),
         buildPrompt: (stagingRelDir) =>
@@ -9779,7 +10063,7 @@ export class V2AgentRunner extends EventEmitter {
     const disposableDirs = new Set<string>();
     const liveAgentRuns = new Set<AgentRun>();
     const waveAbortController = new AbortController();
-    const questionAtLaunch = project.question;
+    const questionAtLaunch = expectedQuestion;
 
     const createSubWorkspace = async (prefix: string, subRunId: string) => {
       const workDir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
@@ -9803,6 +10087,7 @@ export class V2AgentRunner extends EventEmitter {
       id: runId,
       kind: "ask",
       label: `Read new sources (${safeNames.length})`,
+      ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
       agentProgram: choice.agentProgram,
       model: choice.model,
       startedAt: new Date().toISOString(),
@@ -9891,43 +10176,57 @@ export class V2AgentRunner extends EventEmitter {
               csvProfiles,
               guidance,
               rejectedNotes,
+              ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
+              ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
               otherNewSourcesRunningInParallel: safeNames.filter((n) => n !== spec.fileName),
             });
             const fileRequireFigure = isTabularSourceFile(spec.fileName) ? this.requireFigure : false;
-            const workerAgentRun = program.startRun(
-              {
-                boardFolder: workerWs.workDir,
-                instruction: buildStagingProtocolInstructions(workerWs.stagingRelDir, filePrompt, undefined, {
-                  ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-                  requireFigure: fileRequireFigure,
-                }),
-                model: choice.model,
-                ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
-                runLogFile: workerWs.runLogFile,
-                packageCacheFolder: this.packageCacheFolder,
-                pythonsFolder: this.pythonsFolder,
-                uvPath: this.uvPath,
-                ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-                extraWritableFolders: [workerWs.stagingDir],
-                webAccess: false,
+            const fileInstruction = buildStagingProtocolInstructions(workerWs.stagingRelDir, filePrompt, undefined, {
+              ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+              requireFigure: fileRequireFigure,
+            });
+            const workerTurnResult = await this.runWorkerWithPreflightRepair({
+              projectId,
+              projectDir,
+              workDir: workerWs.workDir,
+              stagingDir: workerWs.stagingDir,
+              stagingRelDir: workerWs.stagingRelDir,
+              runLogFile: workerWs.runLogFile,
+              instruction: fileInstruction,
+              program,
+              choice,
+              runKind: report.kind,
+              isStopped: () => tracked.stopped,
+              signal: waveAbortController.signal,
+              ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+              liveAgentRuns,
+              onProgress: (cleaned) => {
+                updateWorkerState(spec.id, { progress: cleaned });
               },
-              (message: string) => {
-                const cleaned = cleanWorkerProgress(message);
-                if (cleaned.length > 0) updateWorkerState(spec.id, { progress: cleaned });
+              onRepairStart: () => {
+                updateWorkerState(spec.id, { progress: "Repairing proposal…" });
               },
-            );
-            liveAgentRuns.add(workerAgentRun);
-            try {
-              await workerAgentRun.done;
-            } finally {
-              liveAgentRuns.delete(workerAgentRun);
-            }
-            if (tracked.stopped || waveAbortController.signal.aborted) {
+              preflightOptions: {
+                ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+                ...(effectiveAllowedExistingClaimIds !== undefined
+                  ? { allowedExistingClaimIds: effectiveAllowedExistingClaimIds }
+                  : {}),
+              },
+              dedup: {
+                workstreamId: spec.id,
+                reservedCheckIds,
+                reservedClaimIds,
+              },
+            });
+            if (workerTurnResult.stopped) {
               updateWorkerState(spec.id, { status: "stopped" });
               return { spec, stopped: true as const };
             }
+            if (workerTurnResult.fatalTurn1Error !== undefined) {
+              updateWorkerState(spec.id, { status: "failed", error: workerTurnResult.fatalTurn1Error });
+              return { spec, error: workerTurnResult.fatalTurn1Error };
+            }
 
-            await deduplicateWorkerStagedProposal(workerWs.stagingDir, spec.id, reservedCheckIds, reservedClaimIds);
             updateWorkerState(spec.id, { progress: "Validating checks…" });
             const ingestion = await ingestAgentProposal(projectDir, workerRunId, author, {
               stagingDir: workerWs.stagingDir,
@@ -9941,11 +10240,12 @@ export class V2AgentRunner extends EventEmitter {
               signal: waveAbortController.signal,
               ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               ...(options.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
-              ...(options.allowedExistingClaimIds !== undefined
-                ? { allowedExistingClaimIds: options.allowedExistingClaimIds }
+              ...(effectiveAllowedExistingClaimIds !== undefined
+                ? { allowedExistingClaimIds: effectiveAllowedExistingClaimIds }
                 : {}),
               sharedCheckBudget,
-              expectedQuestion: project.question,
+              expectedQuestion: questionAtLaunch,
+              ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
             });
             if (!tracked.stopped && !waveAbortController.signal.aborted) {
               await options.onWorkerIngested?.(ingestion);
@@ -10040,6 +10340,7 @@ export class V2AgentRunner extends EventEmitter {
           const synthResult = await this.runWaveSynthesisPass({
             projectDir,
             questionAtLaunch,
+            ...(scopedQuestionId !== undefined ? { activeQuestionId: scopedQuestionId } : {}),
             program,
             choice,
             workerSummaries,
@@ -10359,6 +10660,7 @@ export class V2AgentRunner extends EventEmitter {
       kind: "break-it",
       label: `Break-It: ${safeClaimId}`,
       claimId: safeClaimId,
+      ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
       agentProgram: resolved.choice.agentProgram,
       model: resolved.choice.model,
       startedAt: new Date().toISOString(),
@@ -10634,43 +10936,49 @@ export class V2AgentRunner extends EventEmitter {
                   requireFigure: ws.kind === "papers" ? false : requireFigureForRun,
                 },
               );
-              const workerAgentRun = activeProgram.startRun(
-                {
-                  boardFolder: workerWs.workDir,
-                  instruction: workerInstruction,
-                  model: activeChoice.model,
-                  ...(activeChoice.effort !== undefined ? { effort: activeChoice.effort } : {}),
-                  runLogFile: workerWs.runLogFile,
-                  packageCacheFolder: this.packageCacheFolder,
-                  pythonsFolder: this.pythonsFolder,
-                  uvPath: this.uvPath,
-                  ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-                  extraWritableFolders: [workerWs.stagingDir],
-                  webAccess: false,
+              const workerTurnResult = await this.runWorkerWithPreflightRepair({
+                projectId,
+                projectDir,
+                workDir: workerWs.workDir,
+                stagingDir: workerWs.stagingDir,
+                stagingRelDir: workerWs.stagingRelDir,
+                runLogFile: workerWs.runLogFile,
+                instruction: workerInstruction,
+                program: activeProgram,
+                choice: activeChoice,
+                runKind: report.kind,
+                isStopped: () => tracked.stopped,
+                signal: waveAbortController.signal,
+                ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+                liveAgentRuns,
+                onProgress: (cleaned) => {
+                  updateWorkerState(ws.id, { progress: cleaned });
                 },
-                (message: string) => {
-                  const cleaned = cleanWorkerProgress(message, report.kind);
-                  if (cleaned.length > 0) updateWorkerState(ws.id, { progress: cleaned });
+                onRepairStart: () => {
+                  updateWorkerState(ws.id, { progress: "Repairing proposal…" });
                 },
-              );
-              liveAgentRuns.add(workerAgentRun);
-              try {
-                await workerAgentRun.done;
-              } finally {
-                liveAgentRuns.delete(workerAgentRun);
-              }
-              if (tracked.stopped || waveAbortController.signal.aborted) {
+                preflightOptions: {
+                  ...(options?.authorizedClaimIds !== undefined
+                    ? { authorizedClaimIds: options.authorizedClaimIds }
+                    : {}),
+                  ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+                },
+                dedup: {
+                  workstreamId: ws.id,
+                  reservedCheckIds,
+                  reservedClaimIds,
+                },
+                prepareProposal: () =>
+                  prepareTargetModeWorkerProposal(workerWs.stagingDir, safeClaimId, stressRole, allowedExistingClaimIds),
+              });
+              if (workerTurnResult.stopped) {
                 updateWorkerState(ws.id, { status: "stopped" });
                 return { ws, stopped: true as const };
               }
-
-              await deduplicateWorkerStagedProposal(workerWs.stagingDir, ws.id, reservedCheckIds, reservedClaimIds);
-              await prepareTargetModeWorkerProposal(
-                workerWs.stagingDir,
-                safeClaimId,
-                stressRole,
-                allowedExistingClaimIds,
-              );
+              if (workerTurnResult.fatalTurn1Error !== undefined) {
+                updateWorkerState(ws.id, { status: "failed", error: workerTurnResult.fatalTurn1Error });
+                return { ws, error: workerTurnResult.fatalTurn1Error };
+              }
 
               updateWorkerState(ws.id, { progress: "Validating stress test…" });
               const ingestion = await ingestAgentProposal(projectDir, workerRunId, author, {
@@ -10804,51 +11112,39 @@ export class V2AgentRunner extends EventEmitter {
         guidance,
         rejectedNotes,
       });
-      const singleRun = activeProgram.startRun(
-        {
-          boardFolder: singleWs.workDir,
-          instruction: buildStagingProtocolInstructions(singleWs.stagingRelDir, basePrompt, undefined, {
-            ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
-            requireFigure: requireFigureForRun,
-          }),
-          model: activeChoice.model,
-          ...(activeChoice.effort !== undefined ? { effort: activeChoice.effort } : {}),
-          runLogFile: singleWs.runLogFile,
-          packageCacheFolder: this.packageCacheFolder,
-          pythonsFolder: this.pythonsFolder,
-          uvPath: this.uvPath,
-          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-          extraWritableFolders: [singleWs.stagingDir],
-          webAccess: false,
+      const singleInstruction = buildStagingProtocolInstructions(singleWs.stagingRelDir, basePrompt, undefined, {
+        ...(this.pythonCommand !== undefined ? { pythonPath: this.pythonCommand } : {}),
+        requireFigure: requireFigureForRun,
+      });
+      const singleTurnResult = await this.runWorkerWithPreflightRepair({
+        projectId,
+        projectDir,
+        workDir: singleWs.workDir,
+        stagingDir: singleWs.stagingDir,
+        stagingRelDir: singleWs.stagingRelDir,
+        runLogFile: singleWs.runLogFile,
+        instruction: singleInstruction,
+        program: activeProgram,
+        choice: activeChoice,
+        runKind: report.kind,
+        isStopped: () => tracked.stopped,
+        signal: waveAbortController.signal,
+        ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
+        liveAgentRuns,
+        onProgress: (cleaned) => {
+          report.progress = cleaned;
+          this.emit("changed", projectId);
         },
-        (message: string) => {
-          const cleaned = cleanWorkerProgress(message, report.kind);
-          if (cleaned.length > 0) {
-            report.progress = cleaned;
-            this.emit("changed", projectId);
-          }
+        onRepairStart: () => {
+          report.progress = "Repairing proposal…";
+          this.emit("changed", projectId);
         },
-      );
-      liveAgentRuns.add(singleRun);
-      try {
-        await singleRun.done;
-      } catch (err) {
-        if (!(err instanceof RunCutShort)) {
-          return {
-            runId,
-            kind: "break-it",
-            claimId: safeClaimId,
-            agentProgram: activeChoice.agentProgram,
-            model: activeChoice.model,
-            stopped: tracked.stopped || waveAbortController.signal.aborted,
-            executedCheckCount: 0,
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      } finally {
-        liveAgentRuns.delete(singleRun);
-      }
-      if (tracked.stopped || waveAbortController.signal.aborted) {
+        preflightOptions: {
+          ...(options?.authorizedClaimIds !== undefined ? { authorizedClaimIds: options.authorizedClaimIds } : {}),
+          ...(allowedExistingClaimIds !== undefined ? { allowedExistingClaimIds } : {}),
+        },
+      });
+      if (singleTurnResult.stopped) {
         return {
           runId,
           kind: "break-it",
@@ -10857,6 +11153,18 @@ export class V2AgentRunner extends EventEmitter {
           model: activeChoice.model,
           stopped: true,
           executedCheckCount: 0,
+        };
+      }
+      if (singleTurnResult.fatalTurn1Error !== undefined) {
+        return {
+          runId,
+          kind: "break-it",
+          claimId: safeClaimId,
+          agentProgram: activeChoice.agentProgram,
+          model: activeChoice.model,
+          stopped: false,
+          executedCheckCount: 0,
+          error: singleTurnResult.fatalTurn1Error,
         };
       }
       const ingestion = await ingestAgentProposal(projectDir, singleRunId, author, {
@@ -11125,6 +11433,7 @@ export class V2AgentRunner extends EventEmitter {
       agentProgram: choice.agentProgram,
       model: choice.model,
       ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
+      questionId: activeQuestionId,
       startedAt,
       progress: "Preparing web search",
     };
@@ -11223,9 +11532,24 @@ export class V2AgentRunner extends EventEmitter {
         inspectSourcesQuick(projectDir),
       ]);
 
+      // Strict web privacy guard: treat ANY claim that has ever had completed non-failed evidence
+      // (even if inputs later changed and made its check stale) as a Finding, so unpublished findings
+      // can NEVER enter Turn A dataGaps.nextTest or bypass renderedFindingSentences filtering.
+      const hasCompletedEvidenceEver = (evalClaim: EvaluatedClaim): boolean => {
+        if (evalClaim.primaryStatus !== "untested") return true;
+        if ((evalClaim.executedCheckIds?.length ?? 0) > 0) return true;
+        if ((evalClaim.contradictingPassageCheckIds?.length ?? 0) > 0 || evalClaim.hasPassageDisagreement === true) {
+          return true;
+        }
+        return evalClaim.claim.evidence.some((link) => {
+          const chk = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+          return chk !== undefined && chk.verdict !== "failed";
+        });
+      };
+
       const renderedFindingSentences = new Set<string>(
         evaluated.claims
-          .filter((c) => c.claim.retiredAt === undefined && c.primaryStatus !== "untested")
+          .filter((c) => c.claim.retiredAt === undefined && hasCompletedEvidenceEver(c))
           .map((c) => c.renderedText.trim().toLowerCase())
           .filter((text) => text.length > 0),
       );
@@ -11246,7 +11570,7 @@ export class V2AgentRunner extends EventEmitter {
       const scrubbedQuery = sanitizeQueryForWebBrief(options.query);
       const scrubbedTargetNeedsData = scrubTextForWebSearch(targetClaimEval?.claim.needsData, existingSources);
       const scrubbedTargetNextTest =
-        targetClaimEval?.primaryStatus === "untested"
+        targetClaimEval !== undefined && !hasCompletedEvidenceEver(targetClaimEval)
           ? scrubTextForWebSearch(sanitizeNextTestDescription(targetClaimEval.claim.text), existingSources)
           : undefined;
       // Persist only an already-scrubbed query into search-log.json so deleted filenames/measurements never reappear later.
@@ -11337,7 +11661,9 @@ export class V2AgentRunner extends EventEmitter {
               .map((c) => {
                 const needsData = scrubTextForWebSearch(c.claim.needsData, existingSources);
                 const rawNextTest =
-                  c.primaryStatus === "untested" ? sanitizeNextTestDescription(c.claim.text) : "";
+                  !hasCompletedEvidenceEver(c)
+                    ? sanitizeNextTestDescription(c.claim.text)
+                    : "";
                 const nextTest = scrubTextForWebSearch(rawNextTest, existingSources);
                 if (!needsData && !nextTest) return undefined;
                 return {
@@ -11548,7 +11874,25 @@ export class V2AgentRunner extends EventEmitter {
         }
       }
 
-      const cappedCandidates = capAndDedupeFetchCandidates(turnAValidation.candidates, {
+      const candidateRecordsForFilter: RecommendedSourceRecord[] = turnAValidation.candidates.map((cand, idx) => ({
+        id: `cand-${idx}`,
+        url: cand.url,
+        kind: cand.kind,
+        title: cand.title,
+        reason: cand.reason,
+        ...(cand.doi !== undefined ? { doi: cand.doi } : {}),
+        discoveredAt: "",
+      }));
+      const nonLocalCandidateRecs = await filterRecommendationsAgainstLocalSources(
+        projectDir,
+        existingSources,
+        candidateRecordsForFilter,
+        this.pdfToolsFolder,
+      );
+      const nonLocalCandidateIds = new Set(nonLocalCandidateRecs.map((r) => r.id));
+      const nonLocalCandidates = turnAValidation.candidates.filter((_, idx) => nonLocalCandidateIds.has(`cand-${idx}`));
+
+      const cappedCandidates = capAndDedupeFetchCandidates(nonLocalCandidates, {
         kind,
         maxPapers: briefMaxPapers,
         maxTables: briefMaxTables,
@@ -12455,6 +12799,258 @@ export class V2AgentRunner extends EventEmitter {
     }
   }
 
+  /**
+   * Executes a single worker turn (or awaits an already-started turn-1 run), deduplicates
+   * colliding check/claim IDs with per-worker `ownedIds`, applies optional target-mode
+   * normalization, preflights `proposal.json`, and runs at most 1 automatic repair turn
+   * in the same workspace when validation errors occur — restoring the turn-1 snapshot
+   * atomically if repair fails or loses valid items.
+   */
+  private async runWorkerWithPreflightRepair(params: {
+    projectId: string;
+    projectDir: string;
+    workDir: string;
+    stagingDir: string;
+    stagingRelDir: string;
+    runLogFile: string;
+    instruction: string;
+    program: AgentProgram;
+    choice: AgentProgramChoice;
+    runKind?: V2RunKind;
+    webAccess?: boolean;
+    initialAgentRun?: AgentRun;
+    isStopped: () => boolean;
+    signal: AbortSignal;
+    deadlineMs?: number;
+    liveAgentRuns?: Set<AgentRun>;
+    onAgentRunChange?: (run: AgentRun) => void;
+    onProgress: (cleanedMessage: string) => void;
+    onRepairStart: (itemErrorCount: number) => void;
+    preflightOptions: PreflightValidateOptions;
+    dedup?: {
+      workstreamId: string;
+      reservedCheckIds: Set<string>;
+      reservedClaimIds: Set<string>;
+    };
+    prepareProposal?: () => Promise<{ reportedNeedsData?: string }>;
+  }): Promise<{
+    stopped: boolean;
+    fatalTurn1Error?: string;
+    softError?: string;
+    reportedNeedsData?: string;
+  }> {
+    let runError: string | undefined;
+    let cutShort = false;
+    const effectiveWebAccess = params.webAccess ?? false;
+
+    const turn1Run =
+      params.initialAgentRun ??
+      params.program.startRun(
+        {
+          boardFolder: params.workDir,
+          instruction: params.instruction,
+          model: params.choice.model,
+          ...(params.choice.effort !== undefined ? { effort: params.choice.effort } : {}),
+          runLogFile: params.runLogFile,
+          packageCacheFolder: this.packageCacheFolder,
+          pythonsFolder: this.pythonsFolder,
+          uvPath: this.uvPath,
+          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+          extraWritableFolders: [params.stagingDir],
+          webAccess: effectiveWebAccess,
+        },
+        (message: string) => {
+          const cleaned = cleanWorkerProgress(message, params.runKind);
+          if (cleaned.length > 0) params.onProgress(cleaned);
+        },
+      );
+
+    params.liveAgentRuns?.add(turn1Run);
+    params.onAgentRunChange?.(turn1Run);
+    try {
+      await turn1Run.done;
+    } catch (err) {
+      if (err instanceof RunCutShort) {
+        cutShort = true;
+        runError = err.message;
+      } else {
+        runError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      params.liveAgentRuns?.delete(turn1Run);
+    }
+
+    if (params.isStopped() || params.signal.aborted) {
+      return { stopped: true };
+    }
+    if (runError !== undefined && !cutShort) {
+      return { stopped: false, fatalTurn1Error: runError };
+    }
+
+    const ownedIds = { checks: new Set<string>(), claims: new Set<string>() };
+    if (params.dedup !== undefined) {
+      await deduplicateWorkerStagedProposal(
+        params.stagingDir,
+        params.dedup.workstreamId,
+        params.dedup.reservedCheckIds,
+        params.dedup.reservedClaimIds,
+        ownedIds,
+      );
+    }
+
+    const turn1Prep = params.prepareProposal !== undefined ? await params.prepareProposal() : {};
+    let reportedNeedsData = turn1Prep.reportedNeedsData;
+
+    if (!cutShort) {
+      try {
+        const preflight = await preflightValidateProposal(
+          params.projectDir,
+          params.stagingDir,
+          params.preflightOptions,
+        );
+        const turn1ValidCount =
+          preflight.validCheckIds.length + preflight.validChangeClaimIds.length + (preflight.hasMetaUpdates ? 1 : 0);
+        const withinDeadline = params.deadlineMs === undefined || Date.now() < params.deadlineMs;
+        if (
+          preflight.itemErrors.length > 0 &&
+          !params.isStopped() &&
+          !params.signal.aborted &&
+          withinDeadline
+        ) {
+          const turn1Snapshot = await snapshotTurn1ValidArtifacts(params.stagingDir, preflight.validCheckIds);
+
+          params.onRepairStart(preflight.itemErrors.length);
+          const repairLogFile = path.join(
+            params.stagingDir,
+            `run-repair-${randomBytes(4).toString("hex")}.log`,
+          );
+          await initVerifiedRunLogFile(params.stagingDir, repairLogFile);
+
+          if (params.isStopped() || params.signal.aborted) {
+            return { stopped: true };
+          }
+          if (params.deadlineMs === undefined || Date.now() < params.deadlineMs) {
+            const repairInstruction = buildRepairPrompt(
+              params.stagingRelDir,
+              preflight.itemErrors,
+              preflight.validCheckIds,
+              preflight.validChangeClaimIds,
+              params.instruction,
+            );
+            const repairRun = params.program.startRun(
+              {
+                boardFolder: params.workDir,
+                instruction: repairInstruction,
+                model: params.choice.model,
+                ...(params.choice.effort !== undefined ? { effort: params.choice.effort } : {}),
+                runLogFile: repairLogFile,
+                packageCacheFolder: this.packageCacheFolder,
+                pythonsFolder: this.pythonsFolder,
+                uvPath: this.uvPath,
+                ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+                extraWritableFolders: [params.stagingDir],
+                webAccess: effectiveWebAccess,
+              },
+              (message: string) => {
+                const cleaned = cleanWorkerProgress(message, params.runKind);
+                if (cleaned.length > 0) params.onProgress(cleaned);
+              },
+            );
+            params.liveAgentRuns?.add(repairRun);
+            params.onAgentRunChange?.(repairRun);
+            let repairFailed = false;
+            try {
+              await repairRun.done;
+            } catch (err) {
+              repairFailed = true;
+              if (err instanceof RunCutShort) {
+                cutShort = true;
+                runError = err.message;
+              } else if (!params.isStopped() && !params.signal.aborted) {
+                runError = err instanceof Error ? err.message : String(err);
+              }
+            } finally {
+              params.liveAgentRuns?.delete(repairRun);
+            }
+
+            if (params.isStopped() || params.signal.aborted) {
+              return { stopped: true };
+            }
+
+            let postPrep: { reportedNeedsData?: string } = {};
+            let postRepairProcessingFailed = false;
+            if (!repairFailed) {
+              try {
+                if (params.dedup !== undefined) {
+                  await deduplicateWorkerStagedProposal(
+                    params.stagingDir,
+                    params.dedup.workstreamId,
+                    params.dedup.reservedCheckIds,
+                    params.dedup.reservedClaimIds,
+                    ownedIds,
+                  );
+                }
+                if (params.prepareProposal !== undefined) {
+                  postPrep = await params.prepareProposal();
+                }
+              } catch (postErr) {
+                postRepairProcessingFailed = true;
+                if (!params.isStopped() && !params.signal.aborted) {
+                  runError = postErr instanceof Error ? postErr.message : String(postErr);
+                }
+              }
+            }
+
+            let needsRestore = repairFailed || postRepairProcessingFailed;
+            if (!needsRestore && turn1ValidCount > 0) {
+              const postRepair = await preflightValidateProposal(
+                params.projectDir,
+                params.stagingDir,
+                params.preflightOptions,
+              ).catch(() => undefined);
+              const postValidCheckIds = new Set(postRepair?.validCheckIds ?? []);
+              const postValidChangeClaimIds = new Set(postRepair?.validChangeClaimIds ?? []);
+              const postValidCount =
+                postRepair === undefined
+                  ? 0
+                  : postRepair.validCheckIds.length +
+                    postRepair.validChangeClaimIds.length +
+                    (postRepair.hasMetaUpdates ? 1 : 0);
+              const lostValidCheck = preflight.validCheckIds.some((id) => !postValidCheckIds.has(id));
+              const lostValidChange = preflight.validChangeClaimIds.some((id) => !postValidChangeClaimIds.has(id));
+              const lostMeta = preflight.hasMetaUpdates && postRepair?.hasMetaUpdates !== true;
+              if (postValidCount < turn1ValidCount || lostValidCheck || lostValidChange || lostMeta) {
+                needsRestore = true;
+              }
+            }
+
+            if (needsRestore) {
+              try {
+                await restoreTurn1Snapshot(params.stagingDir, turn1Snapshot);
+              } catch (restoreErr) {
+                const msg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+                return { stopped: false, fatalTurn1Error: `Failed to restore staging snapshot after repair: ${msg}` };
+              }
+            } else {
+              reportedNeedsData = postPrep.reportedNeedsData ?? reportedNeedsData;
+            }
+          }
+        }
+      } catch (err) {
+        // Never reject or discard turn-1 valid items if repair setup/startRun throws BEFORE repair ran.
+        if (!params.isStopped() && !params.signal.aborted) {
+          runError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    return {
+      stopped: false,
+      ...(runError !== undefined ? { softError: runError } : {}),
+      ...(reportedNeedsData !== undefined ? { reportedNeedsData } : {}),
+    };
+  }
+
   private async launchRun(params: {
     projectId: string;
     projectDir: string;
@@ -12512,6 +13108,7 @@ export class V2AgentRunner extends EventEmitter {
       agentProgram: params.choice.agentProgram,
       model: params.choice.model,
       ...(params.claimId !== undefined ? { claimId: params.claimId } : {}),
+      ...(params.questionId !== undefined ? { questionId: params.questionId } : {}),
       startedAt,
       progress: "Starting agent run",
     };
@@ -12608,20 +13205,49 @@ export class V2AgentRunner extends EventEmitter {
     };
 
     const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
-      let runError: string | undefined;
-      let cutShort = false;
-      try {
-        await currentAgentRun.done;
-      } catch (err) {
-        if (err instanceof RunCutShort) {
-          cutShort = true;
-          runError = err.message;
-        } else {
-          runError = err instanceof Error ? err.message : String(err);
-        }
-      }
+      const turnResult = await this.runWorkerWithPreflightRepair({
+        projectId: params.projectId,
+        projectDir: params.projectDir,
+        workDir: disposableWorkDir,
+        stagingDir: disposableStagingDir,
+        stagingRelDir,
+        runLogFile,
+        instruction: originalInstruction,
+        program: params.program,
+        choice: params.choice,
+        runKind: report.kind,
+        webAccess: effectiveWebAccess,
+        initialAgentRun: currentAgentRun,
+        isStopped: () => tracked.stopped,
+        signal: runAbortController.signal,
+        ...(params.deadlineMs !== undefined ? { deadlineMs: params.deadlineMs } : {}),
+        onAgentRunChange: (nextRun) => {
+          currentAgentRun = nextRun;
+          tracked.agentRun = nextRun;
+        },
+        onProgress: (cleaned) => {
+          report.progress = cleaned;
+          this.emit("changed", params.projectId);
+        },
+        onRepairStart: (errCount) => {
+          report.progress = `Repairing ${errCount} rejected proposal item(s)`;
+          this.emit("changed", params.projectId);
+        },
+        preflightOptions: {
+          ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
+          ...(params.allowedExistingClaimIds !== undefined
+            ? { allowedExistingClaimIds: params.allowedExistingClaimIds }
+            : {}),
+          ...(params.isBlankQuestionIntake !== undefined
+            ? { isBlankQuestionIntake: params.isBlankQuestionIntake }
+            : {}),
+          ...(params.allowPublishedValueDataChecks !== undefined
+            ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
+            : {}),
+        },
+      });
 
-      if (tracked.stopped || runAbortController.signal.aborted) {
+      if (turnResult.stopped) {
         return {
           runId,
           kind: params.kind,
@@ -12633,7 +13259,7 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
-      if (runError !== undefined && !cutShort) {
+      if (turnResult.fatalTurn1Error !== undefined) {
         return {
           runId,
           kind: params.kind,
@@ -12642,146 +13268,11 @@ export class V2AgentRunner extends EventEmitter {
           ...(params.claimId !== undefined ? { claimId: params.claimId } : {}),
           stopped: false,
           executedCheckCount: 0,
-          error: runError,
+          error: turnResult.fatalTurn1Error,
         };
       }
 
-      // One automatic repair turn when proposal.json is missing/invalid JSON or any item fails validation.
-      if (!cutShort) {
-        try {
-          const preflight = await preflightValidateProposal(params.projectDir, disposableStagingDir, {
-            ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
-            ...(params.allowedExistingClaimIds !== undefined
-              ? { allowedExistingClaimIds: params.allowedExistingClaimIds }
-              : {}),
-            ...(params.isBlankQuestionIntake !== undefined ? { isBlankQuestionIntake: params.isBlankQuestionIntake } : {}),
-            ...(params.allowPublishedValueDataChecks !== undefined
-              ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
-              : {}),
-          });
-          const turn1ValidCount =
-            preflight.validCheckIds.length + preflight.validChangeClaimIds.length + (preflight.hasMetaUpdates ? 1 : 0);
-          const withinDeadline = params.deadlineMs === undefined || Date.now() < params.deadlineMs;
-          if (
-            preflight.itemErrors.length > 0 &&
-            !tracked.stopped &&
-            !runAbortController.signal.aborted &&
-            withinDeadline
-          ) {
-            const turn1Snapshot =
-              turn1ValidCount > 0
-                ? await snapshotTurn1ValidArtifacts(disposableStagingDir, preflight.validCheckIds)
-                : undefined;
-
-            report.progress = `Repairing ${preflight.itemErrors.length} rejected proposal item(s)`;
-            this.emit("changed", params.projectId);
-            const repairLogFile = path.join(
-              disposableStagingDir,
-              `run-repair-${randomBytes(4).toString("hex")}.log`,
-            );
-            await initVerifiedLogFile(repairLogFile);
-
-            // Re-check stop/abort/deadline after async setup before launching the repair process.
-            if (
-              tracked.stopped ||
-              runAbortController.signal.aborted ||
-              (params.deadlineMs !== undefined && Date.now() >= params.deadlineMs)
-            ) {
-              if (tracked.stopped || runAbortController.signal.aborted) {
-                return {
-                  runId,
-                  kind: params.kind,
-                  agentProgram: params.choice.agentProgram,
-                  model: params.choice.model,
-                  ...(params.claimId !== undefined ? { claimId: params.claimId } : {}),
-                  stopped: true,
-                  executedCheckCount: 0,
-                };
-              }
-            } else {
-              const repairInstruction = buildRepairPrompt(
-                stagingRelDir,
-                preflight.itemErrors,
-                preflight.validCheckIds,
-                preflight.validChangeClaimIds,
-                originalInstruction,
-              );
-              const repairRequest: RunRequest = {
-                boardFolder: disposableWorkDir,
-                instruction: repairInstruction,
-                model: params.choice.model,
-                ...(params.choice.effort !== undefined ? { effort: params.choice.effort } : {}),
-                runLogFile: repairLogFile,
-                packageCacheFolder: this.packageCacheFolder,
-                pythonsFolder: this.pythonsFolder,
-                uvPath: this.uvPath,
-                ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-                extraWritableFolders: [disposableStagingDir],
-                webAccess: effectiveWebAccess,
-              };
-              const repairRun = params.program.startRun(repairRequest, (message: string) => {
-                const cleaned = cleanWorkerProgress(message, report.kind);
-                if (cleaned.length === 0) return;
-                report.progress = cleaned;
-                this.emit("changed", params.projectId);
-              });
-              currentAgentRun = repairRun;
-              tracked.agentRun = repairRun;
-              let repairFailed = false;
-              try {
-                await repairRun.done;
-              } catch (err) {
-                repairFailed = true;
-                if (err instanceof RunCutShort) {
-                  cutShort = true;
-                  runError = err.message;
-                } else if (!tracked.stopped && !runAbortController.signal.aborted) {
-                  runError = err instanceof Error ? err.message : String(err);
-                }
-              }
-
-              if (tracked.stopped || runAbortController.signal.aborted) {
-                return {
-                  runId,
-                  kind: params.kind,
-                  agentProgram: params.choice.agentProgram,
-                  model: params.choice.model,
-                  ...(params.claimId !== undefined ? { claimId: params.claimId } : {}),
-                  stopped: true,
-                  executedCheckCount: 0,
-                };
-              }
-
-              if (turn1ValidCount > 0 && turn1Snapshot !== undefined) {
-                const postRepair = await preflightValidateProposal(params.projectDir, disposableStagingDir, {
-                  ...(params.authorizedClaimIds !== undefined ? { authorizedClaimIds: params.authorizedClaimIds } : {}),
-                  ...(params.allowedExistingClaimIds !== undefined
-                    ? { allowedExistingClaimIds: params.allowedExistingClaimIds }
-                    : {}),
-                  ...(params.isBlankQuestionIntake !== undefined ? { isBlankQuestionIntake: params.isBlankQuestionIntake } : {}),
-                  ...(params.allowPublishedValueDataChecks !== undefined
-                    ? { allowPublishedValueDataChecks: params.allowPublishedValueDataChecks }
-                    : {}),
-                }).catch(() => undefined);
-                const postValidCount =
-                  postRepair === undefined
-                    ? 0
-                    : postRepair.validCheckIds.length +
-                      postRepair.validChangeClaimIds.length +
-                      (postRepair.hasMetaUpdates ? 1 : 0);
-                if (repairFailed || postValidCount < turn1ValidCount) {
-                  await restoreTurn1Snapshot(disposableStagingDir, turn1Snapshot);
-                }
-              }
-            }
-          }
-        } catch (err) {
-          // Never reject done or discard turn-1 valid items if repair setup/startRun throws.
-          if (!tracked.stopped && !runAbortController.signal.aborted) {
-            runError = err instanceof Error ? err.message : String(err);
-          }
-        }
-      }
+      const runError = turnResult.softError;
 
       try {
         report.progress = "Validating and executing proposed checks";

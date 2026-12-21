@@ -103,6 +103,8 @@ export interface V2ActiveRunReport {
   agentProgram: string;
   model: string;
   claimId?: string;
+  /** Optional active question ID scoped to this run (used to suppress stale-answer flicker during active synthesis). */
+  questionId?: string;
   startedAt: string;
   progress: string;
   workers?: V2WorkerProgressItem[];
@@ -192,6 +194,7 @@ export interface V2AddClaimRequest {
   text: string;
   competingGroupId?: string;
   plannedTests?: Array<{ id?: string; text: string; role?: PlannedTestRole }>;
+  relatedClaimIds?: string[];
   questionId?: string;
 }
 
@@ -199,6 +202,7 @@ export interface V2EditClaimRequest {
   text?: string;
   competingGroupId?: string | null;
   plannedTests?: Array<{ id?: string; text: string; role?: PlannedTestRole }> | null;
+  relatedClaimIds?: string[] | null;
 }
 
 export interface V2AddQuestionRequest {
@@ -247,6 +251,8 @@ export interface V2AskRequest {
   isHypothesis?: boolean;
   /** Active question ID when running in a multi-question project (defaults to Q1). */
   questionId?: string;
+  /** When true with claimId, runs ONLY the planner turn to populate editable plannedTests without executing checks. */
+  planOnly?: boolean;
   /** Explicit per-prompt web search setting from the bottom composer's Web toggle. */
   allowWebSearch?: boolean;
 }
@@ -359,6 +365,7 @@ export interface V2TestAllRequest {
 
 export interface V2AddRecommendationRequest {
   analyze?: boolean;
+  questionId?: string;
   choice?: AgentProgramChoice;
 }
 

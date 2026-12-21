@@ -266,6 +266,8 @@ export interface Claim {
   refinedFromCheckIds?: string[];
   /** Optional parent claim ID when this claim proposes a causal explanation for an existing claim. */
   explainsClaimId?: string;
+  /** Optional IDs of 0, 1, or multiple related Findings connected to this hypothesis (separate from strict rival explainsClaimId). */
+  relatedClaimIds?: string[];
   /** Optional CSV column through which this explanation states the effect arises. */
   mechanismColumn?: string;
   /** Optional plain-language description of missing measurement needed to test this claim. */
@@ -303,6 +305,7 @@ export interface TrackedChange {
   proposedCompetingGroupId?: string;
   proposedRefinedFrom?: string;
   proposedExplainsClaimId?: string;
+  proposedRelatedClaimIds?: string[];
   proposedMechanismColumn?: string;
   proposedNeedsData?: string;
   proposedRelevanceRole?: ClaimRelevanceRole;
@@ -474,6 +477,8 @@ export interface EvaluatedClaim {
   contradictingPassageCheckIds?: string[];
   /** True when a valid completed data check linked to this claim returned verdict "inconclusive". */
   hasInconclusiveData?: boolean;
+  /** IDs of linked checks that actually executed and did not fail (used to separate Findings from untested Hypotheses). */
+  executedCheckIds?: string[];
   /** Supporting check IDs blocked from counting toward S/K because they are not disjoint from refinedFrom parent evidence. */
   refinedSupportBlockedCheckIds?: string[];
   breakItSummaries: string[];

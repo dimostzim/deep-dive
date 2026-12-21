@@ -44,6 +44,7 @@ import {
   formatClaimStatusTransitionLabel,
   formatPlainOutcomeLabel,
   formatStopReasonPlain,
+  isHypothesisClaim,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
   sanitizeProgressMessage,
@@ -59,8 +60,8 @@ import { AutopilotPopover } from "./AutopilotPopover.tsx";
 import {
   DraftDocument,
   getClaimQuestionIds,
-  isUntestedHypothesisTone,
   openExternalUrlSafely,
+  type DocTab,
 } from "./DraftDocument.tsx";
 import { EvidenceDrawer, type EvidenceDrawerTab } from "./EvidenceDrawer.tsx";
 import { FiguresGallery } from "./FiguresGallery.tsx";
@@ -118,7 +119,7 @@ interface DrawerTarget {
   tab: EvidenceDrawerTab;
 }
 
-type StatusDotTone = "good" | "warn" | "danger" | "neutral" | "accent";
+type StatusDotTone = "good" | "warn" | "danger" | "inconclusive" | "neutral" | "accent";
 
 interface WhatChangedItem {
   text: string;
@@ -155,8 +156,9 @@ function plainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
       return "warn";
     case "ruled-out":
       return "danger";
-    case "not-tested":
     case "inconclusive":
+      return "inconclusive";
+    case "not-tested":
     case "retired":
       return "neutral";
   }
@@ -249,6 +251,37 @@ function WorkerStatusIcon({ status }: { status: V2WorkerProgressItem["status"] }
   }
 }
 
+function humanizeWorkerError(rawError: string | undefined): string {
+  const trimmed = rawError?.trim();
+  if (trimmed === undefined || trimmed === "") return "Could not finish";
+  if (/\b429\b|rate[- ]?limit|quota|usage[- ]?limit|insufficient[- ]?credit|billing/i.test(trimmed)) {
+    return "Usage limit reached";
+  }
+  if (/timed?\s*out|ETIMEDOUT/i.test(trimmed)) {
+    return "Timed out";
+  }
+  if (
+    /schema|validation|zod|invalid\s+json|unexpected\s+token|parse|must\s+be\s+an?\b|missing\s+required/i.test(
+      trimmed,
+    )
+  ) {
+    return "Couldn't validate this analysis";
+  }
+  if (/did\s+not\s+produce|proposal\.json|no\s+usable\s+results|empty\s+output|no\s+results/i.test(trimmed)) {
+    return "Finished without results";
+  }
+  if (/ECONNREFUSED|failed\s+to\s+fetch|network\s*error|socket\s+hang\s+up/i.test(trimmed)) {
+    return "Connection error";
+  }
+  if (/abort|cancel|stopped|sigterm|sigint|exited\s+with\s+code|exit\s+code/i.test(trimmed)) {
+    return "Stopped early";
+  }
+  const looksTechnical =
+    trimmed.length > 56 ||
+    /[{}`\\/]|\b(?:Error|Exception|TypeError|SyntaxError|ENOENT|EACCES|HTTP\s+\d{3})\b/i.test(trimmed);
+  return looksTechnical ? "Stopped early" : trimmed;
+}
+
 function formatWorkerDetail(worker: V2WorkerProgressItem): string {
   switch (worker.status) {
     case "done": {
@@ -265,10 +298,8 @@ function formatWorkerDetail(worker: V2WorkerProgressItem): string {
     }
     case "queued":
       return "Queued";
-    case "failed": {
-      const error = worker.error?.trim();
-      return error !== undefined && error !== "" ? error : "Could not finish";
-    }
+    case "failed":
+      return humanizeWorkerError(worker.error);
     case "stopped":
       return "Stopped";
   }
@@ -318,8 +349,10 @@ export function DraftWorkspace({
   const [statusToast, setStatusToast] = useState<string>();
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("draft");
+  const [activeDocTab, setActiveDocTab] = useState<DocTab>("findings");
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | "all">("q-1");
   const [isSourcesOpen, setIsSourcesOpen] = useState(false);
+  const [busySourceRecIds, setBusySourceRecIds] = useState<ReadonlySet<string>>(() => new Set());
   const [isFocusOpen, setIsFocusOpen] = useState(false);
   const [focusInput, setFocusInput] = useState("");
   const [isSavingFocus, setIsSavingFocus] = useState(false);
@@ -356,6 +389,14 @@ export function DraftWorkspace({
   const allowWebSearchRef = useRef(false);
   const workspaceMainRef = useRef<HTMLDivElement>(null);
   const savedScrollTopRef = useRef(0);
+  const activeDocTabRef = useRef<DocTab>(activeDocTab);
+  activeDocTabRef.current = activeDocTab;
+  const tabScrollTopsRef = useRef<Record<DocTab, number>>({
+    findings: 0,
+    hypotheses: 0,
+    recommendations: 0,
+  });
+  const detailOriginTabRef = useRef<DocTab>("findings");
   const lastInspectedClaimIdRef = useRef<string | undefined>(undefined);
   const pendingRunRetryRef = useRef<PendingRunRetry | undefined>(undefined);
   const prevLastErrorRef = useRef<string | undefined>(undefined);
@@ -474,12 +515,16 @@ export function DraftWorkspace({
     setLightboxCheckId(undefined);
     setLightboxZoomActual(false);
     savedScrollTopRef.current = 0;
+    tabScrollTopsRef.current = { findings: 0, hypotheses: 0, recommendations: 0 };
+    detailOriginTabRef.current = "findings";
     setFocusedAskClaimId(undefined);
     setRecentlyAddedFiles([]);
     setConfirmingRemoveSource(undefined);
+    setBusySourceRecIds(new Set());
     setIsSourcesOpen(false);
     setIsWhatChangedOpen(false);
     setActiveTab("draft");
+    setActiveDocTab("findings");
     setSelectedQuestionId("q-1");
 
     let isActive = true;
@@ -561,9 +606,7 @@ export function DraftWorkspace({
 
     const activeClaims = state.evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
     const isUntestedHypothesis = (c: (typeof activeClaims)[number]): boolean =>
-      isUntestedHypothesisTone(
-        resolvePlainOutcomeTone(c, state.evaluated.project.checks, state.evaluated.checkFreshness),
-      );
+      isHypothesisClaim(c, state.evaluated.project.checks, state.evaluated.checkFreshness);
 
     const directFindings = activeClaims.filter(
       (c) =>
@@ -710,10 +753,27 @@ export function DraftWorkspace({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [lightboxCheckId, lightboxFigures, activeLightboxIndex]);
 
+  const handleChangeDocTab = useCallback((nextTab: DocTab) => {
+    const prevTab = activeDocTabRef.current;
+    if (prevTab !== nextTab) {
+      tabScrollTopsRef.current[prevTab] = workspaceMainRef.current?.scrollTop ?? 0;
+    }
+    setActiveDocTab(nextTab);
+    requestAnimationFrame(() => {
+      if (workspaceMainRef.current !== null) {
+        workspaceMainRef.current.scrollTop = tabScrollTopsRef.current[nextTab] ?? 0;
+      }
+    });
+  }, []);
+
   const openDetailView = useCallback(
     (target: DrawerTarget) => {
       if (drawerTarget === undefined && activeTab === "draft") {
-        savedScrollTopRef.current = workspaceMainRef.current?.scrollTop ?? 0;
+        const currentTab = activeDocTabRef.current;
+        const currentTop = workspaceMainRef.current?.scrollTop ?? 0;
+        detailOriginTabRef.current = currentTab;
+        savedScrollTopRef.current = currentTop;
+        tabScrollTopsRef.current[currentTab] = currentTop;
       }
       if (target.claimId !== undefined) {
         lastInspectedClaimIdRef.current = target.claimId;
@@ -731,8 +791,10 @@ export function DraftWorkspace({
   );
 
   const closeDetailView = useCallback(() => {
-    const restoreTop = savedScrollTopRef.current;
+    const originTab = detailOriginTabRef.current;
+    const restoreTop = tabScrollTopsRef.current[originTab] ?? savedScrollTopRef.current;
     const restoreClaimId = lastInspectedClaimIdRef.current ?? drawerTarget?.claimId;
+    setActiveDocTab(originTab);
     setDrawerTarget(undefined);
     requestAnimationFrame(() => {
       if (workspaceMainRef.current !== null) {
@@ -820,12 +882,7 @@ export function DraftWorkspace({
       ) {
         continue;
       }
-      const tone = resolvePlainOutcomeTone(
-        item,
-        state.evaluated.project.checks,
-        state.evaluated.checkFreshness,
-      );
-      if (isUntestedHypothesisTone(tone)) {
+      if (isHypothesisClaim(item, state.evaluated.project.checks, state.evaluated.checkFreshness)) {
         hypotheses.push(item.claim.id);
       } else if (item.claim.relevanceRole === "background") {
         bg.push(item.claim.id);
@@ -868,6 +925,9 @@ export function DraftWorkspace({
       const nextId = navigableClaimIds[nextIdx];
       if (nextId !== undefined) {
         openDetailView({ claimId: nextId, tab: "evidence" });
+        if (workspaceMainRef.current !== null) {
+          workspaceMainRef.current.scrollTop = 0;
+        }
       }
     },
     [currentNavIndex, navigableClaimIds, openDetailView],
@@ -876,8 +936,16 @@ export function DraftWorkspace({
   useEffect(() => {
     if (drawerTarget?.claimId === undefined || navigableClaimIds.length <= 1) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      if (lightboxCheckId !== undefined) return;
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (lightboxCheckId !== undefined || document.querySelector(".v2-lightbox-backdrop") !== null) return;
+      if (
+        document.querySelector(
+          ".v2-detail-inline-form, .v2-dismiss-inline-form, .v2-planned-test-edit-form",
+        ) !== null
+      ) {
+        return;
+      }
       const activeEl = document.activeElement as HTMLElement | null;
       if (
         activeEl !== null &&
@@ -891,13 +959,16 @@ export function DraftWorkspace({
       const idx = navigableClaimIds.indexOf(drawerTarget.claimId!);
       if (idx < 0) return;
       const nextIdx =
-        event.key === "ArrowDown"
+        event.key === "ArrowRight"
           ? Math.min(navigableClaimIds.length - 1, idx + 1)
           : Math.max(0, idx - 1);
       if (nextIdx === idx) return;
       event.preventDefault();
       const nextId = navigableClaimIds[nextIdx]!;
       openDetailView({ claimId: nextId, tab: "evidence" });
+      if (workspaceMainRef.current !== null) {
+        workspaceMainRef.current.scrollTop = 0;
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -1448,21 +1519,33 @@ export function DraftWorkspace({
     }
   }
 
-  async function handleAddRecommendation(recId: string, analyze: boolean) {
+  async function handleAddRecommendation(recId: string) {
     beginAction();
     const beforeRunIds = new Set((state?.activeRuns ?? []).map((run) => run.id));
     try {
       const res = await addV2Recommendation(projectId, recId, {
-        analyze,
+        analyze: true,
+        ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(res.state);
       if (res.ok) {
-        const analysisLaunched =
-          analyze && res.state.activeRuns.some((run) => !beforeRunIds.has(run.id));
-        setStatusToast(analysisLaunched ? "Added and started analysis" : "Added to sources");
+        if (res.alreadyLocal === true) {
+          setStatusToast("Already in Sources.");
+        } else if (res.analysisError !== undefined && res.analysisError.trim() !== "") {
+          setStatusToast(`Added to Sources, but analysis could not start: ${res.analysisError.trim()}`);
+        } else if (res.queuedForAnalysis === true) {
+          setStatusToast("Added. Will be read after the current run.");
+        } else if (
+          res.analysisStarted === true ||
+          res.state.activeRuns.some((run) => !beforeRunIds.has(run.id))
+        ) {
+          setStatusToast("Added and started reading.");
+        } else {
+          setStatusToast("Added to Sources.");
+        }
       } else if (res.reason) {
-        setStatusToast(`Could not download directly (${res.reason}). Use Open link instead.`);
+        setStatusToast(`Could not download directly (${res.reason}). Use Open instead.`);
       }
     } catch (err) {
       failAction((err as Error).message);
@@ -1656,6 +1739,38 @@ export function DraftWorkspace({
     }
   }
 
+  async function handleUpdateRelatedFindings(claimId: string, relatedClaimIds: string[]) {
+    beginAction();
+    try {
+      const updated = await editV2Claim(projectId, claimId, { relatedClaimIds });
+      adoptState(updated);
+    } catch (err) {
+      failAction((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handlePlanTests(claimId: string, explicitQuestionId?: string) {
+    const retry = () => handlePlanTests(claimId, explicitQuestionId);
+    beginAction(retry);
+    try {
+      const planQuestionId = explicitQuestionId ?? resolveQuestionIdForClaim(claimId);
+      const updated = await askV2Project(projectId, {
+        prompt: "Plan concrete, falsifiable tests for this hypothesis against the available files.",
+        claimId,
+        isHypothesis: true,
+        allowWebSearch: false,
+        planOnly: true,
+        ...(planQuestionId !== undefined ? { questionId: planQuestionId } : {}),
+        ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
+      });
+      adoptState(updated);
+    } catch (err) {
+      failAction((err as Error).message, retry);
+      throw err;
+    }
+  }
+
   async function handleTestClaim(claimId: string, explicitQuestionId?: string) {
     const retry = () => handleTestClaim(claimId, explicitQuestionId);
     beginAction(retry);
@@ -1677,53 +1792,34 @@ export function DraftWorkspace({
 
   async function handleAddHypothesis(
     text: string,
-    options?: { explainsClaimId?: string; testImmediately?: boolean },
+    options?: { planTests?: boolean; relatedClaimIds?: string[] },
   ) {
     const trimmed = text.trim();
     if (trimmed === "") return;
     beginAction();
     try {
-      if (options?.testImmediately === true) {
-        if (options.explainsClaimId !== undefined) {
-          const explainQuestionId = resolveQuestionIdForClaim(options.explainsClaimId);
-          const updated = await askV2Project(projectId, {
-            prompt: trimmed,
-            claimId: options.explainsClaimId,
-            isHypothesis: true,
-            allowWebSearch: false,
-            ...(explainQuestionId !== undefined ? { questionId: explainQuestionId } : {}),
-            ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
-          });
-          adoptState(updated);
-          return;
-        }
-        const beforeIds = new Set((state?.evaluated.claims ?? []).map((item) => item.claim.id));
-        const addedState = await addV2Claim(projectId, {
-          text: trimmed,
-          ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
-        });
-        adoptState(addedState);
-        const created = addedState.evaluated.claims.find((item) => !beforeIds.has(item.claim.id));
-        if (created !== undefined) {
-          const createdQuestionId = resolveQuestionIdForClaim(created.claim.id, addedState);
-          await handleTestClaim(created.claim.id, createdQuestionId);
-        } else {
-          const tested = await askV2Project(projectId, {
-            prompt: trimmed,
-            isHypothesis: true,
-            allowWebSearch: false,
-            ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
-            ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
-          });
-          adoptState(tested);
-        }
-        return;
-      }
-      const updated = await addV2Claim(projectId, {
+      const beforeIds = new Set((state?.evaluated.claims ?? []).map((item) => item.claim.id));
+      const relatedClaimIds = options?.relatedClaimIds?.filter((id) => id.trim() !== "");
+      const addedState = await addV2Claim(projectId, {
         text: trimmed,
         ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
+        ...(relatedClaimIds !== undefined && relatedClaimIds.length > 0 ? { relatedClaimIds } : {}),
       });
-      adoptState(updated);
+      adoptState(addedState);
+      if (options?.planTests === true) {
+        const created =
+          addedState.evaluated.claims.find((item) => !beforeIds.has(item.claim.id)) ??
+          [...addedState.evaluated.claims].reverse().find((item) => item.claim.text.trim() === trimmed);
+        if (created !== undefined) {
+          const createdQuestionId = resolveQuestionIdForClaim(created.claim.id, addedState);
+          try {
+            await handlePlanTests(created.claim.id, createdQuestionId);
+          } catch (planErr) {
+            setStatusToast(`Saved hypothesis, but planning could not start: ${(planErr as Error).message}`);
+          }
+          return;
+        }
+      }
       setStatusToast("Added hypothesis.");
     } catch (err) {
       failAction((err as Error).message);
@@ -1999,7 +2095,7 @@ export function DraftWorkspace({
       if (claim !== undefined) {
         const plainTone = resolvePlainOutcomeTone(claim, checks, state.evaluated.checkFreshness);
         const plainLabel = formatPlainOutcomeLabel(claim, checks, state.evaluated.checkFreshness);
-        const isUntestedHyp = isUntestedHypothesisTone(plainTone);
+        const isUntestedHyp = isHypothesisClaim(claim, checks, state.evaluated.checkFreshness);
         if (tr.beforeStatus === undefined) {
           if (isUntestedHyp) {
             statusBadge = "Hypotheses";
@@ -2097,7 +2193,7 @@ export function DraftWorkspace({
     const groups: Array<{
       key: string;
       statusBadge?: string;
-      statusTone?: "good" | "warn" | "danger" | "neutral" | "accent";
+      statusTone?: StatusDotTone;
       items: WhatChangedItem[];
     }> = [];
     const byKey = new Map<string, (typeof groups)[number]>();
@@ -2769,46 +2865,75 @@ export function DraftWorkspace({
                   <ul className="v2-rec-list">
                     {(state.recommendedSources ?? []).map((rec) => {
                       const canDirectAdd = rec.directFetchable !== false;
+                      const isRecBusy = busySourceRecIds.has(rec.id);
+                      const metaParts = [
+                        rec.kind === "table" ? "Dataset" : "Paper",
+                        ...(rec.host !== undefined && rec.host.trim() !== "" ? [rec.host.trim()] : []),
+                        ...(rec.accession !== undefined && rec.accession.trim() !== ""
+                          ? [rec.accession.trim()]
+                          : []),
+                      ];
                       return (
                         <li key={rec.id} className="v2-rec-row">
                           <div className="v2-rec-main">
                             <div className="v2-rec-head">
                               <span className="v2-rec-title">{rec.title}</span>
-                              {rec.host !== undefined && <span className="v2-source-host-badge">{rec.host}</span>}
-                              <span className="v2-rec-kind">{rec.kind === "table" ? "Dataset" : "Paper"}</span>
                             </div>
-                            {rec.forLabel !== undefined && rec.forLabel.trim() !== "" && (
-                              <p className="v2-rec-for-label">For: {rec.forLabel.trim()}</p>
+                            <div className="v2-rec-meta-line">{metaParts.join(" · ")}</div>
+                            {rec.reason.trim() !== "" && (
+                              <p className="v2-rec-reason" title={rec.reason.trim()}>
+                                {rec.reason.trim()}
+                              </p>
                             )}
-                            <p className="v2-rec-reason">{rec.reason}</p>
-                            {rec.fetchNote !== undefined && <p className="v2-rec-note">{rec.fetchNote}</p>}
+                            {rec.directFetchable === false && (
+                              <p className="v2-rec-manual-hint">Download and add via Sources above</p>
+                            )}
+                            {rec.fetchNote !== undefined && rec.fetchNote.trim() !== "" && (
+                              <p className="v2-rec-note">{rec.fetchNote.trim()}</p>
+                            )}
                           </div>
                           <div className="v2-rec-actions">
                             {canDirectAdd && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="v2-btn v2-btn--secondary v2-btn--xs"
-                                  onClick={() => void handleAddRecommendation(rec.id, false).catch(() => {})}
-                                >
-                                  <Plus size={11} aria-hidden="true" />
-                                  Add
-                                </button>
-                                <button
-                                  type="button"
-                                  className="v2-btn v2-btn--secondary v2-btn--xs"
-                                  onClick={() => void handleAddRecommendation(rec.id, true).catch(() => {})}
-                                >
-                                  Add &amp; analyze
-                                </button>
-                              </>
+                              <button
+                                type="button"
+                                className="v2-btn v2-btn--primary v2-btn--xs"
+                                disabled={isRecBusy}
+                                onClick={() => {
+                                  setBusySourceRecIds((prev) => new Set(prev).add(rec.id));
+                                  void handleAddRecommendation(rec.id)
+                                    .catch(() => {})
+                                    .finally(() => {
+                                      setBusySourceRecIds((prev) => {
+                                        const next = new Set(prev);
+                                        next.delete(rec.id);
+                                        return next;
+                                      });
+                                    });
+                                }}
+                              >
+                                {isRecBusy ? (
+                                  <>
+                                    <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                                    Reading…
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus size={11} aria-hidden="true" />
+                                    Add
+                                  </>
+                                )}
+                              </button>
                             )}
                             {isSafeHttpUrl(rec.url) && (
                               <a
                                 href={rec.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="v2-btn v2-btn--ghost v2-btn--xs"
+                                className={
+                                  canDirectAdd
+                                    ? "v2-btn v2-btn--secondary v2-btn--xs"
+                                    : "v2-btn v2-btn--primary v2-btn--xs"
+                                }
                                 onClick={(event) => {
                                   event.preventDefault();
                                   openExternalUrlSafely(rec.url);
@@ -2821,6 +2946,7 @@ export function DraftWorkspace({
                             <button
                               type="button"
                               className="v2-btn v2-btn--ghost v2-btn--xs"
+                              disabled={isRecBusy}
                               onClick={() => void handleDismissRecommendation(rec.id)}
                             >
                               Dismiss
@@ -2907,6 +3033,10 @@ export function DraftWorkspace({
                         <ul className="v2-workers-list" aria-label="Parallel workers">
                           {workers.map((worker) => {
                             const detail = formatWorkerDetail(worker);
+                            const detailTitle =
+                              worker.status === "failed" && worker.error?.trim()
+                                ? worker.error.trim()
+                                : detail;
                             return (
                               <li
                                 key={worker.id}
@@ -2918,7 +3048,7 @@ export function DraftWorkspace({
                                 <span className="v2-worker-title" title={worker.title}>
                                   {worker.title}
                                 </span>
-                                <span className="v2-worker-detail" title={detail}>
+                                <span className="v2-worker-detail" title={detailTitle}>
                                   {detail}
                                 </span>
                               </li>
@@ -3065,10 +3195,11 @@ export function DraftWorkspace({
                 onDismissClaim={handleDismissClaim}
                 onChallengeClaim={handleChallengeClaim}
                 onTestClaim={handleTestClaim}
+                onPlanTests={handlePlanTests}
                 isRunning={isRunningAnything}
                 onUpdatePlannedTests={handleUpdatePlannedTests}
                 onRunPlannedTests={handleRunPlannedTests}
-                onAddHypothesis={handleAddHypothesis}
+                onUpdateRelatedFindings={handleUpdateRelatedFindings}
               />
             ) : (
               <DraftDocument
@@ -3088,6 +3219,8 @@ export function DraftWorkspace({
                 previousQuestion={previousQuestion}
                 recommendedSources={state.recommendedSources ?? []}
                 selectedClaimId={focusedAskClaimId}
+                activeDocTab={activeDocTab}
+                onChangeDocTab={handleChangeDocTab}
                 onUpdateMeta={handleUpdateMeta}
                 onSelectQuestion={handleSelectQuestion}
                 onSelectQuestionTab={handleSelectQuestionTab}
@@ -3129,6 +3262,7 @@ export function DraftWorkspace({
                 }}
                 onChallengeClaim={handleChallengeClaim}
                 onTestClaim={handleTestClaim}
+                onPlanTests={handlePlanTests}
                 onRerunStaleChecks={handleRerunStaleChecks}
                 onTestAllNextTests={handleTestAllNextTests}
                 onSearchForClaim={handleSearchForClaim}
@@ -3142,11 +3276,12 @@ export function DraftWorkspace({
               <div className="v2-figures-back-row">
                 <button
                   type="button"
-                  className="v2-row-action-btn"
+                  className="v2-btn v2-btn--secondary v2-detail-back-btn"
                   onClick={() => setActiveTab("draft")}
+                  title="Back"
                 >
-                  <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
-                  <span>Back to findings</span>
+                  <ArrowLeft size={15} strokeWidth={2.1} aria-hidden="true" />
+                  <span>Back</span>
                 </button>
               </div>
               <FiguresGallery
@@ -3210,7 +3345,7 @@ export function DraftWorkspace({
               placeholder={
                 isRunningAnything
                   ? "Wait for the current run to finish, or click Stop…"
-                  : "Ask a follow-up question, propose a hypothesis, or steer the next run…"
+                  : "Ask a follow-up…"
               }
               aria-label="Ask or steer project"
             />

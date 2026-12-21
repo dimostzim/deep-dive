@@ -932,6 +932,76 @@ function hasMeasuredDataReplication(
   return true;
 }
 
+export function getLinkedFindingIds(
+  claim: Pick<Claim, "explainsClaimId" | "relatedClaimIds">,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushId = (raw: string | undefined): void => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  pushId(claim.explainsClaimId);
+  if (claim.relatedClaimIds !== undefined) {
+    for (const id of claim.relatedClaimIds) {
+      pushId(id);
+    }
+  }
+  return out;
+}
+
+function isCheckIdStale(
+  checkId: string,
+  checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): boolean {
+  if (
+    checkFreshness !== undefined &&
+    Object.hasOwn(checkFreshness, checkId) &&
+    checkFreshness[checkId]?.isStale === true
+  ) {
+    return true;
+  }
+  const check = checks !== undefined && Object.hasOwn(checks, checkId) ? checks[checkId] : undefined;
+  return check?.verdict === "stale";
+}
+
+export function isHypothesisClaim(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): boolean {
+  if (evaluated.claim.retiredAt !== undefined) {
+    return false;
+  }
+  if (evaluated.primaryStatus !== "untested") {
+    return false;
+  }
+  const hasExecutedCheck =
+    evaluated.executedCheckIds !== undefined
+      ? evaluated.executedCheckIds.some((id) => !isCheckIdStale(id, checks, checkFreshness))
+      : evaluated.claim.evidence.some((link) => {
+          const c = checks !== undefined && Object.hasOwn(checks, link.checkId) ? checks[link.checkId] : undefined;
+          return c !== undefined && c.verdict !== "failed" && !isCheckIdStale(c.id, checks, checkFreshness);
+        });
+  if (hasExecutedCheck) {
+    return false;
+  }
+  if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
+    return false;
+  }
+  if (
+    (evaluated.contradictingPassageCheckIds ?? []).some((id) => !isCheckIdStale(id, checks, checkFreshness)) ||
+    evaluated.hasPassageDisagreement === true
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function resolvePlainOutcomeTone(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
@@ -965,6 +1035,9 @@ export function resolvePlainOutcomeTone(
   }
   if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
     return "reported";
+  }
+  if (!isHypothesisClaim(evaluated, checks, checkFreshness)) {
+    return evaluated.predicates.F ? "fragile" : "inconclusive";
   }
   if (getEffectiveNeedsData(evaluated, checks) !== undefined) {
     return "needs-data";
@@ -1329,11 +1402,24 @@ export function formatClaimWhySentence(
       if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
         return "Reported in linked papers; not yet tested against raw data.";
       }
+      if (!isHypothesisClaim(evaluated, checks, checkFreshness)) {
+        if (evaluated.predicates.F) {
+          const firstBreakIt = evaluated.breakItSummaries[0];
+          if (firstBreakIt !== undefined && firstBreakIt.trim() !== "") {
+            return `Depends on an analysis choice: ${conciseClause(formatBreakItLine(resolveInline(firstBreakIt)))}.`;
+          }
+          return "Depends on an analysis choice.";
+        }
+        if (effectiveNeedsData !== undefined) {
+          return `Inconclusive with current files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
+        }
+        return "Completed checks did not establish a clear direction.";
+      }
       if (effectiveNeedsData !== undefined) {
         return `Cannot be decided with these files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
       }
       if (evaluated.hasInconclusiveData === true) {
-        return "Checked against your data; result was inconclusive.";
+        return "Completed checks did not establish a clear direction.";
       }
       if (evaluated.claim.refinedFrom !== undefined) {
         return "Narrowed follow-up; needs independent data before it counts as supported.";
@@ -3116,7 +3202,7 @@ export function renderDraftHtml(
   .pill-status-held, .pill-status-replicated { background: #E6F7F1; color: #007253; border: 1px solid #8CD9C0; }
   .pill-status-reported, .pill-status-observed { background: #E8F4FA; color: #005C8F; border: 1px solid #9BD1EC; }
   .pill-status-needs-data { background: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
-  .pill-status-retired, .pill-status-not-tested, .pill-status-untested { background: #F3F4F6; color: #4B5563; border: 1px solid #D1D5DB; }
+  .pill-status-retired, .pill-status-not-tested, .pill-status-untested, .pill-status-inconclusive { background: #F3F4F6; color: #4B5563; border: 1px solid #D1D5DB; }
   .pill-k { background: #F1F5F9; color: #0F172A; border: 1px solid #CBD5E1; }
   .pill-tone-warn, .pill-warn { background: #FEF3C7; color: #92400E; }
   .pill-tone-danger { background: #FDECEC; color: #B42318; }

@@ -24,7 +24,6 @@ import type {
   V2SourceInfo,
 } from "../../v2/api-types.ts";
 import {
-  classifyRetiredKind,
   formatActiveRunLabelPlain,
   formatClaimProsePlain,
   formatClaimWhySentence,
@@ -34,11 +33,14 @@ import {
   formatRobustnessSummary,
   formatStaleReasonsPlain,
   getEffectiveNeedsData,
+  getLinkedFindingIds,
   hasOpenDirectionBrief,
+  isHypothesisClaim,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
   sanitizeProgressMessage,
   stripClaimProsePrefix,
+  truncatePlainText,
   type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
 import type {
@@ -57,6 +59,8 @@ import type {
   TrackedChange,
 } from "../../v2/types.ts";
 
+export type DocTab = "findings" | "hypotheses" | "recommendations";
+
 export interface DraftDocumentProps {
   evaluated: EvaluatedProject;
   sources: V2SourceInfo[];
@@ -74,6 +78,8 @@ export interface DraftDocumentProps {
   previousQuestion?: string;
   recommendedSources?: RecommendedSourceRecord[];
   selectedClaimId?: string;
+  activeDocTab?: DocTab;
+  onChangeDocTab?: (tab: DocTab) => void;
   onUpdateMeta: (patch: { title?: string; question?: string; scopeNotes?: string }) => Promise<void>;
   onSelectQuestion: (question: string) => Promise<void>;
   onSelectQuestionTab?: (questionId: string | "all") => void;
@@ -87,7 +93,7 @@ export interface DraftDocumentProps {
   onOpenSourcesForData?: (claimId?: string) => void;
   onSearchPapers: () => Promise<void>;
   onRecommendSources?: () => Promise<void>;
-  onAddRecommendation?: (recId: string, analyze: boolean) => Promise<void>;
+  onAddRecommendation?: (recId: string) => Promise<void>;
   onDismissRecommendation?: (recId: string) => Promise<void>;
   onStartIntake: () => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
@@ -99,6 +105,7 @@ export interface DraftDocumentProps {
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
+  onPlanTests?: (claimId: string) => Promise<void>;
   onRerunStaleChecks?: (claimId?: string) => Promise<void>;
   onTestAllNextTests?: () => Promise<void>;
   onSearchForClaim: (claimId: string, kind?: "papers" | "data" | "any") => Promise<void>;
@@ -106,7 +113,7 @@ export interface DraftDocumentProps {
   onStopRuns?: () => void;
   onAddHypothesis?: (
     text: string,
-    options?: { explainsClaimId?: string; testImmediately?: boolean },
+    options?: { planTests?: boolean; relatedClaimIds?: string[] },
   ) => Promise<void>;
 }
 
@@ -313,7 +320,7 @@ function renderClaimProse(
   });
 }
 
-type StatusDotTone = "good" | "warn" | "danger" | "neutral" | "accent";
+type StatusDotTone = "good" | "warn" | "danger" | "inconclusive" | "neutral" | "accent";
 
 function toStatusDotTone(tone: PlainOutcomeTone): StatusDotTone {
   switch (tone) {
@@ -327,8 +334,9 @@ function toStatusDotTone(tone: PlainOutcomeTone): StatusDotTone {
       return "warn";
     case "ruled-out":
       return "danger";
-    case "not-tested":
     case "inconclusive":
+      return "inconclusive";
+    case "not-tested":
     case "retired":
       return "neutral";
   }
@@ -541,10 +549,6 @@ export function renderStructuredOverview(text: string): ReactNode {
   return <p className="v2-source-overview-text">{renderOverviewInline(normalized)}</p>;
 }
 
-export function isUntestedHypothesisTone(tone: PlainOutcomeTone): boolean {
-  return tone === "not-tested" || tone === "needs-data";
-}
-
 export function countCompletedTests(
   evaluatedClaim: EvaluatedClaim,
   checks: Readonly<Record<string, Check>>,
@@ -592,10 +596,7 @@ function partitionDocumentClaims(
       continue;
     }
 
-    const tone = resolvePlainOutcomeTone(item, checks, checkFreshness);
-    // Promotion rule: an item with any completed check or cited paper is a Finding;
-    // an item without completed evidence is an untested Hypothesis.
-    if (isUntestedHypothesisTone(tone)) {
+    if (isHypothesisClaim(item, checks, checkFreshness)) {
       hypothesisClaims.push(item);
     } else if (item.claim.relevanceRole === "background") {
       backgroundFindings.push(item);
@@ -662,6 +663,7 @@ interface ClaimRowActionsProps {
   outcomeTone: PlainOutcomeTone;
   isHypothesis: boolean;
   hasDataCheck: boolean;
+  plannedTestCount?: number;
   isPinned: boolean;
   isBusy: boolean;
   isPinBusy: boolean;
@@ -672,6 +674,7 @@ interface ClaimRowActionsProps {
   };
   onChallenge: () => Promise<void>;
   onTest: () => Promise<void>;
+  onPlanTests?: () => Promise<void>;
   onRerun?: () => Promise<void>;
   onPinToggle: () => Promise<void>;
   onStartEdit: () => void;
@@ -682,12 +685,14 @@ function ClaimRowActions({
   outcomeTone,
   isHypothesis,
   hasDataCheck,
+  plannedTestCount = 0,
   isPinned,
   isBusy,
   isPinBusy,
   needsDataAction,
   onChallenge,
   onTest,
+  onPlanTests,
   onRerun,
   onPinToggle,
   onStartEdit,
@@ -696,6 +701,10 @@ function ClaimRowActions({
   const canStressTest =
     !isHypothesis && hasDataCheck && (outcomeTone === "held" || outcomeTone === "fragile");
   const canRerunStale = !isHypothesis && outcomeTone === "stale" && onRerun !== undefined;
+  const showHypothesisPlan =
+    isHypothesis && outcomeTone !== "needs-data" && plannedTestCount === 0 && onPlanTests !== undefined;
+  const showHypothesisRun =
+    isHypothesis && outcomeTone !== "needs-data" && (plannedTestCount > 0 || onPlanTests === undefined);
   return (
     <div className="v2-row-actions" onClick={(event) => event.stopPropagation()}>
       {canRerunStale && (
@@ -705,7 +714,7 @@ function ClaimRowActions({
           disabled={isBusy}
           onClick={() => void onRerun()}
         >
-          {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+          {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
           Rerun
         </button>
       )}
@@ -718,20 +727,32 @@ function ClaimRowActions({
           onClick={needsDataAction.onClick}
         >
           {(needsDataAction.isBusy === true || isBusy) && (
-            <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+            <Loader2 size={12} className="v2-spin" aria-hidden="true" />
           )}
           {needsDataAction.label}
         </button>
       )}
 
-      {isHypothesis && outcomeTone === "not-tested" && (
+      {showHypothesisPlan && (
+        <button
+          type="button"
+          className="v2-row-action-btn v2-row-action-btn--primary-inline"
+          disabled={isBusy}
+          onClick={() => void onPlanTests!()}
+        >
+          {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
+          Plan tests
+        </button>
+      )}
+
+      {showHypothesisRun && (
         <button
           type="button"
           className="v2-row-action-btn v2-row-action-btn--primary-inline"
           disabled={isBusy}
           onClick={() => void onTest()}
         >
-          {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+          {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
           Run
         </button>
       )}
@@ -740,11 +761,11 @@ function ClaimRowActions({
         <div className="v2-hover-explain-anchor">
           <button
             type="button"
-            className="v2-row-action-btn"
+            className="v2-row-action-btn v2-row-action-btn--primary-inline"
             disabled={isBusy}
             onClick={() => void onChallenge()}
           >
-            {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+            {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
             Stress-test
           </button>
           <div className="v2-hover-explain v2-hover-explain--right v2-hover-explain--compact" role="tooltip">
@@ -758,7 +779,7 @@ function ClaimRowActions({
       <div className="v2-hover-explain-anchor">
         <button
           type="button"
-          className="v2-row-action-btn"
+          className={isPinned ? "v2-row-action-btn v2-row-action-btn--pinned" : "v2-row-action-btn"}
           disabled={isPinBusy}
           onClick={() => void onPinToggle()}
         >
@@ -791,35 +812,47 @@ function ClaimRowActions({
 
 interface AddHypothesisFormProps {
   placeholder: string;
-  explainsClaimId?: string;
+  availableFindings: readonly EvaluatedClaim[];
+  checks: Record<string, Check>;
+  checkFreshness: Readonly<Record<string, CheckFreshness>>;
   onAddHypothesis?: (
     text: string,
-    options?: { explainsClaimId?: string; testImmediately?: boolean },
+    options?: { planTests?: boolean; relatedClaimIds?: string[] },
   ) => Promise<void>;
   onClose: () => void;
 }
 
 function AddHypothesisForm({
   placeholder,
-  explainsClaimId,
+  availableFindings,
+  checks,
+  checkFreshness,
   onAddHypothesis,
   onClose,
 }: AddHypothesisFormProps) {
   const [text, setText] = useState("");
-  const [submittingMode, setSubmittingMode] = useState<"add" | "test">();
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
+  const [submittingMode, setSubmittingMode] = useState<"save" | "plan">();
   const [error, setError] = useState<string>();
 
-  async function submit(testImmediately: boolean) {
+  function toggleFinding(findingId: string) {
+    setSelectedFindingIds((prev) =>
+      prev.includes(findingId) ? prev.filter((id) => id !== findingId) : [...prev, findingId],
+    );
+  }
+
+  async function submit(planTests: boolean) {
     const trimmed = text.trim();
     if (trimmed === "" || submittingMode !== undefined) return;
-    setSubmittingMode(testImmediately ? "test" : "add");
+    setSubmittingMode(planTests ? "plan" : "save");
     setError(undefined);
     try {
       await onAddHypothesis?.(trimmed, {
-        ...(explainsClaimId !== undefined ? { explainsClaimId } : {}),
-        testImmediately,
+        planTests,
+        ...(selectedFindingIds.length > 0 ? { relatedClaimIds: selectedFindingIds } : {}),
       });
       setText("");
+      setSelectedFindingIds([]);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -837,41 +870,75 @@ function AddHypothesisForm({
       onClick={(event) => event.stopPropagation()}
       onSubmit={(event) => {
         event.preventDefault();
-        void submit(false);
+        void submit(true);
       }}
     >
-      <input
-        type="text"
-        className="v2-input v2-add-hypothesis-input"
-        value={text}
-        disabled={isBusy}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.stopPropagation();
-            onClose();
-          }
-        }}
-        placeholder={placeholder}
-        aria-label={placeholder}
-        autoFocus
-      />
-      <button type="submit" className="v2-btn v2-btn--secondary v2-btn--xs" disabled={!canSubmit}>
-        {submittingMode === "add" && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
-        Add
-      </button>
-      <button
-        type="button"
-        className="v2-btn v2-btn--primary v2-btn--xs"
-        disabled={!canSubmit}
-        onClick={() => void submit(true)}
-      >
-        {submittingMode === "test" && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
-        Add &amp; run
-      </button>
-      <button type="button" className="v2-btn v2-btn--ghost v2-btn--xs" disabled={isBusy} onClick={onClose}>
-        Cancel
-      </button>
+      <div className="v2-add-hypothesis-row">
+        <input
+          type="text"
+          className="v2-input v2-add-hypothesis-input"
+          value={text}
+          disabled={isBusy}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              onClose();
+            }
+          }}
+          placeholder={placeholder}
+          aria-label={placeholder}
+          autoFocus
+        />
+      </div>
+
+      {availableFindings.length > 0 && (
+        <div className="v2-related-findings-picker">
+          <span className="v2-related-findings-picker-label">
+            Related findings (optional)
+            {selectedFindingIds.length > 0 ? ` · ${selectedFindingIds.length} selected` : ""}
+          </span>
+          <div className="v2-related-findings-checklist" role="group" aria-label="Related findings">
+            {availableFindings.map((finding) => {
+              const checked = selectedFindingIds.includes(finding.claim.id);
+              const label = truncatePlainText(
+                formatClaimProsePlain(finding, checks, checkFreshness),
+                96,
+              );
+              return (
+                <label key={finding.claim.id} className="v2-related-finding-option">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={isBusy}
+                    onChange={() => toggleFinding(finding.claim.id)}
+                  />
+                  <span>{label}</span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="v2-add-hypothesis-actions">
+        <button type="submit" className="v2-btn v2-btn--primary v2-btn--xs" disabled={!canSubmit}>
+          {submittingMode === "plan" && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+          Add &amp; plan tests
+        </button>
+        <button
+          type="button"
+          className="v2-btn v2-btn--secondary v2-btn--xs"
+          disabled={!canSubmit}
+          onClick={() => void submit(false)}
+        >
+          {submittingMode === "save" && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+          Save only
+        </button>
+        <button type="button" className="v2-btn v2-btn--ghost v2-btn--xs" disabled={isBusy} onClick={onClose}>
+          Cancel
+        </button>
+      </div>
       {error !== undefined && <p className="v2-inline-error">{error}</p>}
     </form>
   );
@@ -970,21 +1037,21 @@ interface HypothesisRowProps {
   evaluatedClaim: EvaluatedClaim;
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
-  figureByCheckId: ReadonlyMap<string, V2FigureItem>;
   pendingUpdates: TrackedChange[];
+  linkedFindingCount: number;
   selectedClaimId?: string;
   allowWebSearch: boolean;
-  isRunningThisRow: boolean;
+  activeRunForRow?: V2ActiveRunReport;
   isBusy: boolean;
   isPinBusy: boolean;
   resolvingChangeIds: ReadonlySet<string>;
   onInspectClaim: (claimId: string, checkId?: string) => void;
   onInspectLiveValue: (claimId: string, checkId: string) => void;
-  onOpenFigureLightbox?: (checkId: string) => void;
   onOpenSourcesForData?: (claimId?: string) => void;
   onFindDataOnline?: () => Promise<void>;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
+  onPlanTests?: (claimId: string) => Promise<void>;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onDismissClaim: (claimId: string, reason?: string) => Promise<void>;
@@ -996,21 +1063,21 @@ function HypothesisRow({
   evaluatedClaim,
   checks,
   checkFreshness,
-  figureByCheckId,
   pendingUpdates,
+  linkedFindingCount,
   selectedClaimId,
   allowWebSearch,
-  isRunningThisRow,
+  activeRunForRow,
   isBusy,
   isPinBusy,
   resolvingChangeIds,
   onInspectClaim,
   onInspectLiveValue,
-  onOpenFigureLightbox,
   onOpenSourcesForData,
   onFindDataOnline,
   onChallengeClaim,
   onTestClaim,
+  onPlanTests,
   onPinClaim,
   onEditClaim,
   onDismissClaim,
@@ -1032,15 +1099,17 @@ function HypothesisRow({
   const tone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
   const effectiveNeedsData = tone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
-  const hasRerunDataCheck = claimHasRerunDataCheck(evaluatedClaim, checks);
-  const primaryFig = findPrimaryFigure(evaluatedClaim, figureByCheckId);
   const plannedTestCount = evaluatedClaim.claim.plannedTests?.length ?? 0;
+  const isRunningThisRow = activeRunForRow !== undefined;
+  const isPlanningRun =
+    isRunningThisRow &&
+    (/\bplan/i.test(activeRunForRow.label) || /\bplan/i.test(activeRunForRow.progress));
 
   const needsDataAction =
     effectiveNeedsData !== undefined
       ? allowWebSearch && onFindDataOnline !== undefined
         ? {
-            label: "Find data online",
+            label: "Find data",
             onClick: () => void onFindDataOnline(),
             isBusy: isBusy || isRunningThisRow,
           }
@@ -1110,15 +1179,14 @@ function HypothesisRow({
         }
       }}
     >
-      {(effectiveNeedsData !== undefined || isPinned || isRunningThisRow) && (
+      {(effectiveNeedsData !== undefined || isPinned || linkedFindingCount > 0) && (
         <div className="v2-finding-head v2-next-test-head">
           <div className="v2-finding-badges">
             {effectiveNeedsData !== undefined && <StatusDot tone="needs-data" label="Needs data" />}
             {isPinned && <PinnedIndicator />}
-            {isRunningThisRow && (
-              <span className="v2-next-test-running" role="status">
-                <Loader2 size={11} className="v2-spin" aria-hidden="true" />
-                <span>Running…</span>
+            {linkedFindingCount > 0 && (
+              <span className="v2-hypothesis-linked-badge">
+                Linked to {linkedFindingCount} {linkedFindingCount === 1 ? "finding" : "findings"}
               </span>
             )}
           </div>
@@ -1166,17 +1234,21 @@ function HypothesisRow({
         </p>
       )}
 
-      {plannedTestCount > 0 && !isEditing && (
-        <p className="v2-hypothesis-planned-count">
-          {plannedTestCount} {plannedTestCount === 1 ? "test" : "tests"} planned
-        </p>
-      )}
-
-      {effectiveNeedsData !== undefined && (
-        <p className="v2-next-test-gap">
-          {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
-        </p>
-      )}
+      {!isEditing &&
+        (isRunningThisRow ? (
+          <p className="v2-next-test-running" role="status">
+            <Loader2 size={12} className="v2-spin" aria-hidden="true" />
+            <span>{isPlanningRun ? "Planning tests…" : "Running…"}</span>
+          </p>
+        ) : effectiveNeedsData !== undefined ? (
+          <p className="v2-next-test-gap">
+            {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
+          </p>
+        ) : plannedTestCount > 0 ? (
+          <p className="v2-hypothesis-planned-count">
+            {plannedTestCount} {plannedTestCount === 1 ? "test" : "tests"} planned
+          </p>
+        ) : null)}
 
       {!isRetired && !isEditing && (
         <div className="v2-next-test-actions">
@@ -1184,12 +1256,14 @@ function HypothesisRow({
             outcomeTone={tone}
             isHypothesis={true}
             hasDataCheck={hasDataCheck}
+            plannedTestCount={plannedTestCount}
             isPinned={isPinned}
             isBusy={isBusy || isRunningThisRow}
             isPinBusy={isPinBusy}
             needsDataAction={needsDataAction}
             onChallenge={() => onChallengeClaim(claimId)}
             onTest={() => onTestClaim(claimId)}
+            {...(onPlanTests !== undefined ? { onPlanTests: () => onPlanTests(claimId) } : {})}
             onPinToggle={() => onPinClaim(claimId, !isPinned)}
             onStartEdit={() => {
               setEditDraft(evaluatedClaim.claim.text);
@@ -1203,23 +1277,6 @@ function HypothesisRow({
           />
         </div>
       )}
-
-      {primaryFig?.figureUrl !== undefined && (() => {
-        const figTitle = resolveTextWithLiveValues(primaryFig.checkTitle, checks, { checkFreshness });
-        return (
-          <button
-            type="button"
-            className="v2-hyp-fig-thumb"
-            onClick={(event) => {
-              event.stopPropagation();
-              onOpenFigureLightbox?.(primaryFig.checkId);
-            }}
-            aria-label={`Open figure ${figTitle}`}
-          >
-            <img src={primaryFig.figureUrl} alt={figTitle} loading="lazy" />
-          </button>
-        );
-      })()}
 
       {isDismissOpen && (
         <form
@@ -1338,8 +1395,9 @@ function FindingCard({
   const outcomeTone = resolvePlainOutcomeTone(evaluatedClaim, checks, checkFreshness);
   const outcomeLabel = formatPlainOutcomeLabel(evaluatedClaim, checks, checkFreshness);
   const evidenceSource = formatEvidenceSourceLabel(evaluatedClaim, checks);
+  const cleanedEvidenceSource = evidenceSource === "Data check" ? undefined : evidenceSource;
   const testSummary = formatFindingTestSummary(evaluatedClaim, checks);
-  const statusSuffix = testSummary ?? evidenceSource;
+  const statusSuffix = testSummary ?? cleanedEvidenceSource;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
   const hasRerunDataCheck = claimHasRerunDataCheck(evaluatedClaim, checks);
   const effectiveNeedsData =
@@ -1956,11 +2014,6 @@ function DirectionGrillCard({
   );
 }
 
-const HYPOTHESES_PREVIEW_LIMIT = 5;
-const RECOMMENDATIONS_PREVIEW_LIMIT = 5;
-
-type NarrowWorkspaceTab = "findings" | "hypotheses" | "recommended";
-
 function isSafeHttpUrl(url: string | undefined): url is string {
   if (url === undefined) return false;
   return /^https?:\/\//i.test(url.trim());
@@ -1969,7 +2022,7 @@ function isSafeHttpUrl(url: string | undefined): url is string {
 interface RecommendationListProps {
   recommendations: readonly RecommendedSourceRecord[];
   busyRecIds: ReadonlySet<string>;
-  onAddRecommendation?: (recId: string, analyze: boolean) => Promise<void>;
+  onAddRecommendation?: (recId: string) => Promise<void>;
   onDismissRecommendation?: (recId: string) => Promise<void>;
   onMarkRecBusy: (recId: string, busy: boolean) => void;
 }
@@ -1981,10 +2034,10 @@ function RecommendationList({
   onDismissRecommendation,
   onMarkRecBusy,
 }: RecommendationListProps) {
-  function runAdd(recId: string, analyze: boolean) {
+  function runAdd(recId: string) {
     if (onAddRecommendation === undefined) return;
     onMarkRecBusy(recId, true);
-    void onAddRecommendation(recId, analyze)
+    void onAddRecommendation(recId)
       .catch(() => {})
       .finally(() => onMarkRecBusy(recId, false));
   }
@@ -1995,54 +2048,61 @@ function RecommendationList({
         const isRecBusy = busyRecIds.has(rec.id);
         const canDirectAdd = rec.directFetchable !== false && onAddRecommendation !== undefined;
         const safeUrl = isSafeHttpUrl(rec.url) ? rec.url : undefined;
-        const forLabel = rec.forLabel?.trim();
+        const metaParts = [
+          rec.kind === "table" ? "Dataset" : "Paper",
+          ...(rec.host !== undefined && rec.host.trim() !== "" ? [rec.host.trim()] : []),
+          ...(rec.accession !== undefined && rec.accession.trim() !== "" ? [rec.accession.trim()] : []),
+        ];
         return (
           <li key={rec.id} className="v2-rec-row">
             <div className="v2-rec-main">
               <div className="v2-rec-head">
                 <span className="v2-rec-title">{rec.title}</span>
               </div>
-              <div className="v2-rec-meta">
-                {rec.host !== undefined && <span className="v2-source-host-badge">{rec.host}</span>}
-                {rec.accession !== undefined && (
-                  <span className="v2-source-host-badge">{rec.accession}</span>
-                )}
-                <span className="v2-rec-kind">{rec.kind === "table" ? "Dataset" : "Paper"}</span>
-              </div>
-              {forLabel !== undefined && forLabel !== "" && (
-                <p className="v2-rec-for-label">For: {forLabel}</p>
+              <div className="v2-rec-meta-line">{metaParts.join(" · ")}</div>
+              {rec.reason.trim() !== "" && (
+                <p className="v2-rec-reason" title={rec.reason.trim()}>
+                  {rec.reason.trim()}
+                </p>
               )}
-              {rec.reason.trim() !== "" && <p className="v2-rec-reason">{rec.reason}</p>}
-              {rec.fetchNote !== undefined && <p className="v2-rec-note">{rec.fetchNote}</p>}
+              {rec.directFetchable === false && (
+                <p className="v2-rec-manual-hint">Download and add via Sources above</p>
+              )}
+              {rec.fetchNote !== undefined && rec.fetchNote.trim() !== "" && (
+                <p className="v2-rec-note">{rec.fetchNote.trim()}</p>
+              )}
             </div>
             <div className="v2-rec-actions">
               {canDirectAdd && (
-                <>
-                  <button
-                    type="button"
-                    className="v2-btn v2-btn--secondary v2-btn--xs"
-                    disabled={isRecBusy}
-                    onClick={() => runAdd(rec.id, false)}
-                  >
-                    {isRecBusy ? <Loader2 size={11} className="v2-spin" aria-hidden="true" /> : <Plus size={11} aria-hidden="true" />}
-                    Add
-                  </button>
-                  <button
-                    type="button"
-                    className="v2-btn v2-btn--secondary v2-btn--xs"
-                    disabled={isRecBusy}
-                    onClick={() => runAdd(rec.id, true)}
-                  >
-                    Add &amp; analyze
-                  </button>
-                </>
+                <button
+                  type="button"
+                  className="v2-btn v2-btn--primary v2-btn--xs"
+                  disabled={isRecBusy}
+                  onClick={() => runAdd(rec.id)}
+                >
+                  {isRecBusy ? (
+                    <>
+                      <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                      Reading…
+                    </>
+                  ) : (
+                    <>
+                      <Plus size={11} aria-hidden="true" />
+                      Add
+                    </>
+                  )}
+                </button>
               )}
               {safeUrl !== undefined && (
                 <a
                   href={safeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="v2-btn v2-btn--ghost v2-btn--xs"
+                  className={
+                    canDirectAdd
+                      ? "v2-btn v2-btn--secondary v2-btn--xs"
+                      : "v2-btn v2-btn--primary v2-btn--xs"
+                  }
                   onClick={(event) => {
                     event.preventDefault();
                     openExternalUrlSafely(safeUrl);
@@ -2087,6 +2147,8 @@ export function DraftDocument({
   previousQuestion,
   recommendedSources = [],
   selectedClaimId,
+  activeDocTab,
+  onChangeDocTab,
   onUpdateMeta,
   onSelectQuestion,
   onSelectQuestionTab,
@@ -2110,6 +2172,7 @@ export function DraftDocument({
   onInspectLiveValue,
   onChallengeClaim,
   onTestClaim,
+  onPlanTests,
   onRerunStaleChecks,
   onTestAllNextTests,
   onSearchForClaim,
@@ -2138,10 +2201,17 @@ export function DraftDocument({
   const [isRerunningStaleAnswer, setIsRerunningStaleAnswer] = useState(false);
   const [busyRecIds, setBusyRecIds] = useState<ReadonlySet<string>>(() => new Set());
   const [isAddingTopHypothesis, setIsAddingTopHypothesis] = useState(false);
-  const [showAllHypotheses, setShowAllHypotheses] = useState(false);
-  const [showAllRecommendations, setShowAllRecommendations] = useState(false);
   const [isResolvingQuestionSuggestion, setIsResolvingQuestionSuggestion] = useState(false);
-  const [narrowTab, setNarrowTab] = useState<NarrowWorkspaceTab>("findings");
+  const [internalDocTab, setInternalDocTab] = useState<DocTab>("findings");
+
+  const currentDocTab: DocTab = activeDocTab ?? internalDocTab;
+  const selectDocTab = (tab: DocTab) => {
+    if (onChangeDocTab !== undefined) {
+      onChangeDocTab(tab);
+    } else {
+      setInternalDocTab(tab);
+    }
+  };
 
   const projectQuestions = useMemo((): ProjectQuestion[] => {
     const raw =
@@ -2553,13 +2623,25 @@ export function DraftDocument({
     [activeRuns],
   );
 
-  const runningClaimIds = useMemo(() => {
-    const ids = new Set<string>();
+  const activeRunByClaimId = useMemo(() => {
+    const map = new Map<string, V2ActiveRunReport>();
     for (const run of activeRuns) {
-      if (run.claimId !== undefined) ids.add(run.claimId);
+      if (run.claimId !== undefined && !map.has(run.claimId)) {
+        map.set(run.claimId, run);
+      }
+    }
+    return map;
+  }, [activeRuns]);
+
+  const activeFindingIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of activeClaims) {
+      if (!isHypothesisClaim(item, project.checks, evaluated.checkFreshness)) {
+        ids.add(item.claim.id);
+      }
     }
     return ids;
-  }, [activeRuns]);
+  }, [activeClaims, project.checks, evaluated.checkFreshness]);
 
   const hasAnyContent =
     evaluated.claims.length > 0 || legacyAddClaimChanges.length > 0;
@@ -2659,7 +2741,7 @@ export function DraftDocument({
   }
 
   return (
-    <div className={hasAnyContent ? "v2-draft-page v2-draft-page--with-rail" : "v2-draft-page"}>
+    <div className="v2-draft-page">
       <header className="v2-doc-header">
         {showBlankQuestionPicker ? (
           <section className="v2-suggested-questions-block" aria-label="Choose a question">
@@ -3281,22 +3363,14 @@ export function DraftDocument({
 
       {hasAnyContent && (() => {
         const runnableHypotheses = hypothesisClaims.filter(
-          (item) => resolvePlainOutcomeTone(item, project.checks, evaluated.checkFreshness) === "not-tested",
+          (item) => resolvePlainOutcomeTone(item, project.checks, evaluated.checkFreshness) !== "needs-data",
         );
-        const visibleHypotheses = showAllHypotheses
-          ? hypothesisClaims
-          : hypothesisClaims.slice(0, HYPOTHESES_PREVIEW_LIMIT);
-        const visibleRecommendations = showAllRecommendations
-          ? recommendedSources
-          : recommendedSources.slice(0, RECOMMENDATIONS_PREVIEW_LIMIT);
+        const linkableFindingsForCurrentQuestion = [...mainFindings, ...backgroundFindings];
 
-        const findingsColumn = (
-          <div className="v2-findings-main-col">
+        const findingsPanel = (
+          <div className="v2-doc-tab-panel v2-findings-main-col" role="tabpanel" aria-label="Findings">
             {mainFindings.length > 0 ? (
               <section className="v2-findings-section v2-findings-stream" aria-label="Findings">
-                <div className="v2-section-heading-row">
-                  <h2 className="v2-section-title">Findings</h2>
-                </div>
                 {mainFindings.map((claim) => (
                   <FindingCard
                     key={claim.claim.id}
@@ -3332,16 +3406,13 @@ export function DraftDocument({
                 ))}
               </section>
             ) : (
-              hasMultipleQuestions &&
-              effectiveSelectedQuestionId !== "all" &&
               backgroundFindings.length === 0 &&
               retiredOtherClaims.length === 0 && (
                 <section className="v2-findings-section" aria-label="Findings">
-                  <div className="v2-section-heading-row">
-                    <h2 className="v2-section-title">Findings</h2>
-                  </div>
                   <p className="v2-rail-empty-note">
-                    No findings for {activeQuestionLabel ?? "this question"} yet.
+                    {hasMultipleQuestions && effectiveSelectedQuestionId !== "all"
+                      ? `No findings for ${activeQuestionLabel ?? "this question"} yet.`
+                      : "No findings yet."}
                   </p>
                 </section>
               )
@@ -3469,8 +3540,12 @@ export function DraftDocument({
           </div>
         );
 
-        const hypothesesSection = (
-          <section className="v2-rail-section v2-hypotheses-rail-section" aria-label="Hypotheses">
+        const hypothesesPanel = (
+          <section
+            className="v2-doc-tab-panel v2-tab-section v2-hypotheses-section"
+            role="tabpanel"
+            aria-label="Hypotheses"
+          >
             <div className="v2-section-heading-row">
               <div className="v2-section-title-row">
                 <h2 className="v2-section-title">Hypotheses</h2>
@@ -3512,6 +3587,9 @@ export function DraftDocument({
             {isAddingTopHypothesis && (
               <AddHypothesisForm
                 placeholder="Propose a hypothesis…"
+                availableFindings={linkableFindingsForCurrentQuestion}
+                checks={project.checks}
+                checkFreshness={evaluated.checkFreshness}
                 onAddHypothesis={onAddHypothesis}
                 onClose={() => setIsAddingTopHypothesis(false)}
               />
@@ -3522,59 +3600,60 @@ export function DraftDocument({
                 <p className="v2-rail-empty-note">No open hypotheses.</p>
               )
             ) : (
-              <>
-                <div className="v2-findings-stream v2-rail-list">
-                  {visibleHypotheses.map((hyp) => (
+              <div className="v2-findings-stream">
+                {hypothesisClaims.map((hyp) => {
+                  const linkedFindingCount = getLinkedFindingIds(hyp.claim).filter((id) =>
+                    activeFindingIdSet.has(id),
+                  ).length;
+                  return (
                     <HypothesisRow
                       key={hyp.claim.id}
                       evaluatedClaim={hyp}
                       checks={project.checks}
                       checkFreshness={evaluated.checkFreshness}
-                      figureByCheckId={figureByCheckId}
                       pendingUpdates={pendingByClaimId.get(hyp.claim.id) ?? []}
+                      linkedFindingCount={linkedFindingCount}
                       selectedClaimId={selectedClaimId}
                       allowWebSearch={allowWebSearch}
-                      isRunningThisRow={runningClaimIds.has(hyp.claim.id)}
+                      activeRunForRow={activeRunByClaimId.get(hyp.claim.id)}
                       isBusy={busyClaimIds.has(hyp.claim.id)}
                       isPinBusy={pinBusyClaimIds.has(hyp.claim.id)}
                       resolvingChangeIds={resolvingChangeIds}
                       onInspectClaim={onInspectClaim}
                       onInspectLiveValue={onInspectLiveValue}
-                      onOpenFigureLightbox={onOpenFigureLightbox}
                       onOpenSourcesForData={onOpenSourcesForData}
                       onFindDataOnline={() =>
                         runBusyClaimAction(hyp.claim.id, () => onSearchForClaim(hyp.claim.id, "data"))
                       }
                       onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
                       onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
+                      {...(onPlanTests !== undefined
+                        ? {
+                            onPlanTests: (id: string) => runBusyClaimAction(id, () => onPlanTests(id)),
+                          }
+                        : {})}
                       onPinClaim={handlePin}
                       onEditClaim={onEditClaim}
                       onDismissClaim={onDismissClaim}
                       onAcceptChange={handleAccept}
                       onRejectChange={handleReject}
                     />
-                  ))}
-                </div>
-
-                {hypothesisClaims.length > HYPOTHESES_PREVIEW_LIMIT && (
-                  <button
-                    type="button"
-                    className="v2-row-action-btn v2-rail-show-all-btn"
-                    onClick={() => setShowAllHypotheses((expanded) => !expanded)}
-                  >
-                    {showAllHypotheses ? "Show fewer" : `Show all (${hypothesisClaims.length})`}
-                  </button>
-                )}
-              </>
+                  );
+                })}
+              </div>
             )}
           </section>
         );
 
-        const recommendationsSection = (
-          <section className="v2-rail-section v2-recommendations-section" aria-label="Recommended papers & data">
+        const recommendationsPanel = (
+          <section
+            className="v2-doc-tab-panel v2-tab-section v2-recommendations-section v2-recommendations-section--tab"
+            role="tabpanel"
+            aria-label="Papers & data"
+          >
             <div className="v2-section-heading-row">
               <div className="v2-section-title-row">
-                <h2 className="v2-section-title">Recommended papers &amp; data</h2>
+                <h2 className="v2-section-title">Papers &amp; data</h2>
                 {recommendedSources.length > 0 && (
                   <span className="v2-count-pill">{recommendedSources.length}</span>
                 )}
@@ -3611,26 +3690,13 @@ export function DraftDocument({
             )}
 
             {recommendedSources.length > 0 ? (
-              <>
-                <RecommendationList
-                  recommendations={visibleRecommendations}
-                  busyRecIds={busyRecIds}
-                  onAddRecommendation={onAddRecommendation}
-                  onDismissRecommendation={onDismissRecommendation}
-                  onMarkRecBusy={markRecBusy}
-                />
-                {recommendedSources.length > RECOMMENDATIONS_PREVIEW_LIMIT && (
-                  <button
-                    type="button"
-                    className="v2-row-action-btn v2-rail-show-all-btn"
-                    onClick={() => setShowAllRecommendations((expanded) => !expanded)}
-                  >
-                    {showAllRecommendations
-                      ? "Show fewer"
-                      : `Show all (${recommendedSources.length})`}
-                  </button>
-                )}
-              </>
+              <RecommendationList
+                recommendations={recommendedSources}
+                busyRecIds={busyRecIds}
+                onAddRecommendation={onAddRecommendation}
+                onDismissRecommendation={onDismissRecommendation}
+                onMarkRecBusy={markRecBusy}
+              />
             ) : !allowWebSearch ? (
               <p className="v2-rail-empty-note">
                 Web search is off.{" "}
@@ -3653,55 +3719,51 @@ export function DraftDocument({
 
         return (
           <>
-            <div className="v2-narrow-rail-tabs" role="tablist" aria-label="Workspace sections">
+            <div className="v2-doc-tabs" role="tablist" aria-label="Workspace sections">
               <button
                 type="button"
                 role="tab"
-                aria-selected={narrowTab === "findings"}
+                aria-selected={currentDocTab === "findings"}
                 className={
-                  narrowTab === "findings"
-                    ? "v2-narrow-tab-btn v2-narrow-tab-btn--active"
-                    : "v2-narrow-tab-btn"
+                  currentDocTab === "findings"
+                    ? "v2-doc-tab-btn v2-doc-tab-btn--active"
+                    : "v2-doc-tab-btn"
                 }
-                onClick={() => setNarrowTab("findings")}
+                onClick={() => selectDocTab("findings")}
               >
                 Findings ({mainFindings.length})
               </button>
               <button
                 type="button"
                 role="tab"
-                aria-selected={narrowTab === "hypotheses"}
+                aria-selected={currentDocTab === "hypotheses"}
                 className={
-                  narrowTab === "hypotheses"
-                    ? "v2-narrow-tab-btn v2-narrow-tab-btn--active"
-                    : "v2-narrow-tab-btn"
+                  currentDocTab === "hypotheses"
+                    ? "v2-doc-tab-btn v2-doc-tab-btn--active"
+                    : "v2-doc-tab-btn"
                 }
-                onClick={() => setNarrowTab("hypotheses")}
+                onClick={() => selectDocTab("hypotheses")}
               >
                 Hypotheses ({hypothesisClaims.length})
               </button>
               <button
                 type="button"
                 role="tab"
-                aria-selected={narrowTab === "recommended"}
+                aria-selected={currentDocTab === "recommendations"}
                 className={
-                  narrowTab === "recommended"
-                    ? "v2-narrow-tab-btn v2-narrow-tab-btn--active"
-                    : "v2-narrow-tab-btn"
+                  currentDocTab === "recommendations"
+                    ? "v2-doc-tab-btn v2-doc-tab-btn--active"
+                    : "v2-doc-tab-btn"
                 }
-                onClick={() => setNarrowTab("recommended")}
+                onClick={() => selectDocTab("recommendations")}
               >
-                Recommended ({recommendedSources.length})
+                Papers &amp; data ({recommendedSources.length})
               </button>
             </div>
 
-            <div className="v2-findings-rail-layout" data-narrow-tab={narrowTab}>
-              {findingsColumn}
-              <aside className="v2-workspace-rail" aria-label="Hypotheses and recommendations">
-                {hypothesesSection}
-                {recommendationsSection}
-              </aside>
-            </div>
+            {currentDocTab === "findings" && findingsPanel}
+            {currentDocTab === "hypotheses" && hypothesesPanel}
+            {currentDocTab === "recommendations" && recommendationsPanel}
           </>
         );
       })()}
