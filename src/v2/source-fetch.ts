@@ -250,7 +250,7 @@ function verifyPdfIdentityOnFirstPages(pagesText: string, title: string, doi?: s
       matchedWordCount += 1;
     }
   }
-  const requiredMatches = Math.min(3, significantWords.length);
+  const requiredMatches = Math.max(Math.min(3, significantWords.length), Math.ceil(significantWords.length * 0.6));
   if (matchedWordCount >= requiredMatches) {
     return { matched: true };
   }

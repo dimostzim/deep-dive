@@ -632,9 +632,42 @@ test("Audit #3: runDataCheck refreshes CSV provenance on source change and clear
       params: { input_file: "growth-rates.csv", min_rise_pct: 10 },
     });
     const multiRun = await runDataCheck(projectDir, "chk-multi");
+    // Mixed tabular + non-tabular check: stale unitIds and stale fingerprints are cleared,
+    // fresh CSV fingerprints are extracted for overlap detection, and rowFingerprintsTruncated
+    // is marked true so the uninspected non-tabular input can never be treated as disjoint.
     assert.deepEqual(multiRun.check.dataUnit.unitIds, []);
-    assert.deepEqual(multiRun.check.dataUnit.rowFingerprintCounts, {});
+    assert.equal(multiRun.check.dataUnit.rowFingerprintCounts["stale-fp"], undefined);
+    assert.equal(Object.keys(multiRun.check.dataUnit.rowFingerprintCounts).length, 6);
+    assert.equal(multiRun.check.dataUnit.rowFingerprintsTruncated, true);
     assert.equal(multiRun.check.dataUnit.inputHashes.length, 2);
+
+    // Pure non-CSV check: stale unitIds and rowFingerprintCounts are both cleared completely.
+    const nonCsvCheck: Check = {
+      ...proj.checks["chk-primary"]!,
+      id: "chk-noncsv",
+      declaredInputs: ["extra.txt"],
+      scriptPath: "checks/chk-noncsv/script.py",
+      paramsPath: "checks/chk-noncsv/params.json",
+      outDir: "checks/chk-noncsv/out",
+      dataUnit: {
+        unitKind: "global",
+        unitColumn: "plate",
+        unitIds: ["STALE_P1"],
+        inputHashes: ["old-stale-hash"],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: { "stale-fp": 1 },
+      },
+      lastRun: undefined,
+    };
+    await writeCheckFiles(projectDir, nonCsvCheck, {
+      script: GROWTH_CHECK_SCRIPT,
+      params: { input_file: "growth-rates.csv", min_rise_pct: 10 },
+    });
+    const nonCsvRun = await runDataCheck(projectDir, "chk-noncsv");
+    assert.deepEqual(nonCsvRun.check.dataUnit.unitIds, []);
+    assert.deepEqual(nonCsvRun.check.dataUnit.rowFingerprintCounts, {});
+    assert.equal(nonCsvRun.check.dataUnit.inputHashes.length, 1);
   } finally {
     await cleanup();
   }
@@ -1259,6 +1292,152 @@ out_dir.mkdir(parents=True, exist_ok=True)
     const rerunExempt = await runDataCheck(projectDir, "chk-primary", { requireFigure: true });
     assert.equal(rerunExempt.check.verdict, "supports");
     assert.equal(rerunExempt.check.result?.figurePath, undefined);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("runDataCheck refreshes multi-file tabular rowFingerprintCounts instead of wiping them on rerun", async () => {
+  const { projectDir, cleanup } = await createSampleWorkspace();
+  try {
+    // Add a second tabular CSV input to chk-primary
+    const secondCsvRel = "extra-measurements.csv";
+    const secondCsvPath = path.join(projectDir, "sources", secondCsvRel);
+    await writeFile(
+      secondCsvPath,
+      [
+        "sample_id,metric_value",
+        "S-101,10.5",
+        "S-102,11.2",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const firstCsvPath = path.join(projectDir, "sources", "growth-rates.csv");
+    const project = await readProject(projectDir);
+    const primary = project.checks["chk-primary"]!;
+    primary.declaredInputs = ["growth-rates.csv", secondCsvRel];
+    primary.dataUnit = {
+      inputHashes: [await sha256File(firstCsvPath), await sha256File(secondCsvPath)],
+      unitIds: [],
+      derivedFromHashes: [],
+      cohortIds: [],
+      rowFingerprintCounts: {},
+    };
+    await writeProject(projectDir, project);
+
+    // Modify the second CSV before rerunning so refreshDataUnitAfterRerun must recompute hashes & fingerprints.
+    await writeFile(
+      secondCsvPath,
+      [
+        "sample_id,metric_value",
+        "S-101,10.5",
+        "S-102,11.2",
+        "S-103,12.8",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const updatedSecondHash = await sha256File(secondCsvPath);
+
+    const rerun = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(rerun.check.verdict, "supports");
+    assert.ok(rerun.check.dataUnit?.inputHashes.includes(updatedSecondHash));
+    const fpCount = Object.values(rerun.check.dataUnit?.rowFingerprintCounts ?? {}).reduce((a, b) => a + b, 0);
+    // 6 rows from growth-rates.csv + 3 rows from extra-measurements.csv = 9 rows total
+    assert.equal(fpCount, 9, "multi-file rerun should recompute and persist rowFingerprintCounts across all CSV inputs");
+    // Reload from disk to confirm row-fingerprints.json was written and is readable.
+    const reloaded = await readProject(projectDir);
+    const persistedFpCount = Object.values(reloaded.checks["chk-primary"]?.dataUnit?.rowFingerprintCounts ?? {}).reduce(
+      (a, b) => a + b,
+      0,
+    );
+    assert.equal(persistedFpCount, 9);
+
+    // Astra R3 M4: legacy multi-file check with UNCHANGED input hashes and empty rowFingerprintCounts
+    // (as created at 01beb96) must still recompute and persist rowFingerprintCounts on rerun!
+    reloaded.checks["chk-primary"]!.dataUnit.rowFingerprintCounts = {};
+    delete reloaded.checks["chk-primary"]!.dataUnit.rowFingerprintsTruncated;
+    await writeProject(projectDir, reloaded);
+    const unchangedRerun = await runDataCheck(projectDir, "chk-primary");
+    const recomputedFpCount = Object.values(unchangedRerun.check.dataUnit?.rowFingerprintCounts ?? {}).reduce(
+      (a, b) => a + b,
+      0,
+    );
+    assert.equal(recomputedFpCount, 9, "unchanged-input rerun must backfill missing multi-file rowFingerprintCounts");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("v1.4.3 Council R2: corrupt check.json refuses rerun byte-for-byte and corrupt row-fingerprints.json recovers cleanly", async () => {
+  const { projectDir, cleanup } = await createSampleWorkspace();
+  try {
+    // First execute chk-primary cleanly so out/result.json and row-fingerprints.json exist on disk.
+    const initialRun = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(initialRun.check.verdict, "supports");
+
+    const checkDir = path.join(projectDir, "checks", "chk-primary");
+    const checkJsonPath = path.join(checkDir, "check.json");
+    const paramsJsonPath = path.join(checkDir, "params.json");
+    const resultJsonPath = path.join(checkDir, "out", "result.json");
+    const fpJsonPath = path.join(checkDir, "row-fingerprints.json");
+
+    // Part A (Astra M3 / Fable Medium): corrupt ONLY row-fingerprints.json on a healthy check.
+    const corruptFpBytes = "{corrupt-fingerprints";
+    await writeFile(fpJsonPath, corruptFpBytes, "utf8");
+    const loadedWithBadFp = await readProject(projectDir);
+    assert.equal(loadedWithBadFp.checks["chk-primary"]?.dataUnit.rowFingerprintsTruncated, true);
+
+    // Unrelated save must NOT persist temporary rowFingerprintsTruncated: true into healthy check.json
+    // and must NOT delete the corrupt row-fingerprints.json.
+    await writeProject(projectDir, { ...loadedWithBadFp, title: "Unrelated title edit" });
+    const checkJsonAfterUnrelatedSave = JSON.parse(await readFile(checkJsonPath, "utf8")) as Check;
+    assert.equal(
+      checkJsonAfterUnrelatedSave.dataUnit.rowFingerprintsTruncated,
+      undefined,
+      "Unrelated save must not persist temporary rowFingerprintsTruncated flag onto healthy check.json",
+    );
+    assert.equal(await readFile(fpJsonPath, "utf8"), corruptFpBytes);
+
+    // Explicit rerun with UNCHANGED inputs regenerates valid row-fingerprints.json and clears truncation.
+    const healedRun = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(healedRun.check.verdict, "supports");
+    assert.equal(healedRun.check.dataUnit.rowFingerprintsTruncated, undefined);
+    assert.equal(Object.keys(healedRun.check.dataUnit.rowFingerprintCounts).length, 6);
+    const reloadedHealed = await readProject(projectDir);
+    assert.equal(reloadedHealed.checks["chk-primary"]?.dataUnit.rowFingerprintsTruncated, undefined);
+    assert.equal(Object.keys(reloadedHealed.checks["chk-primary"]?.dataUnit.rowFingerprintCounts ?? {}).length, 6);
+
+    // Part B (Astra #1 / Fable #1 / Opus H1-R): corrupt check.json must refuse both runDataCheck
+    // and updateCheckParamsAndRerun without modifying any file on disk or clearing stale status.
+    const corruptCheckBytes = "{corrupt-check-json";
+    await writeFile(checkJsonPath, corruptCheckBytes, "utf8");
+    const origParamsBytes = await readFile(paramsJsonPath, "utf8");
+    const origResultBytes = await readFile(resultJsonPath, "utf8");
+    const origFpBytes = await readFile(fpJsonPath, "utf8");
+
+    await assert.rejects(
+      () => runDataCheck(projectDir, "chk-primary"),
+      /unreadable check\.json/i,
+    );
+    await assert.rejects(
+      () => updateCheckParamsAndRerun(projectDir, "chk-primary", { min_rise_pct: 1 }),
+      /unreadable check\.json/i,
+    );
+
+    // Every on-disk file must remain byte-for-byte identical.
+    assert.equal(await readFile(checkJsonPath, "utf8"), corruptCheckBytes);
+    assert.equal(await readFile(paramsJsonPath, "utf8"), origParamsBytes);
+    assert.equal(await readFile(resultJsonPath, "utf8"), origResultBytes);
+    assert.equal(await readFile(fpJsonPath, "utf8"), origFpBytes);
+
+    // Evaluated claim must stay stale and mark checkFreshness["chk-primary"].isCorrupt === true.
+    const afterRefusedRerun = await readProject(projectDir);
+    const afterHashes = await readOnDiskCheckHashes(projectDir, afterRefusedRerun);
+    const evaluatedAfter = evaluateProject(afterRefusedRerun, afterHashes);
+    assert.equal(evaluatedAfter.checkFreshness["chk-primary"]?.isCorrupt, true);
+    assert.equal(evaluatedAfter.claims[0]?.primaryStatus, "stale");
   } finally {
     await cleanup();
   }

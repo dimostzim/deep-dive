@@ -1,8 +1,10 @@
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -15,6 +17,7 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Info,
   Loader2,
   Plus,
   Search,
@@ -25,7 +28,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import type { AgentProgramChoice, Theme } from "../../shared/api.ts";
 import type {
@@ -321,6 +324,14 @@ interface PendingRunRetry {
   sawActiveRun: boolean;
 }
 
+type StatusToastTone = "success" | "warning" | "error";
+
+interface StatusToastState {
+  message: string;
+  tone: StatusToastTone;
+  persist?: boolean;
+}
+
 function extractPlaceholderCheckIds(text: string | undefined): string[] {
   if (text === undefined || !text.includes("{{")) return [];
   const ids: string[] = [];
@@ -346,7 +357,9 @@ export function DraftWorkspace({
   const [actionError, setActionError] = useState<ActionErrorState>();
   const [serverError, setServerError] = useState<ServerErrorState>();
   const [dismissedErrorKey, setDismissedErrorKey] = useState<string>();
-  const [statusToast, setStatusToast] = useState<string>();
+  const [dismissedNoticeKey, setDismissedNoticeKey] = useState<string>();
+  const [isRunNoticeDetailOpen, setIsRunNoticeDetailOpen] = useState(false);
+  const [statusToast, setStatusToast] = useState<StatusToastState>();
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("draft");
   const [activeDocTab, setActiveDocTab] = useState<DocTab>("findings");
@@ -384,7 +397,7 @@ export function DraftWorkspace({
   const setup = useAgentProgramSetup({ subscribeEvents: pickerOpen });
   const revisionRef = useRef(-1);
   const dragDepthRef = useRef(0);
-  const askInputRef = useRef<HTMLInputElement>(null);
+  const askInputRef = useRef<HTMLTextAreaElement>(null);
   const focusAnchorRef = useRef<HTMLDivElement>(null);
   const allowWebSearchRef = useRef(false);
   const workspaceMainRef = useRef<HTMLDivElement>(null);
@@ -425,8 +438,43 @@ export function DraftWorkspace({
     };
   }, [isFocusOpen]);
 
+  const showToast = useCallback(
+    (message: string, tone: StatusToastTone = "success", persist = false) => {
+      setStatusToast({ message, tone, persist });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (statusToast === undefined || statusToast.tone !== "success" || statusToast.persist === true) return;
+    const timer = setTimeout(() => {
+      setStatusToast(undefined);
+    }, 5_000);
+    return () => clearTimeout(timer);
+  }, [statusToast]);
+
+  const syncAskTextareaHeight = useCallback(() => {
+    const el = askInputRef.current;
+    if (el === null) return;
+    if (el.value === "") {
+      el.style.height = "";
+      return;
+    }
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncAskTextareaHeight();
+  }, [askPrompt, syncAskTextareaHeight]);
+
+  useEffect(() => {
+    setIsRunNoticeDetailOpen(false);
+  }, [state?.lastRunNotice?.id ?? state?.lastRunNotice?.text]);
+
   const beginAction = useCallback((runRetry?: () => Promise<void>) => {
     setActionError(undefined);
+    setStatusToast(undefined);
     setServerError((prev) => (prev !== undefined ? { key: prev.key } : undefined));
     pendingRunRetryRef.current =
       runRetry !== undefined
@@ -440,6 +488,7 @@ export function DraftWorkspace({
 
   const failAction = useCallback((message: string, retry?: () => Promise<void>) => {
     pendingRunRetryRef.current = undefined;
+    setStatusToast(undefined);
     setActionError(retry !== undefined ? { message, retry } : { message });
   }, []);
 
@@ -451,7 +500,7 @@ export function DraftWorkspace({
       setState(next);
       setLoadError(undefined);
 
-      const hasActiveRuns = next.activeRuns.length > 0;
+      const hasActiveRuns = next.activeRuns.some((r) => !r.background);
       if (hasActiveRuns) {
         sawActiveRunSinceErrorRef.current = true;
         if (pendingRunRetryRef.current !== undefined) {
@@ -507,6 +556,8 @@ export function DraftWorkspace({
     setActionError(undefined);
     setServerError(undefined);
     setDismissedErrorKey(undefined);
+    setDismissedNoticeKey(undefined);
+    setIsRunNoticeDetailOpen(false);
     pendingRunRetryRef.current = undefined;
     prevLastErrorRef.current = undefined;
     sawActiveRunSinceErrorRef.current = false;
@@ -796,6 +847,7 @@ export function DraftWorkspace({
     const restoreClaimId = lastInspectedClaimIdRef.current ?? drawerTarget?.claimId;
     setActiveDocTab(originTab);
     setDrawerTarget(undefined);
+    setFocusedAskClaimId(undefined);
     requestAnimationFrame(() => {
       if (workspaceMainRef.current !== null) {
         workspaceMainRef.current.scrollTop = restoreTop;
@@ -1156,7 +1208,7 @@ export function DraftWorkspace({
       const updated = await removeV2Source(projectId, sourceName);
       adoptState(updated);
       setRecentlyAddedFiles((prev) => prev.filter((name) => name !== sourceName));
-      setStatusToast(`Removed ${sourceName}.`);
+      showToast(`Removed ${sourceName}.`);
     } catch (err) {
       failAction((err as Error).message);
     } finally {
@@ -1323,6 +1375,7 @@ export function DraftWorkspace({
       if (seen.has(checkId)) return;
       const check = state.evaluated.project.checks[checkId];
       if (check === undefined || check.kind !== "data") return;
+      if (state.evaluated.checkFreshness[checkId]?.isCorrupt === true) return;
       const isStale =
         check.verdict === "stale" || state.evaluated.checkFreshness[checkId]?.isStale === true;
       const isFailed = check.verdict === "failed";
@@ -1393,7 +1446,9 @@ export function DraftWorkspace({
     let stillStale = 0;
     const stillFailedTitles: string[] = [];
     const errors: string[] = [];
-    for (const checkId of targetCheckIds) {
+    for (let idx = 0; idx < targetCheckIds.length; idx += 1) {
+      const checkId = targetCheckIds[idx]!;
+      showToast(`Rerunning check ${idx + 1} of ${targetCheckIds.length}…`, "success", true);
       try {
         const res = await updateV2CheckParams(projectId, checkId, {});
         latestState = res.state;
@@ -1453,10 +1508,10 @@ export function DraftWorkspace({
         retryRerun,
       );
     } else if (succeeded > 0) {
-      setStatusToast(
+      showToast(
         succeeded === 1
-          ? "Reran stale test and updated live."
-          : `Reran ${succeeded} stale tests and updated live.`,
+          ? "Reran 1 check."
+          : `Reran ${succeeded} checks.`,
       );
     }
   }
@@ -1531,21 +1586,24 @@ export function DraftWorkspace({
       adoptState(res.state);
       if (res.ok) {
         if (res.alreadyLocal === true) {
-          setStatusToast("Already in Sources.");
+          showToast("Already in Sources.");
         } else if (res.analysisError !== undefined && res.analysisError.trim() !== "") {
-          setStatusToast(`Added to Sources, but analysis could not start: ${res.analysisError.trim()}`);
+          showToast(
+            `Added to Sources, but analysis could not start: ${res.analysisError.trim()}`,
+            "warning",
+          );
         } else if (res.queuedForAnalysis === true) {
-          setStatusToast("Added. Will be read after the current run.");
+          showToast("Added. Will be read after the current run.");
         } else if (
           res.analysisStarted === true ||
           res.state.activeRuns.some((run) => !beforeRunIds.has(run.id))
         ) {
-          setStatusToast("Added and started reading.");
+          showToast("Added and started reading.");
         } else {
-          setStatusToast("Added to Sources.");
+          showToast("Added to Sources.");
         }
       } else if (res.reason) {
-        setStatusToast(`Could not download directly (${res.reason}). Use Open instead.`);
+        showToast(`Could not download directly (${res.reason}). Use Open instead.`, "warning");
       }
     } catch (err) {
       failAction((err as Error).message);
@@ -1636,7 +1694,7 @@ export function DraftWorkspace({
     try {
       const updated = await pinV2Claim(projectId, claimId, pinned);
       adoptState(updated);
-      setStatusToast(pinned ? "Pinned finding." : "Unpinned finding.");
+      showToast(pinned ? "Pinned finding." : "Unpinned finding.");
     } catch (err) {
       failAction((err as Error).message);
     }
@@ -1815,12 +1873,15 @@ export function DraftWorkspace({
           try {
             await handlePlanTests(created.claim.id, createdQuestionId);
           } catch (planErr) {
-            setStatusToast(`Saved hypothesis, but planning could not start: ${(planErr as Error).message}`);
+            showToast(
+              `Saved hypothesis, but planning could not start: ${(planErr as Error).message}`,
+              "warning",
+            );
           }
           return;
         }
       }
-      setStatusToast("Added hypothesis.");
+      showToast("Added hypothesis.");
     } catch (err) {
       failAction((err as Error).message);
       throw err;
@@ -1914,6 +1975,8 @@ export function DraftWorkspace({
     try {
       const updated = await stopV2Autopilot(projectId);
       adoptState(updated);
+    } catch (err) {
+      failAction((err as Error).message);
     } finally {
       setIsAutopilotBusy(false);
     }
@@ -1927,7 +1990,7 @@ export function DraftWorkspace({
       const result = await undoV2FullAuto(projectId);
       adoptState(result.state);
       const removedCount = result.restoredChecksRemoved.length;
-      setStatusToast(
+      showToast(
         removedCount > 0
           ? `Undid last run and removed ${removedCount} generated ${removedCount === 1 ? "check" : "checks"}.`
           : "Undid last run and restored the previous state.",
@@ -2005,15 +2068,18 @@ export function DraftWorkspace({
   const persistedBriefing = state?.persistedBriefing;
   const fallbackBriefing = state?.lastBriefing ?? state?.autopilot.lastBriefing;
   const undoAvailable = state?.undoAvailable ?? persistedBriefing?.undoAvailable ?? false;
-  const isRunningAnything = (state?.activeRuns.length ?? 0) > 0 || state?.autopilot.isRunning === true;
-  const primaryActiveRun = state?.activeRuns[0];
-  const activeWorkerRun = state?.activeRuns.find((r) => r.workers !== undefined && r.workers.length > 0);
+  const activeRuns = state?.activeRuns ?? [];
+  const foregroundRuns = activeRuns.filter((r) => !r.background);
+  const hasForegroundRun = foregroundRuns.length > 0;
+  const isRunningAnything = hasForegroundRun || state?.autopilot.isRunning === true;
+  const primaryActiveRun = foregroundRuns[0];
+  const activeWorkerRun = foregroundRuns.find((r) => r.workers !== undefined && r.workers.length > 0);
 
   function handleStopRuns() {
     if (state?.autopilot.isRunning) {
       void handleStopAutopilot();
     } else {
-      void handleStopActiveRun(activeWorkerRun?.id ?? primaryActiveRun?.id);
+      void handleStopActiveRun(activeWorkerRun?.id ?? primaryActiveRun?.id ?? activeRuns[0]?.id);
     }
   }
   const primaryActiveRunLabel = useMemo(() => {
@@ -2223,7 +2289,7 @@ export function DraftWorkspace({
       ));
   const hasParallelWorkers =
     activeWorkerRun?.workers !== undefined && activeWorkerRun.workers.length > 0;
-  const isDirectionRunActive = state?.activeRuns.some((r) => r.kind === "direction") === true;
+  const isDirectionRunActive = foregroundRuns.some((r) => r.kind === "direction");
   const activeDirectionBrief = state?.directionBrief ?? state?.evaluated.project.directionBrief;
   const activeSuggestedQuestions =
     state?.suggestedQuestions ?? state?.evaluated.project.suggestedQuestions;
@@ -2244,9 +2310,20 @@ export function DraftWorkspace({
     !hasParallelWorkers &&
     (isDirectionRunActive || (!isDirectionCardOpen && !hasLegacyQuestionPicker));
 
+  const rawRunNotice = state?.lastRunNotice;
+  const rawRunNoticeKey = rawRunNotice !== undefined ? (rawRunNotice.id ?? rawRunNotice.text) : undefined;
+  const visibleRunNotice =
+    !isRunningAnything &&
+    rawRunNotice !== undefined &&
+    rawRunNotice.text.trim() !== "" &&
+    dismissedNoticeKey !== rawRunNoticeKey
+      ? rawRunNotice
+      : undefined;
+
   const showStatusBar =
     (!isShowingInlineEmptyProgress && isRunningAnything) ||
-    (!isRunningAnything && (resolvedRunSummary !== undefined || undoAvailable));
+    (!isRunningAnything &&
+      (resolvedRunSummary !== undefined || undoAvailable || visibleRunNotice !== undefined));
 
   const topBarControls =
     state !== undefined && runBarSlot !== null
@@ -2680,7 +2757,7 @@ export function DraftWorkspace({
                   <h3 className="v2-sources-group-title">Your files ({localSources.length})</h3>
                   {localSources.length === 0 ? (
                     <p className="v2-sources-empty">
-                      No local files yet. Drop papers and data files here, or click Find papers.
+                      No local files yet. Drop papers and data files here, or click Search online.
                     </p>
                   ) : (
                     <ul className="v2-sources-list">
@@ -3076,7 +3153,7 @@ export function DraftWorkspace({
                     </button>
                   </div>
                 )
-              ) : (
+              ) : resolvedRunSummary !== undefined || undoAvailable ? (
                 <div className="v2-status-bar" role="status">
                   <span className="v2-status-bar-text">
                     {resolvedRunSummary ?? "Last automated run finished."}
@@ -3114,6 +3191,68 @@ export function DraftWorkspace({
                       </button>
                     )}
                   </div>
+                </div>
+              ) : null}
+
+              {visibleRunNotice !== undefined && (
+                <div
+                  className={`v2-run-notice v2-run-notice--${visibleRunNotice.tone}`}
+                  role={visibleRunNotice.tone === "error" ? "alert" : "status"}
+                >
+                  <div className="v2-run-notice-row">
+                    <span className="v2-run-notice-icon" aria-hidden="true">
+                      {visibleRunNotice.tone === "error" ? (
+                        <AlertCircle size={14} strokeWidth={2} />
+                      ) : visibleRunNotice.tone === "warning" ? (
+                        <AlertTriangle size={14} strokeWidth={2} />
+                      ) : (
+                        <Info size={14} strokeWidth={2} />
+                      )}
+                    </span>
+                    <span
+                      className="v2-run-notice-text"
+                      title={
+                        visibleRunNotice.detail !== undefined && visibleRunNotice.detail.trim() !== ""
+                          ? visibleRunNotice.detail.trim()
+                          : undefined
+                      }
+                    >
+                      {visibleRunNotice.text}
+                    </span>
+                    <div className="v2-run-notice-actions">
+                      {visibleRunNotice.detail !== undefined && visibleRunNotice.detail.trim() !== "" && (
+                        <button
+                          type="button"
+                          className="v2-row-action-btn"
+                          aria-expanded={isRunNoticeDetailOpen}
+                          onClick={() => setIsRunNoticeDetailOpen((open) => !open)}
+                        >
+                          <span>Details</span>
+                          {isRunNoticeDetailOpen ? (
+                            <ChevronUp size={12} strokeWidth={2} aria-hidden="true" />
+                          ) : (
+                            <ChevronDown size={12} strokeWidth={2} aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="v2-icon-btn v2-run-notice-dismiss"
+                        onClick={() => {
+                          setDismissedNoticeKey(rawRunNoticeKey);
+                          setIsRunNoticeDetailOpen(false);
+                        }}
+                        aria-label="Dismiss run notice"
+                      >
+                        <X size={13} strokeWidth={2} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                  {isRunNoticeDetailOpen &&
+                    visibleRunNotice.detail !== undefined &&
+                    visibleRunNotice.detail.trim() !== "" && (
+                      <p className="v2-run-notice-detail">{visibleRunNotice.detail.trim()}</p>
+                    )}
                 </div>
               )}
 
@@ -3336,12 +3475,25 @@ export function DraftWorkspace({
           })()}
 
           <div className="v2-ask-input-row">
-            <input
+            <textarea
               ref={askInputRef}
-              type="text"
+              rows={1}
               className="v2-ask-input"
               value={askPrompt}
               onChange={(event) => setAskPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (
+                    !isRunningAnything &&
+                    !isSendingAsk &&
+                    !isUpdatingSearchSettings &&
+                    askPrompt.trim() !== ""
+                  ) {
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }
+              }}
               placeholder={
                 isRunningAnything
                   ? "Wait for the current run to finish, or click Stop…"
@@ -3395,11 +3547,24 @@ export function DraftWorkspace({
       )}
 
       {statusToast !== undefined && (
-        <div className="v2-status-toast" role="status">
-          <span className="v2-export-toast-icon" aria-hidden="true">
-            <Check size={14} strokeWidth={2.3} />
+        <div
+          className={
+            statusToast.tone === "success"
+              ? "v2-status-toast"
+              : `v2-status-toast v2-status-toast--${statusToast.tone}`
+          }
+          role={statusToast.tone === "error" ? "alert" : "status"}
+        >
+          <span className="v2-status-toast-icon" aria-hidden="true">
+            {statusToast.tone === "error" ? (
+              <AlertCircle size={14} strokeWidth={2.2} />
+            ) : statusToast.tone === "warning" ? (
+              <AlertTriangle size={14} strokeWidth={2.2} />
+            ) : (
+              <CheckCircle2 size={14} strokeWidth={2.2} />
+            )}
           </span>
-          <span className="v2-status-toast-text">{statusToast}</span>
+          <span className="v2-status-toast-text">{statusToast.message}</span>
           <button
             type="button"
             className="v2-icon-btn"

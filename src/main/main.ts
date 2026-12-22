@@ -32,7 +32,7 @@ import {
 } from "./window-state.ts";
 
 // The window paints this colour before its page loads; it matches the page background.
-const WINDOW_BACKGROUNDS = { dark: "#1f2228", light: "#f5f1e8" };
+const WINDOW_BACKGROUNDS = { dark: "#0e1014", light: "#fcfbf8" };
 const WINDOW_ICON = path.join(app.getAppPath(), "dist", "icon.png");
 const CARD_CHECK_INTERVAL_MS = 500;
 const SERVER_CLOSE_TIMEOUT_MS = 5_000;

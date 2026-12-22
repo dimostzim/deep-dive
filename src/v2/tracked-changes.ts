@@ -3,7 +3,13 @@
 import { randomBytes } from "node:crypto";
 import { evaluateProject } from "./evaluator.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
-import { assertValidId, validateCheck, validateClaim, validateMetricPrediction } from "./store.ts";
+import {
+  assertValidId,
+  isCorruptCheckPlaceholder,
+  validateCheck,
+  validateClaim,
+  validateMetricPrediction,
+} from "./store.ts";
 import type {
   ActorKind,
   BriefingDiff,
@@ -446,6 +452,35 @@ export function proposeChange(
 }
 
 /**
+ * Returns true when `proposedText` retains every live `{{checkId:metric}}` value reference from
+ * `existingText` that points to a still-linked non-failed check.
+ */
+export function preservesExistingLiveRefs(
+  existingText: string,
+  proposedText: string,
+  linkedCheckIds: ReadonlySet<string>,
+  checks: Readonly<Record<string, Check>>,
+): boolean {
+  const existingRefs = parseValueRefs(existingText).refs;
+  if (existingRefs.length === 0) return true;
+  const proposedRefs = parseValueRefs(proposedText).refs;
+  const proposedRefKeys = new Set(proposedRefs.map((r) => `${r.checkId}:${r.key}`));
+  for (const ref of existingRefs) {
+    if (!linkedCheckIds.has(ref.checkId)) {
+      continue;
+    }
+    const check = Object.hasOwn(checks, ref.checkId) ? checks[ref.checkId] : undefined;
+    if (!check || (check.verdict === "failed" && !isCorruptCheckPlaceholder(check))) {
+      continue;
+    }
+    if (!proposedRefKeys.has(`${ref.checkId}:${ref.key}`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Pure Full-Auto trust boundary: allows auto-accepting new claims (as unreviewed),
  * rewording active unreviewed claims, and retiring active unreviewed contradicted claims.
  * Never mutates scientist-confirmed claims and never removes or reclassifies evidence.
@@ -459,7 +494,16 @@ export function isFullAutoAcceptable(change: TrackedChange, evaluated: Evaluated
       return !evaluated.claims.some((c) => c.claim.id === change.claimId);
     case "reword-claim": {
       const target = evaluated.claims.find((c) => c.claim.id === change.claimId);
-      return target !== undefined && target.claim.retiredAt === undefined && target.claim.reviewState === "unreviewed";
+      if (target === undefined || target.claim.retiredAt !== undefined || target.claim.reviewState !== "unreviewed") {
+        return false;
+      }
+      const linkedCheckIds = new Set(target.claim.evidence.map((e) => e.checkId));
+      return preservesExistingLiveRefs(
+        target.claim.text,
+        change.proposedText ?? "",
+        linkedCheckIds,
+        evaluated.project.checks,
+      );
     }
     case "retire-claim": {
       const target = evaluated.claims.find((c) => c.claim.id === change.claimId);
@@ -1134,7 +1178,15 @@ export function applyDirectRunPolicy(
     const evalForPolicy = evaluated.claims.some((c) => c.claim.id === change.claimId)
       ? evaluated
       : evaluateProject(currentProject);
-    if (!isFullAutoAcceptable(change, evalForPolicy)) {
+    const dropsLiveRefs =
+      change.kind === "reword-claim" &&
+      !preservesExistingLiveRefs(
+        targetClaim.text,
+        change.proposedText ?? "",
+        new Set(targetClaim.evidence.map((e) => e.checkId)),
+        currentProject.checks,
+      );
+    if (dropsLiveRefs || !isFullAutoAcceptable(change, evalForPolicy)) {
       currentProject = rejectChangeWithNote(
         currentProject,
         changeIndex,

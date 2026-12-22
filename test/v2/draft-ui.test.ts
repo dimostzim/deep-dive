@@ -533,9 +533,26 @@ with sync_playwright() as p:
     assert page.locator(".v2-split-layout").count() == 0, "Old 40/60 split layout must not render"
     doc_tabs = page.locator(".v2-doc-tabs")
     assert doc_tabs.is_visible(), "Expected sticky 3-tab bar under Answer at 1280px"
-    assert doc_tabs.get_by_role("tab", name="Findings (2)").is_visible()
-    assert doc_tabs.get_by_role("tab", name="Hypotheses (3)").is_visible()
-    assert doc_tabs.get_by_role("tab", name="Papers & data (0)").is_visible()
+    findings_tab = doc_tabs.get_by_role("tab", name="Findings (2)")
+    hypotheses_tab = doc_tabs.get_by_role("tab", name="Hypotheses (3)")
+    recs_tab = doc_tabs.get_by_role("tab", name="Papers & data (0)")
+    assert findings_tab.is_visible()
+    assert hypotheses_tab.is_visible()
+    assert recs_tab.is_visible()
+    assert findings_tab.get_attribute("aria-controls") == "v2-doc-panel-findings"
+    assert hypotheses_tab.get_attribute("aria-controls") == "v2-doc-panel-hypotheses"
+    assert recs_tab.get_attribute("aria-controls") == "v2-doc-panel-recommendations"
+    # Verify keyboard ArrowRight / End / Home navigation on section tabs.
+    findings_tab.focus()
+    page.keyboard.press("ArrowRight")
+    assert hypotheses_tab.get_attribute("aria-selected") == "true"
+    assert page.evaluate("() => document.activeElement?.id === 'v2-doc-tab-hypotheses'") is True
+    page.keyboard.press("End")
+    assert recs_tab.get_attribute("aria-selected") == "true"
+    assert page.evaluate("() => document.activeElement?.id === 'v2-doc-tab-recommendations'") is True
+    page.keyboard.press("Home")
+    assert findings_tab.get_attribute("aria-selected") == "true"
+    assert page.evaluate("() => document.activeElement?.id === 'v2-doc-tab-findings'") is True
 
     claim1 = page.locator("#v2-claim-claim-1")
     claim1_text = claim1.inner_text()
@@ -863,6 +880,7 @@ with sync_playwright() as p:
     detail_page.get_by_role("button", name="Back", exact=True).click()
     detail_page.wait_for(state="detached")
     page.locator("#v2-claim-claim-1").wait_for()
+    assert page.locator(".v2-ask-context-chip").count() == 0, "Closing detail view must clear the Focused on: chip"
 
     # 8. Click live-bound value 42.5 in claim-1 -> opens Full-Page Detail View with param editor live!
     claim1.locator("button.v2-live-val", has_text="42.5").first.click()
@@ -1035,10 +1053,24 @@ with sync_playwright() as p:
 
     q_tabs = page.locator(".v2-question-tabs")
     q_tabs.wait_for(timeout=10000)
-    assert q_tabs.get_by_role("tab", name="Q1", exact=True).is_visible()
-    assert q_tabs.get_by_role("tab", name="Q2", exact=True).is_visible()
-    assert q_tabs.get_by_role("tab", name="All", exact=True).is_visible()
-    assert q_tabs.get_by_role("tab", name="Q2", exact=True).get_attribute("aria-selected") == "true"
+    q1_tab = q_tabs.get_by_role("tab", name="Q1", exact=True)
+    q2_tab = q_tabs.get_by_role("tab", name="Q2", exact=True)
+    all_tab = q_tabs.get_by_role("tab", name="All", exact=True)
+    assert q1_tab.is_visible()
+    assert q2_tab.is_visible()
+    assert all_tab.is_visible()
+    assert q2_tab.get_attribute("aria-selected") == "true"
+    assert q1_tab.get_attribute("aria-controls") == "v2-question-panel-q-1"
+    assert all_tab.get_attribute("aria-controls") == "v2-question-panel-all"
+    # Verify keyboard ArrowRight / Home / ArrowLeft navigation on question tabs.
+    q2_tab.focus()
+    page.keyboard.press("ArrowRight")
+    assert all_tab.get_attribute("aria-selected") == "true"
+    assert page.evaluate("() => document.activeElement?.id === 'v2-question-tab-all'") is True
+    page.keyboard.press("Home")
+    assert q1_tab.get_attribute("aria-selected") == "true"
+    page.keyboard.press("ArrowRight")
+    assert q2_tab.get_attribute("aria-selected") == "true"
     assert "Does TR9 depend on Site C alone?" in page.locator(".v2-doc-question").inner_text()
 
     # On Q2: claim-shared is visible, claim-q1 and claim-hyp-q1 are filtered out!
@@ -3368,6 +3400,232 @@ print("R2_TRACK_D_UI_TEST_OK")
     });
     assert.ok(
       result.stdout.includes("R2_TRACK_D_UI_TEST_OK"),
+      `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
+    );
+  });
+
+  test("Opus 5.6 Track C regressions: non-blocking background search, auto-growing textarea composer, focus chip clearing, and lastRunNotice", async (t: TestContext) => {
+    const hasDistRenderer = await stat(path.join(DIST_RENDERER_FOLDER, "index.html")).then(
+      (info) => info.isFile(),
+      () => false,
+    );
+    if (!hasDistRenderer) {
+      t.skip("dist/renderer is not built yet; run npm run build first");
+      return;
+    }
+
+    const hasPlaywright = await execFileAsync("python3", ["-c", "import playwright.sync_api"], {
+      timeout: 10_000,
+    }).then(
+      () => true,
+      () => false,
+    );
+    if (!hasPlaywright) {
+      t.skip("Python Playwright is not installed on this host");
+      return;
+    }
+
+    const boardsFolder = path.join(root, "boards");
+    const dataFolder = path.join(root, "data");
+    await Promise.all([mkdir(boardsFolder), mkdir(dataFolder)]);
+    await writeFile(path.join(dataFolder, "settings.json"), JSON.stringify({ theme: "light" }, null, 2), "utf8");
+
+    const now = "2026-12-21T20:00:00.000Z";
+    const projId = "track-c-polish-study";
+    const projTitle = "Track C Polish Study";
+    const projDir = path.join(boardsFolder, projId);
+
+    await createProjectFolder(projDir, {
+      id: projId,
+      title: projTitle,
+      question: "Does TR9 increase fluorescence in Assay 1?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(projDir, "sources", "lab1_assay.csv"), LAB1_ASSAY_CSV, "utf8");
+    const lab1Unit = await extractCsvDataUnit(path.join(projDir, "sources", "lab1_assay.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+      cohortIds: ["track-c-lab1"],
+    });
+    const chk1: Check = {
+      id: "chk-tc-1",
+      kind: "data",
+      title: "WT rise check",
+      role: "primary",
+      verdict: "supports",
+      summary: "WT fluorescence rose +42.5%.",
+      dataUnit: lab1Unit,
+      declaredInputs: ["lab1_assay.csv"],
+      result: { verdict: "supports", summary: "WT fluorescence rose +42.5%.", metrics: { wt_rise_pct: 42.5 } },
+      authoredBy: { actor: "agent", agentProgram: "Claude" },
+      createdAt: now,
+    };
+
+    let proj = await readProject(projDir);
+    proj = {
+      ...proj,
+      answerSummary: "TR9 raised WT fluorescence by +42.5% in Assay 1.",
+      checks: { "chk-tc-1": chk1 },
+      claims: [
+        {
+          id: "claim-tc-1",
+          text: "TR9 increases WT fluorescence by +42.5% relative to vehicle.",
+          evidence: [{ checkId: "chk-tc-1", role: "primary" }],
+          relevanceRole: "direct",
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    };
+    await writeProject(projDir, proj);
+
+    server = await startServer({
+      boardsFolder,
+      settingsFile: path.join(dataFolder, "settings.json"),
+      rendererFolder: DIST_RENDERER_FOLDER,
+      agentPrograms: [createIdleAgent("Claude", "claude-sonnet-4-6")],
+      cardCheckIntervalMs: 50,
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder, uvDownload: pinUvDownload() },
+    });
+
+    const playwrightScript = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+launch_url, proj_id, proj_title = sys.argv[1:4]
+console_errors = []
+page_errors = []
+ask_requests = []
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    last_payload = {}
+
+    def handle_project_get(route):
+        if route.request.method == "GET" and route.request.url.endswith(f"/api/v2/projects/{proj_id}"):
+            resp = route.fetch()
+            payload = json.loads(resp.text())
+            payload["revision"] = payload.get("revision", 0) + 100
+            payload["allowWebSearch"] = True
+            payload["undoAvailable"] = True
+            payload["lastRunSummary"] = "Assay 1 analysis completed."
+            payload["lastRunNotice"] = {
+                "tone": "warning",
+                "text": "1 of 3 parallel workers timed out.",
+                "detail": "Worker 2 hit the 5-minute timeout while checking covariates.",
+            }
+            payload["activeRuns"] = [
+                {
+                    "id": "run-bg-search-1",
+                    "kind": "search",
+                    "label": "Finding related papers & data",
+                    "agentProgram": "Claude",
+                    "model": "claude-sonnet-4-6",
+                    "background": True,
+                    "startedAt": "2026-12-21T20:00:00.000Z",
+                    "progress": "Searching PubMed…",
+                }
+            ]
+            last_payload["state"] = payload
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+            return
+        route.continue_()
+
+    def handle_ask_post(route):
+        if route.request.method == "POST" and route.request.url.endswith(f"/api/v2/projects/{proj_id}/ask"):
+            body = json.loads(route.request.post_data or "{}")
+            ask_requests.append(body)
+            reply = dict(last_payload.get("state") or {})
+            reply["revision"] = reply.get("revision", 100) + 1
+            route.fulfill(status=202, content_type="application/json", body=json.dumps(reply))
+            return
+        route.continue_()
+
+    page.route(f"**/api/v2/projects/{proj_id}", handle_project_get)
+    page.route(f"**/api/v2/projects/{proj_id}/ask", handle_ask_post)
+
+    page.goto(launch_url, wait_until="networkidle")
+    page.locator(".v2-project-row", has_text=proj_title).locator(".v2-project-row-main").click()
+    page.locator("#v2-claim-claim-tc-1").wait_for()
+
+    # (a) Background search (background: true) leaves Undo, question editing, and composer Send enabled,
+    #     does NOT show top active-run progress bar, and STILL shows searching indicator on Papers & data tab!
+    assert page.locator(".v2-status-bar--running").count() == 0, "Background search must not trigger top running status bar"
+    undo_btn = page.get_by_role("button", name="Undo", exact=True)
+    assert undo_btn.is_visible() and undo_btn.is_enabled(), "Undo must remain enabled during background search"
+    assert page.locator(".v2-doc-question-btn").is_visible(), "Question must remain editable during background search"
+    recs_tab = page.locator(".v2-doc-tabs").get_by_role("tab", name="Papers & data (0)")
+    assert recs_tab.locator(".v2-spin").count() == 1, "Papers & data tab must show subtle searching spinner during background search"
+    recs_tab.click()
+    assert page.locator(".v2-rail-progress-note", has_text="Searching for related papers & data…").is_visible()
+    page.locator(".v2-doc-tabs").get_by_role("tab", name="Findings (1)").click()
+
+    # Verify lastRunNotice warning banner with expandable Details + Dismiss.
+    notice = page.locator(".v2-run-notice--warning")
+    assert notice.is_visible()
+    assert "1 of 3 parallel workers timed out." in notice.inner_text()
+    notice.get_by_role("button", name="Details", exact=True).click()
+    assert "Worker 2 hit the 5-minute timeout" in notice.locator(".v2-run-notice-detail").inner_text()
+    notice.get_by_role("button", name="Dismiss run notice").click()
+    notice.wait_for(state="detached")
+
+    # (c) Opening detail view shows Focused on: chip, and closing detail view clears it!
+    page.locator("#v2-claim-claim-tc-1 .v2-claim-prose").click()
+    detail_page = page.locator("section.v2-detail-page")
+    detail_page.wait_for()
+    assert "Focused on:" in page.locator(".v2-ask-context-chip").inner_text()
+    detail_page.get_by_role("button", name="Back", exact=True).click()
+    detail_page.wait_for(state="detached")
+    assert page.locator(".v2-ask-context-chip").count() == 0, "Closing detail view must clear Focused on: chip"
+
+    # (b) Auto-growing <textarea> composer supports Shift+Enter multi-line input and Enter submit while background search runs!
+    composer = page.locator("textarea.v2-ask-input")
+    assert composer.is_visible()
+    assert composer.get_attribute("placeholder") == "Ask a follow-up…"
+    initial_height = composer.evaluate("el => el.getBoundingClientRect().height")
+    composer.click()
+    page.keyboard.type("First line of follow-up")
+    page.keyboard.press("Shift+Enter")
+    page.keyboard.type("Second line of follow-up")
+    assert composer.input_value() == "First line of follow-up\\nSecond line of follow-up"
+    assert len(ask_requests) == 0, "Shift+Enter must not submit the composer"
+    grown_height = composer.evaluate("el => el.getBoundingClientRect().height")
+    assert grown_height > initial_height, f"Expected textarea to auto-grow ({grown_height} <= {initial_height})"
+
+    send_btn = page.get_by_role("button", name="Send", exact=True)
+    assert send_btn.is_enabled(), "Composer Send must remain enabled during background search"
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.querySelector('textarea.v2-ask-input')?.value === ''", timeout=10000)
+    reset_height = composer.evaluate("el => el.getBoundingClientRect().height")
+    assert reset_height <= initial_height + 2, f"Expected textarea to reset to 1 row ({reset_height} vs {initial_height})"
+    assert len(ask_requests) == 1, f"Enter must submit composer once, got {ask_requests!r}"
+    assert ask_requests[0].get("prompt") == "First line of follow-up\\nSecond line of follow-up"
+    assert "claimId" not in ask_requests[0], f"General follow-up after closing detail must not scope to old claimId: {ask_requests[0]!r}"
+
+    browser.close()
+
+assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
+assert len(console_errors) == 0, f"Console errors: {console_errors}"
+print("TRACK_C_UI_TEST_OK")
+`;
+
+    const result = await execFileAsync(
+      "python3",
+      ["-c", playwrightScript, server.launchUrl, projId, projTitle],
+      { timeout: 60_000 },
+    );
+    assert.ok(
+      result.stdout.includes("TRACK_C_UI_TEST_OK"),
       `Unexpected Playwright output:\n${result.stdout}\n${result.stderr}`,
     );
   });

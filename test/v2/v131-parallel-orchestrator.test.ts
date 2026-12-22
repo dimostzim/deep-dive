@@ -13,6 +13,7 @@ import { pinUvDownload } from "../../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../../src/server/server.ts";
 import type { V2ProjectStateResponse, V2UndoFullAutoResponse } from "../../src/v2/api-types.ts";
 import { evaluateProject } from "../../src/v2/evaluator.ts";
+import { classifyDataRelation } from "../../src/v2/independence.ts";
 import {
   createDirectionPrompt,
   createIntakePrompt,
@@ -41,6 +42,7 @@ import { readSearchState, recordSearchAttempt, setAllowWebSearch } from "../../s
 import {
   computeQuestionAnswerBasis,
   createProjectFolder,
+  extractMultiFileTabularDataUnit,
   readOnDiskCheckHashes,
   readProject,
   withProjectLock,
@@ -5570,6 +5572,751 @@ test("Council R2 (Astra #4): topological acceptance order preserves proposedRela
       afterAuto.claims.find((c) => c.id === "hyp-rival")?.explainsClaimId,
       "c-mid",
       "applyFullAutoPolicies must accept causal rival whose parent finding appears later",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v1.4.3 Track B: multi-file row fingerprinting, partialFailures, synthesis unlinked-ref rejection, and synthesisError surfacing", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-trackb-polish-"));
+  const projectDir = path.join(root, "proj-trackb-polish");
+  const cacheDir = path.join(root, "cache");
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+    const trainCsv = [
+      "sample_id,site,condition,value",
+      "S1,SiteA,vehicle,10.0",
+      "S2,SiteA,treated,18.0",
+      "S3,SiteB,vehicle,10.5",
+      "S4,SiteB,treated,18.5",
+      "",
+    ].join("\n");
+    const testCsv = [
+      "sample_id,site,condition,value",
+      "S1,SiteA,vehicle,10.0",
+      "S5,SiteC,vehicle,9.8",
+      "S6,SiteC,treated,17.8",
+      "",
+    ].join("\n");
+    const overlapCsv = [
+      "sample_id,site,condition,value",
+      "S2,SiteA,treated,18.0",
+      "S9,SiteD,vehicle,10.1",
+      "S10,SiteD,treated,18.1",
+      "",
+    ].join("\n");
+    await writeFile(path.join(projectDir, "sources", "train.csv"), trainCsv, "utf-8");
+    await writeFile(path.join(projectDir, "sources", "test.csv"), testCsv, "utf-8");
+    await writeFile(path.join(projectDir, "sources", "overlap.csv"), overlapCsv, "utf-8");
+
+    await createProjectFolder(projectDir, {
+      id: "proj-trackb-polish",
+      title: "Track B Polish Tests",
+      question: "Does treatment increase value across cohorts?",
+    });
+
+    // 1. Multi-file tabular row fingerprinting across train.csv + test.csv catches shared rows with overlap.csv
+    //    and sums duplicate row counts cleanly across files.
+    const multiStaging = path.join(root, "staging-multi-fp");
+    await mkdir(path.join(multiStaging, "scripts"), { recursive: true });
+    await writeFile(path.join(multiStaging, "scripts", "chk-multi.py"), FAST_CHECK_SCRIPT, "utf-8");
+    await writeFile(path.join(multiStaging, "scripts", "chk-overlap.py"), FAST_CHECK_SCRIPT, "utf-8");
+    await writeFile(
+      path.join(multiStaging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-multi",
+            kind: "data",
+            title: "Multi-file train+test analysis",
+            role: "primary",
+            declaredInputs: ["train.csv", "test.csv"],
+            unitColumn: "sample_id",
+            unitKind: "global",
+            scriptFile: "scripts/chk-multi.py",
+            params: { input_csv: "train.csv" },
+          },
+          {
+            id: "chk-overlap",
+            kind: "data",
+            title: "Overlap cohort analysis",
+            role: "replication",
+            declaredInputs: ["overlap.csv"],
+            unitColumn: "sample_id",
+            unitKind: "global",
+            scriptFile: "scripts/chk-overlap.py",
+            params: { input_csv: "overlap.csv" },
+          },
+        ],
+        changes: [
+          {
+            kind: "add-claim",
+            claimId: "claim-multi",
+            proposedText: "Treatment increases value by {{chk-multi:mean_diff}}.",
+            proposedEvidence: [{ checkId: "chk-multi", role: "primary" }],
+            reason: "Multi-file check",
+          },
+        ],
+      }),
+      "utf-8",
+    );
+
+    const multiIngest = await ingestAgentProposal(
+      projectDir,
+      "run-multi-fp",
+      { actor: "agent", agentProgram: "TrackBFake", model: "fake-1" },
+      { stagingDir: multiStaging, sandboxMode: "workspace-only" },
+    );
+    const multiCheck = multiIngest.after.project.checks["chk-multi"];
+    const overlapCheck = multiIngest.after.project.checks["chk-overlap"];
+    assert.ok(multiCheck, "Expected chk-multi to be ingested");
+    assert.ok(overlapCheck, "Expected chk-overlap to be ingested");
+    const multiRowCounts = Object.values(multiCheck.dataUnit.rowFingerprintCounts);
+    assert.equal(multiRowCounts.length, 6, "Expected 6 distinct rows across train.csv (4) and test.csv (3, 1 shared S1)");
+    assert.equal(
+      multiRowCounts.reduce((sum, n) => sum + n, 0),
+      7,
+      "Expected duplicate S1 row across train.csv + test.csv to sum counts to 7 total rows",
+    );
+    assert.equal(multiRowCounts.includes(2), true, "Expected shared row S1 count to be summed to 2");
+    assert.deepEqual(
+      [...multiCheck.dataUnit.unitIds].sort(),
+      ["S1", "S2", "S3", "S4", "S5", "S6"],
+      "Expected unitIds merged across both tabular files",
+    );
+    assert.equal(multiCheck.dataUnit.inputHashes.length, 2, "Expected both CSV file hashes recorded");
+
+    // Verify row-fingerprint overlap detection works even if unitIds were absent (test row multiset directly).
+    const multiRowOnly = { ...multiCheck.dataUnit, unitIds: [], inputHashes: ["hash-a"] };
+    const overlapRowOnly = { ...overlapCheck.dataUnit, unitIds: [], inputHashes: ["hash-b"] };
+    const rel = classifyDataRelation(multiRowOnly, overlapRowOnly);
+    assert.equal(rel.relation, "overlapping", "Shared row S2 between multi-file check and overlap.csv must be detected as overlapping");
+
+    // 2. Partial worker failure surfaces `partialFailures` on V2RunOutcome instead of dropping worker errors.
+    const { program: partialProgram } = makeScriptedAgentProgram("PartialFailProg", async (req, stagingDir) => {
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "ws-ok", title: "Valid cohort check", goal: "Run train.csv check.", kind: "data", estimatedSpeed: "fast" },
+              { id: "ws-bad", title: "Failing cohort check", goal: "Fail cleanly.", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      if (stagingDir.includes("ws-bad")) {
+        throw new Error("Worker ws-bad crashed with simulated provider error");
+      }
+      await writeFile(path.join(stagingDir, "scripts", "chk-ws-ok.py"), FAST_CHECK_SCRIPT, "utf-8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-ws-ok",
+              kind: "data",
+              title: "Worker OK check",
+              role: "primary",
+              declaredInputs: ["train.csv"],
+              scriptFile: "scripts/chk-ws-ok.py",
+              params: { input_csv: "train.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "claim-ws-ok",
+              proposedText: "Treatment improves outcome by {{chk-ws-ok:mean_diff}}.",
+              proposedEvidence: [{ checkId: "chk-ws-ok", role: "primary" }],
+              reason: "Worker 1 succeeded",
+            },
+          ],
+        }),
+        "utf-8",
+      );
+    });
+    const partialRunner = new V2AgentRunner({
+      agentPrograms: [partialProgram],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const partialLaunch = await partialRunner.startOrchestratedIntakeRun("proj-trackb-polish", projectDir);
+    const partialOutcome = await partialLaunch.done;
+    assert.equal(partialOutcome.error, undefined, "Run should not fail fatally when one worker succeeds");
+    assert.ok(partialOutcome.partialFailures, "Expected partialFailures when 1 of 2 workers fails");
+    assert.equal(partialOutcome.partialFailures.succeeded, 1);
+    assert.equal(partialOutcome.partialFailures.failed, 1);
+    assert.equal(partialOutcome.partialFailures.errors.length, 1);
+    assert.match(partialOutcome.partialFailures.errors[0]!, /simulated provider error/);
+    await partialRunner.close();
+
+    // 3. Wave synthesis rejects target claim rewords referencing a check NOT linked in targetClaim.evidence!
+    await withProjectLock(projectDir, async () => {
+      const cur = await readProject(projectDir);
+      const now = new Date().toISOString();
+      const targetClaim = {
+        id: "claim-reword-target",
+        text: "Original target claim text.",
+        evidence: [],
+        plannedTests: [{ id: "pt-reword-1", text: "Test on train.csv", role: "primary" as const }],
+        reviewState: "unreviewed" as const,
+        authoredBy: { actor: "agent" as const, agentProgram: "TrackBFake", model: "fake-1" },
+        createdAt: now,
+        updatedAt: now,
+      };
+      await writeProject(projectDir, { ...cur, claims: [...cur.claims, targetClaim] });
+    });
+
+    const { program: badRefSynthProgram } = makeScriptedAgentProgram("BadRefSynthProg", async (_req, stagingDir) => {
+      if (stagingDir.includes("synth-")) {
+        // References chk-overlap (exists in project.checks, NOT linked in claim-reword-target.evidence!)
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Summary after testing target claim.",
+            refinedTargetClaimText: "Broken reword referencing unlinked check {{chk-overlap:mean_diff}}.",
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      await writeFile(path.join(stagingDir, "scripts", "chk-reword-ok.py"), FAST_CHECK_SCRIPT, "utf-8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-reword-ok",
+              kind: "data",
+              title: "Linked primary check",
+              role: "primary",
+              targetClaimIds: ["claim-reword-target"],
+              declaredInputs: ["train.csv"],
+              scriptFile: "scripts/chk-reword-ok.py",
+              params: { input_csv: "train.csv" },
+            },
+          ],
+          changes: [],
+        }),
+        "utf-8",
+      );
+    });
+    const badRefRunner = new V2AgentRunner({
+      agentPrograms: [badRefSynthProgram],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const badRefLaunch = await badRefRunner.startOrchestratedAskRun(
+      "proj-trackb-polish",
+      projectDir,
+      "Test target claim",
+      { claimId: "claim-reword-target" },
+    );
+    const badRefOutcome = await badRefLaunch.done;
+    assert.equal(badRefOutcome.error, undefined);
+    const afterBadRefProj = await readProject(projectDir);
+    const afterBadRefHashes = await readOnDiskCheckHashes(projectDir, afterBadRefProj);
+    const afterBadRefEval = evaluateProject(afterBadRefProj, afterBadRefHashes);
+    const targetEval = afterBadRefEval.claims.find((c) => c.claim.id === "claim-reword-target");
+    assert.ok(targetEval);
+    assert.equal(
+      targetEval.claim.text,
+      "Original target claim text.",
+      "Synthesis reword with unlinked {{chk-overlap:mean_diff}} must be rejected",
+    );
+    assert.notEqual(
+      targetEval.primaryStatus,
+      "stale",
+      "Claim must NOT be turned into stale / Needs rerun by an unlinked synthesis ref",
+    );
+    await badRefRunner.close();
+
+    // 4. Wave synthesis error surfaces `synthesisError` on V2RunOutcome while keeping landed findings intact!
+    const { program: synthFailProgram } = makeScriptedAgentProgram("SynthFailProg", async (req, stagingDir) => {
+      if (stagingDir.includes("synth-")) {
+        throw new Error("Simulated synthesis model crash");
+      }
+      if (req.instruction.includes("You are the Research Orchestrator")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "ws-s1", title: "Synth test worker 1", goal: "Run train.csv check.", kind: "data", estimatedSpeed: "fast" },
+              { id: "ws-s2", title: "Synth test worker 2", goal: "Run test.csv check.", kind: "data", estimatedSpeed: "fast" },
+            ],
+          }),
+          "utf-8",
+        );
+        return;
+      }
+      const isSecond = stagingDir.includes("ws-s2");
+      const chkId = isSecond ? "chk-synth-w2" : "chk-synth-w1";
+      const claimId = isSecond ? "claim-synth-w2" : "claim-synth-w1";
+      await writeFile(path.join(stagingDir, "scripts", `${chkId}.py`), FAST_CHECK_SCRIPT, "utf-8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: chkId,
+              kind: "data",
+              title: `Worker ${isSecond ? "2" : "1"} check`,
+              role: "primary",
+              declaredInputs: [isSecond ? "test.csv" : "train.csv"],
+              scriptFile: `scripts/${chkId}.py`,
+              params: { input_csv: isSecond ? "test.csv" : "train.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId,
+              proposedText: `Worker ${isSecond ? "2" : "1"} finding {{${chkId}:mean_diff}}.`,
+              proposedEvidence: [{ checkId: chkId, role: "primary" }],
+              reason: "Worker landed finding",
+            },
+          ],
+        }),
+        "utf-8",
+      );
+    });
+    const synthFailRunner = new V2AgentRunner({
+      agentPrograms: [synthFailProgram],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const synthFailLaunch = await synthFailRunner.startOrchestratedAskRun(
+      "proj-trackb-polish",
+      projectDir,
+      "Compare train and test cohorts in parallel",
+    );
+    const synthFailOutcome = await synthFailLaunch.done;
+    assert.equal(synthFailOutcome.error, undefined, "Synthesis error must remain non-fatal so findings stay intact");
+    assert.ok(synthFailOutcome.synthesisError, "Expected synthesisError to be surfaced on V2RunOutcome");
+    assert.match(synthFailOutcome.synthesisError, /Simulated synthesis model crash/);
+    assert.ok(
+      (synthFailOutcome.ingestion?.addedCheckIds.length ?? 0) >= 2,
+      "Both worker checks must survive even when synthesis fails",
+    );
+
+    // 5. V2AgentRunner.startSearchRun propagates background: true onto V2ActiveRunReport!
+    const bgSearchLaunch = await synthFailRunner.startSearchRun("proj-trackb-polish", projectDir, {
+      recommendOnly: true,
+      background: true,
+      kind: "papers",
+    });
+    assert.equal(bgSearchLaunch.report.background, true, "startSearchRun must set report.background = true");
+    await bgSearchLaunch.done;
+
+    await synthFailRunner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v1.4.3 Council R1 (Astra #2/#3/#4/#5, Fable #2/#3/#4, Opus H2/H3): corrupt-check privacy, multi-file unitIds/malformed CSV/rerun parity, and synthesis live-ref guard", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v143-council-r1-"));
+  try {
+    const projectDir = path.join(root, "proj-v143-r1");
+    const cacheDir = path.join(root, "cache");
+    const python3Bin = findSystemCommand("python3", []);
+    assert.ok(python3Bin, "python3 must be available");
+    await createProjectFolder(projectDir, {
+      id: "proj-v143-r1",
+      title: "v1.4.3 Council R1 Regressions",
+      question: "Does treatment shift primary endpoints?",
+    });
+
+    const sourcesDir = path.join(projectDir, "sources");
+    const csvA = path.join(sourcesDir, "a.csv");
+    const csvBlankId = path.join(sourcesDir, "b-blank-id.csv");
+    const csvPandasBlankHeader = path.join(sourcesDir, "c-pandas-idx.csv");
+    await writeFile(csvA, "sample_id,group,val\nS1,treated,20\nS2,control,10\n", "utf8");
+    await writeFile(csvBlankId, "sample_id,group,val\n,treated,22\nS9,control,11\n", "utf8");
+    await writeFile(csvPandasBlankHeader, ",group,val\n0,treated,21\n1,control,9\n", "utf8");
+
+    // 1. Astra #3 / Fable #3 / Opus H3: incomplete sample IDs in one table MUST clear unitIds for the whole check
+    // while retaining rowFingerprintCounts so overlapping datasets cannot be falsely marked disjoint!
+    const partialIdUnit = await extractMultiFileTabularDataUnit(
+      [
+        { relPath: "a.csv", absPath: csvA, isTabular: true },
+        { relPath: "b-blank-id.csv", absPath: csvBlankId, isTabular: true },
+      ],
+      {
+        unitColumn: "sample_id",
+        unitKind: "global",
+        cohortIds: ["cohort-1"],
+        derivedFromHashes: [],
+      },
+    );
+    assert.deepEqual(partialIdUnit.unitIds, [], "Incomplete sample IDs across multi-file inputs must clear unitIds");
+    assert.equal(partialIdUnit.unitKind, undefined, "unitKind must be omitted when unitIds are cleared");
+    assert.equal(partialIdUnit.unitColumn, undefined, "unitColumn must be omitted when unitIds are cleared");
+    assert.ok(
+      Object.keys(partialIdUnit.rowFingerprintCounts).length >= 3,
+      "Row fingerprints must still be retained when unitIds are cleared",
+    );
+
+    // 2. Opus H2 / Fable #4: pandas blank index header in secondary CSV must NOT throw;
+    // preserves both inputHashes, marks rowFingerprintsTruncated: true, and clears unitIds.
+    const malformedSecondaryUnit = await extractMultiFileTabularDataUnit(
+      [
+        { relPath: "a.csv", absPath: csvA, isTabular: true },
+        { relPath: "c-pandas-idx.csv", absPath: csvPandasBlankHeader, isTabular: true },
+      ],
+      {
+        unitColumn: "sample_id",
+        unitKind: "global",
+        cohortIds: ["cohort-2"],
+        derivedFromHashes: [],
+      },
+    );
+    assert.equal(malformedSecondaryUnit.inputHashes.length, 2, "Both input hashes must be preserved");
+    assert.equal(malformedSecondaryUnit.rowFingerprintsTruncated, true, "Unparseable secondary CSV must set truncated flag");
+    assert.deepEqual(malformedSecondaryUnit.unitIds, [], "Unparseable secondary CSV must clear unitIds");
+
+    // 3. Astra #2: corrupt check placeholder must NOT expose its finding to Turn A web discovery!
+    const now = new Date().toISOString();
+    const baseProj = await readProject(projectDir);
+    const corruptCheckDir = path.join(projectDir, "checks", "chk-corrupt-priv");
+    await mkdir(corruptCheckDir, { recursive: true });
+    await writeFile(path.join(corruptCheckDir, "check.json"), "{corrupt-json", "utf8");
+    await writeProject(projectDir, {
+      ...baseProj,
+      claims: [
+        {
+          id: "c-corrupt-finding",
+          text: "Confidential pilot result whose check became corrupt on disk.",
+          evidence: [{ checkId: "chk-corrupt-priv", role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const searchPrompts: string[] = [];
+    const { program: searchProg } = makeScriptedAgentProgram("fake-r1-corrupt-priv", async (req, stagingDir) => {
+      searchPrompts.push(req.instruction);
+      await writeFile(path.join(stagingDir, "candidates.json"), JSON.stringify({ candidates: [] }), "utf8");
+    });
+    const runner = new V2AgentRunner({
+      agentPrograms: [searchProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    const searchLaunch = await runner.startSearchRun("proj-v143-r1", projectDir, {
+      recommendOnly: true,
+      background: true,
+    });
+    await searchLaunch.done;
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.includes("Confidential pilot result")),
+      "Finding linked to a corrupt check placeholder must never leak into Turn A web discovery",
+    );
+
+    // 3b. Astra R2 High #3 & R3 High #2/#3: multiline Ask queries matching long or short (<20 char)
+    // unpublished findings OR newline-split uploaded filenames MUST be stripped before Turn A web discovery!
+    await writeFile(path.join(projectDir, "sources", "Secret Trial.csv"), "id,val\n1,2\n", "utf8");
+    const withShortFinding = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...withShortFinding,
+      claims: [
+        ...withShortFinding.claims,
+        {
+          id: "c-short-finding",
+          text: "FOXP3 decreased.",
+          evidence: [{ checkId: "chk-corrupt-priv", role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    searchPrompts.length = 0;
+    const multilineSearchLaunch = await runner.startSearchRun("proj-v143-r1", projectDir, {
+      query: "Search PubMed for Confidential pilot result\nwhose check became corrupt on disk.",
+      kind: "papers",
+    });
+    await multilineSearchLaunch.done;
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.includes("Confidential pilot result")),
+      "Multiline Ask query matching an unpublished finding must be stripped before Turn A web discovery",
+    );
+
+    searchPrompts.length = 0;
+    const shortFindingSearchLaunch = await runner.startSearchRun("proj-v143-r1", projectDir, {
+      query: "Search PubMed for FOXP3\ndecreased.",
+      kind: "papers",
+    });
+    await shortFindingSearchLaunch.done;
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.toLowerCase().includes("foxp3")),
+      "Short (<20 char) unpublished finding split across newline must be stripped before Turn A web discovery",
+    );
+
+    // Astra R4 High #2: curly-quoted short finding must ALSO be caught via Unicode boundaries!
+    searchPrompts.length = 0;
+    const curlyQuotedShortLaunch = await runner.startSearchRun("proj-v143-r1", projectDir, {
+      query: "Search PubMed for \u201cFOXP3 decreased.\u201d",
+      kind: "papers",
+    });
+    await curlyQuotedShortLaunch.done;
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.toLowerCase().includes("foxp3")),
+      "Curly-quoted short unpublished finding must be stripped before Turn A web discovery",
+    );
+
+    // Astra R4 High #3 + Standards Medium: double-spaced uploaded filename & multiline filename in query AND question!
+    await writeFile(path.join(projectDir, "sources", "Double  Spaced.csv"), "id,val\n1,2\n", "utf8");
+    const withMultilineQuestion = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...withMultilineQuestion,
+      question: "Does treatment work in Secret\nTrial.csv?",
+      updatedAt: now,
+    });
+
+    searchPrompts.length = 0;
+    const splitFilenameSearchLaunch = await runner.startSearchRun("proj-v143-r1", projectDir, {
+      query: "Search PubMed for Secret\nTrial.csv",
+      kind: "papers",
+    });
+    await splitFilenameSearchLaunch.done;
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.includes("Trial.csv") && !p.includes("Secret")),
+      "Uploaded filename split across newline in query or project question must be completely absent from Turn A prompt",
+    );
+
+    searchPrompts.length = 0;
+    const doubleSpaceFilenameLaunch = await runner.startSearchRun("proj-v143-r1", projectDir, {
+      query: "Search PubMed for Double Spaced.csv",
+      kind: "papers",
+    });
+    await doubleSpaceFilenameLaunch.done;
+    assert.ok(searchPrompts.length >= 1);
+    assert.ok(
+      searchPrompts.every((p) => !p.includes("Spaced.csv") && !p.includes("Double")),
+      "Uploaded filename with consecutive spaces must still be caught when queried with single space",
+    );
+
+    // 4. Astra #5 / Fable #2 / Opus M3: wave synthesis reword that drops an existing live {{chk:metric}} ref
+    // MUST NOT auto-accept over an unreviewed target claim (must be proposed as pending instead).
+    const synthProjDir = path.join(root, "proj-v143-synth-ref");
+    await createProjectFolder(synthProjDir, {
+      id: "proj-v143-synth-ref",
+      title: "Synthesis Live Ref Guard",
+      question: "Does treatment raise values?",
+    });
+    await writeFile(path.join(synthProjDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const synthBase = await readProject(synthProjDir);
+    const liveCheckDir = path.join(synthProjDir, "checks", "chk-live-1");
+    await mkdir(path.join(liveCheckDir, "out"), { recursive: true });
+    await writeFile(path.join(liveCheckDir, "script.py"), FAST_CHECK_SCRIPT, "utf8");
+    await writeFile(path.join(liveCheckDir, "params.json"), '{"input_csv":"assay.csv"}\n', "utf8");
+    const liveResultJson = JSON.stringify({ metrics: { mean_diff: 10.5 }, verdict: "supports", summary: "ok" });
+    await writeFile(path.join(liveCheckDir, "out", "result.json"), liveResultJson, "utf8");
+    const liveCheck: Check = {
+      id: "chk-live-1",
+      kind: "data",
+      role: "primary",
+      title: "Live check",
+      summary: "ok",
+      declaredInputs: ["assay.csv"],
+      dataUnit: {
+        unitIds: [],
+        inputHashes: [createHash("sha256").update(ASSAY_CSV, "utf8").digest("hex")],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      verdict: "supports",
+      result: { metrics: { mean_diff: 10.5 }, verdict: "supports", summary: "ok" },
+      lastRun: {
+        ranAt: now,
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "3.13",
+        scriptHash: createHash("sha256").update(FAST_CHECK_SCRIPT, "utf8").digest("hex"),
+        paramsHash: createHash("sha256").update('{"input_csv":"assay.csv"}\n', "utf8").digest("hex"),
+        resultHash: createHash("sha256").update(liveResultJson, "utf8").digest("hex"),
+        inputHashes: { "assay.csv": createHash("sha256").update(ASSAY_CSV, "utf8").digest("hex") },
+        exitCode: 0,
+        durationMs: 10,
+      },
+      authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      createdAt: now,
+    };
+    await writeProject(synthProjDir, {
+      ...synthBase,
+      checks: { "chk-live-1": liveCheck },
+      claims: [
+        {
+          id: "c-target-ref",
+          text: "Treatment increases output by {{chk-live-1:mean_diff}}.",
+          evidence: [{ checkId: "chk-live-1", role: "primary" }],
+          reviewState: "unreviewed",
+          plannedTests: [{ id: "pt-1", text: "Verify across replicate groups", role: "control" }],
+          authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const { program: synthRefProg } = makeScriptedAgentProgram("fake-r1-synth-ref", async (req, stagingDir) => {
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        // Attempt to replace {{chk-live-1:mean_diff}} with hardcoded literal "10.5"!
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Treatment raises output.",
+            refinedTargetClaimText: "Treatment increases output by 10.5 units.",
+            hypotheses: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      await writeFile(path.join(stagingDir, "scripts", "chk-ctrl.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-ctrl",
+              kind: "data",
+              title: "Control check",
+              role: "control",
+              targetClaimIds: ["c-target-ref"],
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-ctrl.py",
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+    const synthRefRunner = new V2AgentRunner({
+      agentPrograms: [synthRefProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    const testLaunch = await synthRefRunner.startOrchestratedAskRun(
+      "proj-v143-synth-ref",
+      synthProjDir,
+      "Test c-target-ref",
+      { claimId: "c-target-ref" },
+    );
+    const synthOutcome = await testLaunch.done;
+    await synthRefRunner.close();
+    await runner.close();
+
+    const afterSynth = await readProject(synthProjDir);
+    const targetAfter = afterSynth.claims.find((c) => c.id === "c-target-ref");
+    assert.equal(
+      targetAfter?.text,
+      "Treatment increases output by {{chk-live-1:mean_diff}}.",
+      "Synthesis reword dropping live {{chk-live-1:mean_diff}} must NOT overwrite the claim automatically",
+    );
+    const queuedReword = afterSynth.trackedChanges.find(
+      (tc) => tc.kind === "reword-claim" && tc.claimId === "c-target-ref" && tc.status === "pending",
+    );
+    assert.ok(
+      queuedReword !== undefined,
+      "Synthesis reword dropping live ref must be queued as pending for scientist review instead",
+    );
+    // Astra M1 / Opus M1: queued synthesis rewording must NOT be in addedChangeIds so the server's
+    // post-run applyDirectRunPolicy preserves it as pending instead of rejecting it.
+    assert.equal(
+      synthOutcome.ingestion?.addedChangeIds.includes(queuedReword.id),
+      false,
+      "Queued synthesis rewording must stay excluded from addedChangeIds so applyDirectRunPolicy preserves it",
+    );
+
+    // 5. Astra R2 M6: invalid synthesis JSON ({} without answerSummary) must surface synthesisError!
+    await writeProject(synthProjDir, {
+      ...afterSynth,
+      claims: afterSynth.claims.map((c) =>
+        c.id === "c-target-ref"
+          ? { ...c, plannedTests: [{ id: "pt-empty-synth", text: "Verify replicate", role: "control" as const }] }
+          : c,
+      ),
+      updatedAt: new Date().toISOString(),
+    });
+    const { program: emptySynthProg } = makeScriptedAgentProgram("fake-r2-empty-synth", async (req, stagingDir) => {
+      if (req.instruction.includes("You are synthesizing the results of a completed parallel investigation wave")) {
+        await writeFile(path.join(stagingDir, "proposal.json"), "{}", "utf8");
+        return;
+      }
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      await writeFile(path.join(stagingDir, "scripts", "chk-empty-s.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-empty-s",
+              kind: "data",
+              title: "Control check",
+              role: "control",
+              targetClaimIds: ["c-target-ref"],
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-empty-s.py",
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+    const emptySynthRunner = new V2AgentRunner({
+      agentPrograms: [emptySynthProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      pythonCommand: python3Bin,
+      sandboxMode: "workspace-only",
+    });
+    const emptySynthLaunch = await emptySynthRunner.startOrchestratedAskRun(
+      "proj-v143-synth-ref",
+      synthProjDir,
+      "Re-check c-target-ref",
+      { claimId: "c-target-ref" },
+    );
+    const emptySynthOutcome = await emptySynthLaunch.done;
+    await emptySynthRunner.close();
+    assert.ok(
+      typeof emptySynthOutcome.synthesisError === "string" && emptySynthOutcome.synthesisError.length > 0,
+      "Empty synthesis object {} without valid answerSummary must surface synthesisError",
     );
   } finally {
     await rm(root, { recursive: true, force: true });

@@ -3563,8 +3563,12 @@
 
 .v2-ask-input-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
+}
+
+.v2-ask-input-row > .v2-hover-explain-anchor {
+  margin-bottom: 2px;
 }
 
 .v2-ask-input {
@@ -3574,7 +3578,13 @@
   border: none;
   color: var(--text);
   font-size: var(--text-body);
-  padding: 4px 2px;
+  line-height: 1.45;
+  padding: 5px 2px;
+  margin: 0;
+  resize: none;
+  min-height: 34px;
+  max-height: 160px;
+  overflow-y: auto;
 }
 
 .v2-ask-input:focus {
@@ -3633,6 +3643,36 @@
   background: var(--surface-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-popover);
+}
+
+.v2-status-toast--warning {
+  border-color: color-mix(in srgb, var(--warning-text) 36%, var(--border-strong));
+}
+
+.v2-status-toast--error {
+  border-color: var(--error-border);
+}
+
+.v2-status-toast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--success-soft);
+  color: var(--success-text);
+  flex-shrink: 0;
+}
+
+.v2-status-toast--warning .v2-status-toast-icon {
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+
+.v2-status-toast--error .v2-status-toast-icon {
+  background: var(--error-soft);
+  color: var(--error-text);
 }
 
 .v2-status-toast-text {
@@ -4400,6 +4440,88 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.v2-run-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  min-width: 0;
+}
+
+.v2-run-notice--warning {
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning-text) 28%, transparent);
+  color: var(--warning-text);
+}
+
+.v2-run-notice--error {
+  background: var(--error-soft);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+.v2-run-notice--info {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
+
+.v2-run-notice-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v2-run-notice-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.v2-run-notice-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.v2-run-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.v2-run-notice-dismiss {
+  width: 24px;
+  height: 24px;
+  color: inherit;
+  opacity: 0.78;
+}
+
+.v2-run-notice-dismiss:hover {
+  opacity: 1;
+}
+
+.v2-run-notice-detail {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--background);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* Suggested Questions & Blank-Question Intake */

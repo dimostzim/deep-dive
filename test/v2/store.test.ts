@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { evaluateProject } from "../../src/v2/evaluator.ts";
 import {
   assertSafeRelativePath,
   assertValidId,
@@ -523,4 +524,123 @@ test("regression: repeated path segments, blank CSV unit IDs, strict CSV quotes,
   await writeFile(resultPath, "{not valid json", "utf8");
   const corruptHashes = await readOnDiskCheckHashes(projDir, project);
   assert.equal(corruptHashes[dataCheck.id]?.resultMatchesCached, false);
+});
+
+test("readProject isolates a single corrupt checks/<id>/check.json without crashing project load", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-corrupt-check-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const goodCheck = makeSampleDataCheck({ id: "chk-good" });
+  const badJsonCheck = makeSampleDataCheck({ id: "chk-bad-json" });
+  const badSchemaCheck = makeSampleDataCheck({ id: "chk-bad-schema" });
+  const claim = makeSampleClaim({
+    id: "clm-keep",
+    text: "Wild-type growth rises by {{chk-good:wt_rise_pct:.1f}}%.",
+    evidence: [
+      { checkId: "chk-good", role: "primary" },
+      { checkId: "chk-bad-json", role: "context" },
+      { checkId: "chk-bad-schema", role: "context" },
+    ],
+  });
+
+  const created = await createProjectFolder(dir, {
+    id: "corrupt-isolation",
+    title: "Corrupt Check Isolation",
+    question: "Does one corrupt check block loading the project?",
+    claims: [claim],
+    checks: {
+      [goodCheck.id]: goodCheck,
+      [badJsonCheck.id]: badJsonCheck,
+      [badSchemaCheck.id]: badSchemaCheck,
+    },
+    createdAt: "2026-12-20T00:00:00Z",
+  });
+
+  // Corrupt one check with truncated JSON, one with an invalid schema verdict, and one with ONLY a corrupt row-fingerprints.json.
+  const fpOnlyCheck = makeSampleDataCheck({ id: "chk-fp-corrupt" });
+  const contradictingCheck = makeSampleDataCheck({ id: "chk-contra-corrupt", verdict: "contradicts" });
+  const contraClaim = makeSampleClaim({
+    id: "clm-contra",
+    text: "Claim with a contradicting check.",
+    evidence: [
+      { checkId: "chk-good", role: "primary" },
+      { checkId: "chk-contra-corrupt", role: "replication" },
+    ],
+  });
+  await writeProject(dir, {
+    ...created,
+    claims: [claim, contraClaim],
+    checks: {
+      ...created.checks,
+      [fpOnlyCheck.id]: fpOnlyCheck,
+      [contradictingCheck.id]: contradictingCheck,
+    },
+  });
+
+  const corruptJsonRaw = '{"id":"chk-bad-json",';
+  const corruptSchemaRaw = JSON.stringify({ id: "chk-bad-schema", kind: "data", verdict: "not-a-verdict" });
+  const corruptFpRaw = "{truncated-fp";
+  const keptFpRaw = '{"rowhash1":2}\n';
+  await writeFile(path.join(dir, "checks", "chk-bad-json", "check.json"), corruptJsonRaw, "utf8");
+  await writeFile(path.join(dir, "checks", "chk-bad-json", "row-fingerprints.json"), keptFpRaw, "utf8");
+  await writeFile(path.join(dir, "checks", "chk-bad-schema", "check.json"), corruptSchemaRaw, "utf8");
+  await writeFile(path.join(dir, "checks", "chk-fp-corrupt", "row-fingerprints.json"), corruptFpRaw, "utf8");
+  await writeFile(path.join(dir, "checks", "chk-contra-corrupt", "check.json"), "{corrupt-contra", "utf8");
+
+  const loaded = await readProject(dir);
+  assert.deepEqual(loaded.checks["chk-good"], goodCheck);
+  assert.deepEqual(loaded.claims, [claim, contraClaim]);
+
+  // 1. Corrupt row-fingerprints.json alone preserves the healthy check and marks rowFingerprintsTruncated = true!
+  assert.equal(loaded.checks["chk-fp-corrupt"]?.verdict, "supports");
+  assert.equal(loaded.checks["chk-fp-corrupt"]?.dataUnit.rowFingerprintsTruncated, true);
+
+  for (const corruptId of ["chk-bad-json", "chk-bad-schema", "chk-contra-corrupt"]) {
+    const placeholder = loaded.checks[corruptId];
+    assert.ok(placeholder, `Expected synthetic placeholder for ${corruptId}`);
+    assert.equal(placeholder.id, corruptId);
+    assert.equal(placeholder.kind, "data");
+    assert.equal(placeholder.role, "context");
+    assert.equal(placeholder.verdict, "failed");
+    assert.equal(placeholder.title, `Corrupt check (${corruptId})`);
+    assert.equal(placeholder.summary, "Check file could not be read (corrupt check.json)");
+    assert.equal(placeholder.createdAt, created.createdAt);
+    validateCheck(placeholder);
+  }
+
+  // 2. Saving an unrelated edit MUST NOT overwrite any corrupt check.json or delete its row-fingerprints.json!
+  await writeProject(dir, { ...loaded, title: "Renamed After Corrupt Load" });
+  assert.equal(
+    await readFile(path.join(dir, "checks", "chk-bad-json", "check.json"), "utf8"),
+    corruptJsonRaw,
+    "Unrelated save must not overwrite corrupt check.json with placeholder",
+  );
+  assert.equal(
+    await readFile(path.join(dir, "checks", "chk-bad-json", "row-fingerprints.json"), "utf8"),
+    keptFpRaw,
+    "Unrelated save must not delete row-fingerprints.json alongside corrupt check.json",
+  );
+  assert.equal(
+    await readFile(path.join(dir, "checks", "chk-bad-schema", "check.json"), "utf8"),
+    corruptSchemaRaw,
+    "Unrelated save must not overwrite invalid-schema check.json",
+  );
+  assert.equal(
+    await readFile(path.join(dir, "checks", "chk-fp-corrupt", "row-fingerprints.json"), "utf8"),
+    corruptFpRaw,
+    "Unrelated save must preserve corrupt row-fingerprints.json sidecar",
+  );
+
+  // 3. Corrupting a contradicting check must mark its linked claim stale/needs-attention (never silently observed)!
+  const evaluated = evaluateProject(loaded);
+  const evalContra = evaluated.claims.find((c) => c.claim.id === "clm-contra");
+  assert.equal(evalContra?.primaryStatus, "stale", "Corrupt linked check must flag claim as stale");
+  assert.ok(
+    (evalContra?.staleReasons ?? []).some((r) => r.includes("chk-contra-corrupt")),
+    "staleReasons must explain which check file was unreadable",
+  );
+
+  // Corrupting claims.json or project.json must still fail loudly.
+  await writeFile(path.join(dir, "claims.json"), "{corrupt claims", "utf8");
+  await assert.rejects(() => readProject(dir));
 });

@@ -81,7 +81,7 @@ import {
 } from "./csv-profile.ts";
 import { renderDraftMarkdown, sanitizeProgressMessage } from "./draft-renderer.ts";
 import { effectiveVerdict, evaluateProject, predictionsOverlap } from "./evaluator.ts";
-import { parseValueRefs } from "./live-values.ts";
+import { parseValueRefs, resolveClaimText } from "./live-values.ts";
 import {
   isRateLimitError,
   MAX_CONCURRENT_WORKERS,
@@ -122,9 +122,11 @@ import {
   computeQuestionAnswerBasis,
   DEFAULT_QUESTION_ID,
   extractCsvDataUnit,
+  extractMultiFileTabularDataUnit,
   getClaimQuestionIds,
   getNormalizedProjectQuestions,
   hashSourceFile,
+  isCorruptCheckPlaceholder,
   isValidId,
   normalizeQuestionSuggestionKey,
   ProjectNotFoundError,
@@ -144,6 +146,7 @@ import {
 import {
   appendAgentCheck,
   computeBriefingDiff,
+  preservesExistingLiveRefs,
   proposeChange,
   type AppendCheckLink,
   type ProposeChangeInput,
@@ -463,6 +466,10 @@ export interface V2RunOutcome {
   directionBrief?: ProjectDirectionBrief;
   /** True when pre-synthesis deterministic robustness already ran during this wave (so post-run hook should not run a second allowance). */
   ranPreSynthesisRobustness?: boolean;
+  /** Non-fatal partial worker failures when at least one parallel worker succeeded. */
+  partialFailures?: { succeeded: number; failed: number; errors: string[] };
+  /** Non-fatal wave synthesis failure message when findings landed but summary refresh failed. */
+  synthesisError?: string;
   error?: string;
 }
 
@@ -536,6 +543,8 @@ export interface StartSearchRunOptions extends V2RunControlOptions {
   sessionBudget?: V2SearchSessionBudget;
   /** When true, only runs Turn A discovery and persists recommendations without auto-downloading. */
   recommendOnly?: boolean;
+  /** True for non-blocking background searches (such as automatic post-run paper/data recommendations). */
+  background?: boolean;
   /** When true, re-verifies persisted `allowWebSearch === true` before discovery, repair, and each download. */
   requirePersistedWebSearch?: boolean;
   /** Permits loopback/private addresses; false by default, enabled only by local test fixtures. */
@@ -4849,20 +4858,24 @@ async function buildDataUnitForInputs(
     }
   }
 
-  const inputHashes: string[] = [];
-  for (const input of declaredInputs) {
-    inputHashes.push(await hashSourceFile(sourcesRootDir, input));
+  const resolvedFiles: Array<{ relPath: string; absPath: string; isTabular: boolean }> = [];
+  for (let i = 0; i < declaredInputs.length; i += 1) {
+    const input = declaredInputs[i]!;
+    const absPath = await verifySourceRegularFile(sourcesRootDir, input, `declaredInputs[${i}]`);
+    resolvedFiles.push({
+      relPath: input,
+      absPath,
+      isTabular: isTabularSourceFile(input),
+    });
   }
-  return {
-    ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+
+  return extractMultiFileTabularDataUnit(resolvedFiles, {
     ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+    ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
     ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
-    unitIds: [],
-    inputHashes: Array.from(new Set(inputHashes)).sort(),
-    derivedFromHashes: Array.from(new Set(options.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
-    cohortIds: Array.from(new Set(options.cohortIds.map((c) => c.trim()).filter(Boolean))),
-    rowFingerprintCounts: {},
-  };
+    cohortIds: options.cohortIds,
+    derivedFromHashes: options.derivedFromHashes,
+  });
 }
 
 function mergeFetchedRecords(
@@ -7679,6 +7692,11 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
+      const partialFailures =
+        workerErrors.length > 0
+          ? { succeeded: succeededWorkers, failed: workerErrors.length, errors: [...workerErrors] }
+          : undefined;
+
       // Stage 3: Lightweight Synthesis Pass (no Python/checks) when >= 2 workers landed claims.
       const canRunSynthesis =
         !tracked.stopped &&
@@ -7688,6 +7706,7 @@ export class V2AgentRunner extends EventEmitter {
         (options?.deadlineMs === undefined || Date.now() < options.deadlineMs);
 
       let ranPreSynthesisRobustness = false;
+      let synthesisError: string | undefined;
       if (canRunSynthesis) {
         await this.runAutoRobustnessBeforeSynthesis(projectDir, allAddedCheckIds, allAddedChangeIds, {
           signal: waveAbortController.signal,
@@ -7715,6 +7734,9 @@ export class V2AgentRunner extends EventEmitter {
           if (synthResult.answerSummary !== undefined) {
             mergedAnswerSummary = synthResult.answerSummary;
           }
+          if (synthResult.synthesisError !== undefined) {
+            synthesisError = synthResult.synthesisError;
+          }
           allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
       }
@@ -7728,6 +7750,7 @@ export class V2AgentRunner extends EventEmitter {
           stopped: true,
           executedCheckCount: totalExecutedChecks,
           ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
+          ...(partialFailures !== undefined ? { partialFailures } : {}),
         };
       }
 
@@ -7756,6 +7779,8 @@ export class V2AgentRunner extends EventEmitter {
         ingestion: mergedIngestion,
         executedCheckCount: totalExecutedChecks,
         ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
+        ...(partialFailures !== undefined ? { partialFailures } : {}),
+        ...(synthesisError !== undefined ? { synthesisError } : {}),
       };
     })().finally(async () => {
       if (deadlineTimer !== undefined) {
@@ -8053,9 +8078,10 @@ export class V2AgentRunner extends EventEmitter {
     isAborted: () => boolean;
     targetClaimId?: string;
     allowTargetReword?: boolean;
-  }): Promise<{ answerSummary?: string; addedChangeIds: string[] }> {
+  }): Promise<{ answerSummary?: string; addedChangeIds: string[]; synthesisError?: string }> {
     const addedChangeIds: string[] = [];
     let persistedAnswerSummary: string | undefined;
+    let synthesisError: string | undefined;
     try {
       const latestProject = await readProject(params.projectDir);
       const latestHashes = await readOnDiskCheckHashes(params.projectDir, latestProject);
@@ -8136,7 +8162,9 @@ export class V2AgentRunner extends EventEmitter {
 
       const synthProposalPath = await resolveNonSymlinkFileInside(synthWs.stagingDir, PROPOSAL_FILE, PROPOSAL_FILE);
       const synthParsed: unknown = JSON.parse(await readFile(synthProposalPath, "utf8"));
-      if (!isPlainObject(synthParsed)) return { addedChangeIds };
+      if (!isPlainObject(synthParsed)) {
+        return { addedChangeIds, synthesisError: "Synthesis output was not a JSON object." };
+      }
 
       const isValidSummaryString = (raw: unknown): string | undefined => {
         if (typeof raw !== "string") return undefined;
@@ -8150,6 +8178,9 @@ export class V2AgentRunner extends EventEmitter {
       };
 
       const validSummary = isValidSummaryString(synthParsed.answerSummary);
+      if (validSummary === undefined) {
+        synthesisError = "Synthesis output did not contain a valid answer summary.";
+      }
 
       interface SynthHypothesis {
         text: string;
@@ -8279,12 +8310,15 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       let validRefinedTargetText: string | undefined;
-      if (allowTargetReword && typeof synthParsed.refinedTargetClaimText === "string") {
+      if (allowTargetReword && targetClaimEval !== undefined && typeof synthParsed.refinedTargetClaimText === "string") {
         const candidateText = synthParsed.refinedTargetClaimText.trim();
         const refs = parseValueRefs(candidateText);
+        const linkedCheckIds = new Set(targetClaimEval.claim.evidence.map((e) => e.checkId));
         const refsValid =
           refs.malformedRefs.length === 0 &&
-          refs.refs.every((r) => Object.hasOwn(latestProject.checks, r.checkId));
+          refs.refs.every((r) => linkedCheckIds.has(r.checkId) && Object.hasOwn(latestProject.checks, r.checkId)) &&
+          resolveClaimText({ ...targetClaimEval.claim, text: candidateText }, latestProject.checks, new Set())
+            .brokenRefs.length === 0;
         if (candidateText.length >= 8 && refsValid) {
           validRefinedTargetText = candidateText;
         }
@@ -8403,10 +8437,30 @@ export class V2AgentRunner extends EventEmitter {
             );
             if (targetIdx !== -1) {
               const target = updated.claims[targetIdx]!;
-              if (target.text.trim() !== validRefinedTargetText) {
+              const targetLinkedCheckIds = new Set(target.evidence.map((e) => e.checkId));
+              const currentHashes = await readOnDiskCheckHashes(params.projectDir, updated);
+              const currentEval = evaluateProject(updated, currentHashes);
+              const staleCheckIds = new Set<string>(
+                Object.values(currentEval.checkFreshness)
+                  .filter((f) => f.isStale)
+                  .map((f) => f.checkId),
+              );
+              const liveRefs = parseValueRefs(validRefinedTargetText);
+              const liveRefsValid =
+                liveRefs.malformedRefs.length === 0 &&
+                liveRefs.refs.every(
+                  (r) => targetLinkedCheckIds.has(r.checkId) && Object.hasOwn(updated.checks, r.checkId),
+                ) &&
+                resolveClaimText({ ...target, text: validRefinedTargetText }, updated.checks, staleCheckIds).brokenRefs
+                  .length === 0;
+              if (liveRefsValid && target.text.trim() !== validRefinedTargetText) {
                 const changeId = generateValidId("chg");
-                // Only auto-reword unreviewed claims; never overwrite a Pinned or scientist-reviewed Finding.
-                if (target.reviewState === "unreviewed") {
+                const canAutoAcceptReword =
+                  target.reviewState === "unreviewed" &&
+                  preservesExistingLiveRefs(target.text, validRefinedTargetText, targetLinkedCheckIds, updated.checks);
+                // Only auto-reword unreviewed claims when all existing live {{checkId:metric}} refs are preserved;
+                // never overwrite a Pinned/scientist-reviewed Finding or silently drop bound live values.
+                if (canAutoAcceptReword) {
                   const nextClaims = updated.claims.map((c, idx) =>
                     idx === targetIdx ? { ...c, text: validRefinedTargetText, updatedAt: now } : c,
                   );
@@ -8442,7 +8496,8 @@ export class V2AgentRunner extends EventEmitter {
                     "agent",
                     now,
                   );
-                  addedChangeIds.push(changeId);
+                  // Deliberately do NOT add this queued reword change to addedChangeIds so the
+                  // server's post-run applyDirectRunPolicy preserves it as pending for explicit review.
                 }
               }
             }
@@ -8576,12 +8631,16 @@ export class V2AgentRunner extends EventEmitter {
           }
         });
       }
-    } catch {
-      // Swallow synthesis errors gracefully so all landed worker findings remain intact.
+    } catch (err) {
+      // Preserve all landed worker findings while surfacing the synthesis error for the scientist.
+      if (!params.isAborted()) {
+        synthesisError = err instanceof Error ? err.message : String(err);
+      }
     }
     return {
       ...(persistedAnswerSummary !== undefined ? { answerSummary: persistedAnswerSummary } : {}),
       addedChangeIds,
+      ...(synthesisError !== undefined ? { synthesisError } : {}),
     };
   }
 
@@ -9365,11 +9424,12 @@ export class V2AgentRunner extends EventEmitter {
             return { ws, ingestion };
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            const wasStopped = tracked.stopped || waveAbortController.signal.aborted;
             updateWorkerState(ws.id, {
-              status: tracked.stopped || waveAbortController.signal.aborted ? "stopped" : "failed",
-              error: msg,
+              status: wasStopped ? "stopped" : "failed",
+              ...(wasStopped ? {} : { error: msg }),
             });
-            return { ws, error: msg };
+            return wasStopped ? { ws, stopped: true as const } : { ws, error: msg };
           }
         },
         {
@@ -9424,8 +9484,14 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
+      const partialFailures =
+        workerErrors.length > 0
+          ? { succeeded: succeededWorkers, failed: workerErrors.length, errors: [...workerErrors] }
+          : undefined;
+
       // Stage 3: Final synthesis turn after parallel Ask/Test workers (and any automatic robustness checks) finish.
       let synthesizedAnswerSummary: string | undefined;
+      let synthesisError: string | undefined;
       let ranPreSynthesisRobustness = false;
       if (
         !tracked.stopped &&
@@ -9457,6 +9523,9 @@ export class V2AgentRunner extends EventEmitter {
             ...(targetClaim !== undefined ? { targetClaimId: targetClaim.claim.id } : {}),
           });
           synthesizedAnswerSummary = synthResult.answerSummary;
+          if (synthResult.synthesisError !== undefined) {
+            synthesisError = synthResult.synthesisError;
+          }
           allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
       }
@@ -9475,6 +9544,8 @@ export class V2AgentRunner extends EventEmitter {
         stopped: tracked.stopped || waveAbortController.signal.aborted,
         executedCheckCount: totalExecutedChecks,
         ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
+        ...(partialFailures !== undefined ? { partialFailures } : {}),
+        ...(synthesisError !== undefined ? { synthesisError } : {}),
         ingestion: {
           before: beforeEval,
           after: finalEval,
@@ -9843,11 +9914,12 @@ export class V2AgentRunner extends EventEmitter {
             return { cid, ingestion };
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            const wasStopped = tracked.stopped || waveAbortController.signal.aborted;
             updateWorkerState(wid, {
-              status: tracked.stopped || waveAbortController.signal.aborted ? "stopped" : "failed",
-              error: msg,
+              status: wasStopped ? "stopped" : "failed",
+              ...(wasStopped ? {} : { error: msg }),
             });
-            return { cid, error: msg };
+            return wasStopped ? { cid, stopped: true as const } : { cid, error: msg };
           }
         },
         {
@@ -9895,6 +9967,9 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
+      const partialFailures =
+        errors.length > 0 ? { succeeded, failed: errors.length, errors: [...errors] } : undefined;
+
       const finalProject = await readProject(projectDir);
       const finalHashes = await readOnDiskCheckHashes(projectDir, finalProject);
       const finalEval = evaluateProject(finalProject, finalHashes);
@@ -9907,6 +9982,7 @@ export class V2AgentRunner extends EventEmitter {
         model: choice.model,
         stopped: tracked.stopped || waveAbortController.signal.aborted,
         executedCheckCount: totalExecutedChecks,
+        ...(partialFailures !== undefined ? { partialFailures } : {}),
         ingestion: {
           before: beforeEval,
           after: finalEval,
@@ -10260,11 +10336,12 @@ export class V2AgentRunner extends EventEmitter {
             return { spec, ingestion };
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            const wasStopped = tracked.stopped || waveAbortController.signal.aborted;
             updateWorkerState(spec.id, {
-              status: tracked.stopped || waveAbortController.signal.aborted ? "stopped" : "failed",
-              error: msg,
+              status: wasStopped ? "stopped" : "failed",
+              ...(wasStopped ? {} : { error: msg }),
             });
-            return { spec, error: msg };
+            return wasStopped ? { spec, stopped: true as const } : { spec, error: msg };
           }
         },
         {
@@ -10318,7 +10395,11 @@ export class V2AgentRunner extends EventEmitter {
         };
       }
 
+      const partialFailures =
+        errors.length > 0 ? { succeeded, failed: errors.length, errors: [...errors] } : undefined;
+
       let synthesizedAnswerSummary: string | undefined;
+      let synthesisError: string | undefined;
       let ranPreSynthesisRobustness = false;
       if (
         !tracked.stopped &&
@@ -10349,6 +10430,9 @@ export class V2AgentRunner extends EventEmitter {
             isAborted: () => tracked.stopped || waveAbortController.signal.aborted,
           });
           synthesizedAnswerSummary = synthResult.answerSummary;
+          if (synthResult.synthesisError !== undefined) {
+            synthesisError = synthResult.synthesisError;
+          }
           allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
       }
@@ -10366,6 +10450,8 @@ export class V2AgentRunner extends EventEmitter {
         stopped: tracked.stopped || waveAbortController.signal.aborted,
         executedCheckCount: totalExecutedChecks,
         ...(ranPreSynthesisRobustness ? { ranPreSynthesisRobustness: true } : {}),
+        ...(partialFailures !== undefined ? { partialFailures } : {}),
+        ...(synthesisError !== undefined ? { synthesisError } : {}),
         ingestion: {
           before: evaluated,
           after: finalEval,
@@ -11013,11 +11099,12 @@ export class V2AgentRunner extends EventEmitter {
               return { ws, ingestion };
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
+              const wasStopped = tracked.stopped || waveAbortController.signal.aborted;
               updateWorkerState(ws.id, {
-                status: tracked.stopped || waveAbortController.signal.aborted ? "stopped" : "failed",
-                error: msg,
+                status: wasStopped ? "stopped" : "failed",
+                ...(wasStopped ? {} : { error: msg }),
               });
-              return { ws, error: msg };
+              return wasStopped ? { ws, stopped: true as const } : { ws, error: msg };
             }
           },
           {
@@ -11066,6 +11153,9 @@ export class V2AgentRunner extends EventEmitter {
           };
         }
 
+        const partialFailures =
+          errors.length > 0 ? { succeeded, failed: errors.length, errors: [...errors] } : undefined;
+
         const finalProject = await readProject(projectDir);
         const finalHashes = await readOnDiskCheckHashes(projectDir, finalProject);
         const finalEval = evaluateProject(finalProject, finalHashes);
@@ -11079,6 +11169,7 @@ export class V2AgentRunner extends EventEmitter {
           model: activeChoice.model,
           stopped: tracked.stopped || waveAbortController.signal.aborted,
           executedCheckCount: totalExecutedChecks,
+          ...(partialFailures !== undefined ? { partialFailures } : {}),
           ingestion: {
             before: evaluated,
             after: finalEval,
@@ -11434,6 +11525,7 @@ export class V2AgentRunner extends EventEmitter {
       model: choice.model,
       ...(safeClaimId !== undefined ? { claimId: safeClaimId } : {}),
       questionId: activeQuestionId,
+      ...(options.background === true ? { background: true } : {}),
       startedAt,
       progress: "Preparing web search",
     };
@@ -11543,27 +11635,41 @@ export class V2AgentRunner extends EventEmitter {
         }
         return evalClaim.claim.evidence.some((link) => {
           const chk = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
-          return chk !== undefined && chk.verdict !== "failed";
+          // Treat unreadable/corrupt check placeholders conservatively as prior evidence so a
+          // previously tested finding can never leak into Turn A web discovery prompts.
+          return chk !== undefined && (chk.verdict !== "failed" || isCorruptCheckPlaceholder(chk));
         });
       };
+
+      const normalizeForFindingComparison = (value: string): string =>
+        value.replace(/\s+/g, " ").trim().toLowerCase();
+      const escapeRegExpChars = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
       const renderedFindingSentences = new Set<string>(
         evaluated.claims
           .filter((c) => c.claim.retiredAt === undefined && hasCompletedEvidenceEver(c))
-          .map((c) => c.renderedText.trim().toLowerCase())
+          .map((c) => normalizeForFindingComparison(c.renderedText))
           .filter((text) => text.length > 0),
       );
       const sanitizeQueryForWebBrief = (raw: string | undefined): string | undefined => {
         if (typeof raw !== "string") return undefined;
         const trimmed = raw.trim();
         if (trimmed.length === 0) return undefined;
-        const lower = trimmed.toLowerCase();
-        // Never leak a full rendered Finding sentence containing unpublished numeric findings.
-        if (renderedFindingSentences.has(lower)) return undefined;
+        const normalized = normalizeForFindingComparison(trimmed);
+        // Never leak a rendered Finding sentence (short or long) containing unpublished results.
+        if (renderedFindingSentences.has(normalized)) return undefined;
         for (const findingText of renderedFindingSentences) {
-          if (findingText.length >= 20 && lower.includes(findingText)) return undefined;
+          if (findingText.length >= 20 && normalized.includes(findingText)) return undefined;
+          const bareFinding = findingText.replace(/[.!?]+$/g, "").trim();
+          if (bareFinding.length >= 4) {
+            const boundedRe = new RegExp(
+              `(?<![\\p{L}\\p{N}_])${escapeRegExpChars(bareFinding)}(?![\\p{L}\\p{N}_])`,
+              "u",
+            );
+            if (boundedRe.test(normalized)) return undefined;
+          }
         }
-        return scrubTextForWebSearch(trimmed, existingSources);
+        return scrubTextForWebSearch(trimmed.replace(/\s+/g, " "), existingSources);
       };
 
       const scrubbedQuestion = scrubQuestionForWebSearch(questionAtLaunch, existingSources);

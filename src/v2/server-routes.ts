@@ -18,6 +18,7 @@ import {
   type IngestAgentProposalResult,
   type V2LaunchedRun,
   type V2PythonEnvResolver,
+  type V2RunOutcome,
 } from "./agent-runner.ts";
 import type {
   V2ActiveRunReport,
@@ -108,6 +109,7 @@ import {
   editProjectQuestionInProject,
   getClaimQuestionIds,
   getNormalizedProjectQuestions,
+  isCorruptCheckPlaceholder,
   isQuestionAnswerBasisStale,
   isValidId,
   normalizeQuestionSuggestionKey,
@@ -185,9 +187,13 @@ function autoSkipOpenDirectionBrief(project: DraftProject, now: string): DraftPr
 }
 
 const WEB_SEARCH_NEGATION =
-  /\b(?:do\s+not|don['’]?t|dont|never|without|no|not\s+to)\b[^.!?\n]{0,50}\b(?:search(?:ing)?|find|look\s+up|lookup|fetch(?:ing)?|download(?:ing)?|pull|get|retrieve|brows(?:e|ing))\b/i;
+  /\b(?:do\s+not|don['’]?t|dont|never|without|no|not\s+to)\b[^.!?\n]{0,50}\b(?:(?:search(?:ing)?|look\s+(?:up|online)|lookup|fetch(?:ing)?|download(?:ing)?|brows(?:e|ing))|(?:find|get(?!\s+why\b)|pull|retrieve)\b[^.!?\n]{0,40}\b(?:online|web|internet|external|remote|pubmed|biorxiv|medrxiv|arxiv|openalex|europe\s*pmc|scholar|papers?|studies|preprints?|articles?|literature|datasets?|data|csvs?|tsvs?|tables?))\b/i;
+const CROSS_LINE_WEB_SEARCH_NEGATION =
+  /\b(?:do\s+not|don['’]?t|dont|never|without|no|not\s+to)\s+(?:(?:search(?:ing)?|look\s+(?:up|online)|lookup|fetch(?:ing)?|download(?:ing)?|brows(?:e|ing))|(?:find|get(?!\s+why\b)|pull|retrieve)\s+(?:(?:more|related|relevant|additional|recent|public|open(?:-access)?|online|published|external|other|any|new|some|the|a)\s+){0,3}(?:online|web|internet|external|remote|pubmed|biorxiv|medrxiv|arxiv|openalex|europe\s*pmc|scholar|papers?|studies|preprints?|articles?|literature|datasets?|data|csvs?|tsvs?|tables?))\b/i;
 const WEB_ACCESS_PROHIBITION =
-  /\b(?:do\s+not|don['’]?t|dont|never|without|no|avoid|refuse|not\s+to)\b[^.!?\n]{0,40}\b(?:using\s+)?(?:the\s+)?(?:web|online|internet|external|remote)\b|\b(?:offline\s+only|local\s+only|locally\s+only)\b/i;
+  /\b(?:do\s+not|don['’]?t|dont|never|without|no|avoid|refuse|not\s+to)\b[^.!?\n]{0,40}\b(?:use\s+|using\s+|go\s+|going\s+)?(?:any\s+|the\s+)?(?:web|online|internet|external|remote)\b|\b(?:offline\s+only|local\s+only|locally\s+only)\b/i;
+const CROSS_LINE_WEB_ACCESS_PROHIBITION =
+  /\b(?:do\s+not|don['’]?t|dont|never|without|no|avoid|refuse|not\s+to)\s+(?:use\s+|using\s+|go\s+|going\s+)?(?:any\s+|the\s+)?(?:web|online|internet|external|remote)\b|\b(?:offline\s+only|local\s+only|locally\s+only)\b/i;
 const WEB_SEARCH_LOCAL_FILE =
   /\b(?:in|from|inside|within|across)\s+(?:the|this|these|our|my|attached|local|uploaded)\s+(?:attached\s+|local\s+|uploaded\s+)?(?:pdf|pdfs|paper|papers|csv|tsv|table|tables|file|files|data|datasets?|sources?)\b|\b(?:my|our|the\s+attached|attached|local|uploaded|these|this)\s+(?:attached\s+|local\s+|uploaded\s+)?(?:pdf|pdfs|paper|papers|csv|tsv|table|tables|file|files|data|datasets?)\b/i;
 const WEB_SEARCH_PAPERS_INTENT =
@@ -198,29 +204,43 @@ const WEB_SEARCH_ANY_INTENT =
   /\b(?:search\s+(?:online|the\s+web)|find\s+online|look\s+online|browse\s+the\s+web)\b/i;
 const HYPOTHESIS_INTENT = /^(?:i\s+think\b|hypothesis\s*:|my\s+hypothesis\b|what\s+if\b)/i;
 
+/**
+ * Returns true when a prompt explicitly prohibits web access or online search, including
+ * multi-line prohibitions split directly between the negator and the verb/noun ("Never\nuse the web").
+ */
+export function detectAskWebAccessProhibition(prompt: string): boolean {
+  const raw = prompt.trim();
+  if (raw.length === 0) return false;
+  const collapsed = raw.replace(/\s+/g, " ");
+  return (
+    WEB_SEARCH_NEGATION.test(raw) ||
+    CROSS_LINE_WEB_SEARCH_NEGATION.test(collapsed) ||
+    WEB_ACCESS_PROHIBITION.test(raw) ||
+    CROSS_LINE_WEB_ACCESS_PROHIBITION.test(collapsed)
+  );
+}
+
 export function detectAskWebSearchIntent(
   prompt: string,
 ): { isSearch: true; kind: "papers" | "data" | "any" } | { isSearch: false } {
-  const trimmed = prompt.trim();
-  if (trimmed.length === 0) {
+  const raw = prompt.trim();
+  if (raw.length === 0) {
     return { isSearch: false };
   }
-  if (WEB_SEARCH_NEGATION.test(trimmed)) {
+  if (detectAskWebAccessProhibition(raw)) {
     return { isSearch: false };
   }
-  if (WEB_ACCESS_PROHIBITION.test(trimmed)) {
+  const collapsed = raw.replace(/\s+/g, " ");
+  if (WEB_SEARCH_LOCAL_FILE.test(collapsed)) {
     return { isSearch: false };
   }
-  if (WEB_SEARCH_LOCAL_FILE.test(trimmed)) {
-    return { isSearch: false };
-  }
-  if (WEB_SEARCH_PAPERS_INTENT.test(trimmed)) {
+  if (WEB_SEARCH_PAPERS_INTENT.test(collapsed)) {
     return { isSearch: true, kind: "papers" };
   }
-  if (WEB_SEARCH_DATA_INTENT.test(trimmed)) {
+  if (WEB_SEARCH_DATA_INTENT.test(collapsed)) {
     return { isSearch: true, kind: "data" };
   }
-  if (WEB_SEARCH_ANY_INTENT.test(trimmed)) {
+  if (WEB_SEARCH_ANY_INTENT.test(collapsed)) {
     return { isSearch: true, kind: "any" };
   }
   return { isSearch: false };
@@ -781,6 +801,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
   const lastBriefingByProject = new Map<string, BriefingDiff>();
   const lastRunSummaryByProject = new Map<string, string>();
   const lastErrorByProject = new Map<string, string>();
+  const lastRunNoticeByProject = new Map<
+    string,
+    { id: string; tone: "info" | "warning" | "error"; text: string; detail?: string }
+  >();
+  let noticeSeq = 0;
   const choiceByProject = new Map<string, AgentProgramChoice>();
   const postProcessingRunsByProject = new Map<string, Map<string, V2ActiveRunReport>>();
   const postProcessingAbortByProject = new Map<string, Map<string, AbortController>>();
@@ -880,11 +905,65 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     return merged;
   };
 
+  function buildRunNotice(
+    outcome: V2RunOutcome,
+  ): { id: string; tone: "info" | "warning" | "error"; text: string; detail?: string } | undefined {
+    // Do not show a worker-failure warning for runs the user intentionally stopped.
+    if (outcome.stopped) return undefined;
+    const pf = outcome.partialFailures;
+    const hasPartial = pf !== undefined && pf.failed > 0;
+    const synthErr =
+      typeof outcome.synthesisError === "string" && outcome.synthesisError.trim().length > 0
+        ? outcome.synthesisError.trim()
+        : undefined;
+    if (!hasPartial && synthErr === undefined) return undefined;
+
+    noticeSeq += 1;
+    const id = `notice-${noticeSeq}`;
+    if (hasPartial && synthErr !== undefined) {
+      const total = pf.succeeded + pf.failed;
+      const partialDetail = pf.errors.slice(0, 5).join("; ");
+      const detailParts = [
+        ...(partialDetail.length > 0 ? [`Failed analyses: ${partialDetail}`] : []),
+        `Summary refresh: ${synthErr}`,
+      ];
+      return {
+        id,
+        tone: "warning",
+        text: `${pf.succeeded} of ${total} analyses completed · ${pf.failed} failed · answer summary could not be refreshed.`,
+        detail: detailParts.join(" | "),
+      };
+    }
+    if (hasPartial) {
+      const total = pf.succeeded + pf.failed;
+      const detail = pf.errors.slice(0, 5).join("; ");
+      return {
+        id,
+        tone: "warning",
+        text: `${pf.succeeded} of ${total} analyses completed · ${pf.failed} failed`,
+        ...(detail.length > 0 ? { detail } : {}),
+      };
+    }
+    return {
+      id,
+      tone: "warning",
+      text: "Findings were saved, but the answer summary could not be refreshed.",
+      detail: synthErr!,
+    };
+  }
+
   function isOutermostRunActive(projectId: string): boolean {
     return (
       activeOutermostRunByProject.has(projectId) ||
-      listMergedActiveRuns(projectId).some((r) => !autoRecommendRunIds.has(r.id)) ||
+      listMergedActiveRuns(projectId).some((r) => !r.background && !autoRecommendRunIds.has(r.id)) ||
       autopilot.readStatus(projectId).isRunning
+    );
+  }
+
+  function hasForegroundRunActive(projectId: string): boolean {
+    return (
+      isOutermostRunActive(projectId) ||
+      listMergedActiveRuns(projectId).some((r) => !r.background)
     );
   }
 
@@ -1403,6 +1482,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         if (isClosed || deletingProjects.has(projectId)) return;
         const launched = await agentRunner.startSearchRun(projectId, projectDir, {
           recommendOnly: true,
+          background: true,
           kind: "any",
           requirePersistedWebSearch: true,
           ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
@@ -1562,9 +1642,17 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
 
     let snap: { snapshotId: string; snapshotPath: string } | undefined = runOptions?.preCreatedSnapshot;
     let launched: V2LaunchedRun | undefined;
+    let initialBeforeEval: EvaluatedProject | undefined;
     try {
       if (runOptions?.abortSignal?.aborted) {
         throw new ReadQueueCancelledError();
+      }
+      try {
+        const initialProject = await readProject(projectDir);
+        const initialHashes = await readOnDiskCheckHashes(projectDir, initialProject);
+        initialBeforeEval = evaluateProject(initialProject, initialHashes);
+      } catch {
+        initialBeforeEval = undefined;
       }
       if (snap === undefined) {
         snap = await createRunSnapshot(projectDir, runToken, { runKind });
@@ -1577,6 +1665,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         await launched.stop().catch(() => {});
         throw new ReadQueueCancelledError();
       }
+      lastRunNoticeByProject.delete(projectId);
     } catch (err) {
       if (snap !== undefined) {
         await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
@@ -1610,23 +1699,25 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       let snapshotSettled = false;
       let shouldAutoRecommend = false;
       let runStopped = false;
-      const settleSnapshot = async (explicitFetchedFiles?: readonly string[]): Promise<void> => {
-        if (snapshotSettled || snap === undefined || deletingProjects.has(projectId)) return;
+      const settleSnapshot = async (explicitFetchedFiles?: readonly string[]): Promise<boolean> => {
+        if (snapshotSettled || snap === undefined || deletingProjects.has(projectId)) return false;
         snapshotSettled = true;
         if (scientistEditedDuringRunTokens.has(runToken)) {
           await discardUnfinalizedSnapshot(projectDir, snap.snapshotId).catch(() => {});
-          return;
+          return false;
         }
         const delta = await inspectRunDiskDelta(projectDir, snap.snapshotId);
-        if (delta.consumed) return;
+        if (delta.consumed) return false;
         if (delta.hasDiskDelta) {
           await finalizeRunSnapshot(
             projectDir,
             snap.snapshotId,
             explicitFetchedFiles !== undefined ? { sessionFetchedFiles: explicitFetchedFiles } : undefined,
           );
+          return true;
         } else {
           await discardUnfinalizedSnapshot(projectDir, snap.snapshotId);
+          return false;
         }
       };
 
@@ -1756,7 +1847,50 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           }
           // Even when stopped or errored, finalize Undo if partial mutations reached disk,
           // omitting sessionFetchedFiles when outcome.ingestion is absent so disk-added fetched files are detected.
-          await settleSnapshot(outcome.ingestion !== undefined ? sessionFetchedFiles : undefined);
+          const snapshotHadDelta = await settleSnapshot(
+            outcome.ingestion !== undefined ? sessionFetchedFiles : undefined,
+          );
+
+          const partialLanded =
+            snapshotHadDelta ||
+            progressiveAppliedChangeIds.size > 0 ||
+            progressiveTouchedClaimIds.size > 0 ||
+            (outcome.executedCheckCount ?? 0) > 0 ||
+            (outcome.ingestion?.addedCheckIds.length ?? 0) > 0;
+          const stoppedBeforeEval = outcome.ingestion?.before ?? initialBeforeEval;
+          if (outcome.stopped && partialLanded && stoppedBeforeEval !== undefined && !deletingProjects.has(projectId)) {
+            const finalProject = await readProject(projectDir);
+            const finalHashes = await readOnDiskCheckHashes(projectDir, finalProject);
+            const finalEval = evaluateProject(finalProject, finalHashes);
+            const finalDiff = computeBriefingDiff(stoppedBeforeEval, finalEval);
+            lastBriefingByProject.set(projectId, finalDiff);
+            const latestUndo = await getLatestUndoableSnapshot(projectDir).catch(() => undefined);
+            const persisted = buildPersistedBriefing(stoppedBeforeEval, finalEval, finalDiff, {
+              runId: outcome.runId,
+              mode: "single-run",
+              runLabel: launched.report.label,
+              runsCompleted: Math.max(1, outcome.executedCheckCount ?? outcome.ingestion?.executedCheckCount ?? 0),
+              stopReason: "stopped-by-user",
+              undoAvailable: Boolean(latestUndo),
+              ...(latestUndo !== undefined ? { snapshotId: latestUndo.snapshotId } : {}),
+            });
+            await writePersistedBriefing(projectDir, persisted).catch(() => {});
+            lastRunSummaryByProject.set(
+              projectId,
+              formatCompactRunSummary(finalProject, finalEval, finalDiff, {
+                mode: "single-run",
+                runLabel: launched.report.label,
+                stopReason: "stopped-by-user",
+              }),
+            );
+          }
+        }
+
+        const runNotice = buildRunNotice(outcome);
+        if (runNotice !== undefined) {
+          lastRunNoticeByProject.set(projectId, runNotice);
+        } else if (!outcome.stopped && !postAbortController.signal.aborted) {
+          lastRunNoticeByProject.delete(projectId);
         }
 
         if (outcome.error !== undefined) {
@@ -1835,6 +1969,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         await launched.stop().catch(() => {});
         throw new ReadQueueCancelledError();
       }
+      lastRunNoticeByProject.delete(projectId);
     } catch (err) {
       const wasCancelled = err instanceof ReadQueueCancelledError || runOptions?.abortSignal?.aborted === true;
       releaseOutermostRun(projectId, runToken, { allowDrain: wasCancelled });
@@ -2027,6 +2162,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const lastBriefing =
         lastBriefingByProject.get(projectId) ?? autopilotStatus.lastBriefing ?? persistedBriefing?.diff;
       const lastError = lastErrorByProject.get(projectId);
+      const lastRunNotice = lastRunNoticeByProject.get(projectId);
       const lastRunSummary =
         lastRunSummaryByProject.get(projectId) ??
         (persistedBriefing !== undefined
@@ -2048,14 +2184,15 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           staleQuestionAnswerIds.push(q.id);
         }
       }
-      if (activeRuns.length > 0 || autopilotStatus.isRunning) {
+      const foregroundActiveRuns = activeRuns.filter((r) => r.background !== true);
+      if (foregroundActiveRuns.length > 0 || autopilotStatus.isRunning) {
         const hasProjectWideRun =
-          autopilotStatus.isRunning || activeRuns.some((r) => r.questionId === undefined);
+          autopilotStatus.isRunning || foregroundActiveRuns.some((r) => r.questionId === undefined);
         if (hasProjectWideRun) {
           staleQuestionAnswerIds = [];
         } else {
           const activeQuestionIds = new Set(
-            activeRuns
+            foregroundActiveRuns
               .map((r) => r.questionId)
               .filter((id): id is string => typeof id === "string" && id.length > 0),
           );
@@ -2083,6 +2220,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         undoAvailable,
         guidance: project.guidance ?? [],
         ...(lastError !== undefined ? { lastError } : {}),
+        ...(lastRunNotice !== undefined ? { lastRunNotice } : {}),
         ...(savedChoice !== undefined ? { agentProgramChoice: savedChoice } : {}),
         allowWebSearch: searchState.allowWebSearch,
         recentSearchAttempts: searchState.attempts.slice(-10),
@@ -2249,6 +2387,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     };
 
     const { id, projectDir } = await allocateProjectFolder(req.title);
+    let copied: string[] = [];
     try {
       const project = await createProjectFolder(projectDir, {
         id,
@@ -2256,7 +2395,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         question,
         scopeNotes,
       });
-      const copied = await copyValidatedSourcesIntoProject(projectDir, validatedSources);
+      copied = await copyValidatedSourcesIntoProject(projectDir, validatedSources);
       await writeDraftMarkdownFile(projectDir, project);
       if (typeof rawAllowWebSearch === "boolean") {
         await setAllowWebSearch(projectDir, rawAllowWebSearch);
@@ -2267,6 +2406,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         await writeSavedProjectChoice(projectDir, choice);
         await options.writeLastAgentProgramChoice?.(choice).catch(() => {});
       }
+    } catch (err) {
+      await rm(projectDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+
+    try {
       if (req.startIntake !== false && copied.length > 0) {
         if (req.skipDirectionGrill === true) {
           await launchTrackedUserRun(id, projectDir, "intake", ({ onWorkerIngested }) =>
@@ -2279,8 +2424,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         await maybeStartAutoRecommendations(id, projectDir, choice);
       }
     } catch (err) {
-      await rm(projectDir, { recursive: true, force: true }).catch(() => {});
-      throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      lastErrorByProject.set(id, message);
+      emitChanged(id);
     }
 
     const state = await buildProjectState(id, projectDir);
@@ -2332,6 +2478,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         lastBriefingByProject.delete(projectId);
         lastRunSummaryByProject.delete(projectId);
         lastErrorByProject.delete(projectId);
+        lastRunNoticeByProject.delete(projectId);
         choiceByProject.delete(projectId);
         postProcessingRunsByProject.delete(projectId);
         postProcessingAbortByProject.delete(projectId);
@@ -2416,63 +2563,67 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         }
 
         const questionChanged = question !== project.question;
-        if (
-          questionChanged &&
-          (listMergedActiveRuns(projectId).length > 0 || autopilot.readStatus(projectId).isRunning)
-        ) {
+        if (questionChanged && hasForegroundRunActive(projectId)) {
           throw new V2HttpError(
             409,
             "Cannot change the research question while a run is in progress. Stop the run first.",
           );
         }
-        const manualQuestionEdit = patch.question !== undefined;
-        const now = new Date().toISOString();
-        const {
-          answerSummary: _droppedAnswer,
-          questionSuggestion: _droppedQuestionSuggestion,
-          previousQuestion: _droppedPreviousQuestion,
-          questions: existingQuestions,
-          ...metaBase
-        } = project;
-        let nextQuestions = existingQuestions;
-        if (nextQuestions !== undefined && nextQuestions.length > 0 && manualQuestionEdit) {
-          const q1 = nextQuestions[0]!;
+        const metaChanged =
+          title !== project.title ||
+          question !== project.question ||
+          scopeNotes !== project.scopeNotes ||
+          requireBreakItForReplication !== project.requireBreakItForReplication;
+        if (metaChanged) {
+          const manualQuestionEdit = patch.question !== undefined;
+          const now = new Date().toISOString();
           const {
-            previousQuestion: _q1Prev,
-            answerSummary: q1Ans,
-            answerBasis: q1Basis,
-            ...q1Base
-          } = q1;
-          nextQuestions = [
-            {
-              ...q1Base,
-              text: question,
-              ...(!questionChanged && q1Ans !== undefined ? { answerSummary: q1Ans } : {}),
-              ...(!questionChanged && q1Basis !== undefined ? { answerBasis: q1Basis } : {}),
-              updatedAt: now,
-            },
-            ...nextQuestions.slice(1),
-          ];
+            answerSummary: _droppedAnswer,
+            questionSuggestion: _droppedQuestionSuggestion,
+            previousQuestion: _droppedPreviousQuestion,
+            questions: existingQuestions,
+            ...metaBase
+          } = project;
+          let nextQuestions = existingQuestions;
+          if (nextQuestions !== undefined && nextQuestions.length > 0 && manualQuestionEdit) {
+            const q1 = nextQuestions[0]!;
+            const {
+              previousQuestion: _q1Prev,
+              answerSummary: q1Ans,
+              answerBasis: q1Basis,
+              ...q1Base
+            } = q1;
+            nextQuestions = [
+              {
+                ...q1Base,
+                text: question,
+                ...(!questionChanged && q1Ans !== undefined ? { answerSummary: q1Ans } : {}),
+                ...(!questionChanged && q1Basis !== undefined ? { answerBasis: q1Basis } : {}),
+                updatedAt: now,
+              },
+              ...nextQuestions.slice(1),
+            ];
+          }
+          const updatedProject: DraftProject = {
+            ...metaBase,
+            ...(nextQuestions !== undefined && nextQuestions.length > 0 ? { questions: nextQuestions } : {}),
+            ...(!manualQuestionEdit && project.previousQuestion !== undefined
+              ? { previousQuestion: project.previousQuestion }
+              : {}),
+            ...(!questionChanged && project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
+            ...(!questionChanged && project.questionSuggestion !== undefined
+              ? { questionSuggestion: project.questionSuggestion }
+              : {}),
+            title,
+            question,
+            scopeNotes,
+            requireBreakItForReplication,
+            updatedAt: now,
+          };
+          await writeProject(projectDir, updatedProject);
+          await invalidateUndoForScientistEdit(projectId, projectDir);
+          await writeDraftMarkdownFile(projectDir, updatedProject);
         }
-        const updatedProject: DraftProject = {
-          ...metaBase,
-          ...(nextQuestions !== undefined && nextQuestions.length > 0 ? { questions: nextQuestions } : {}),
-          ...(!manualQuestionEdit && project.previousQuestion !== undefined
-            ? { previousQuestion: project.previousQuestion }
-            : {}),
-          ...(!questionChanged && project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
-          ...(!questionChanged && project.questionSuggestion !== undefined
-            ? { questionSuggestion: project.questionSuggestion }
-            : {}),
-          title,
-          question,
-          scopeNotes,
-          requireBreakItForReplication,
-          updatedAt: now,
-        };
-        await writeProject(projectDir, updatedProject);
-        await invalidateUndoForScientistEdit(projectId, projectDir);
-        await writeDraftMarkdownFile(projectDir, updatedProject);
 
         if (nextChoice !== undefined) {
           choiceByProject.set(projectId, nextChoice);
@@ -2979,6 +3130,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       const project = await readProject(projectDir);
       if (!Object.hasOwn(project.checks, checkId)) {
         throw new V2HttpError(404, `Check "${checkId}" not found.`);
+      }
+      if (isCorruptCheckPlaceholder(project.checks[checkId])) {
+        throw new V2HttpError(
+          409,
+          `Check "${checkId}" has an unreadable check.json file and cannot be rerun until recovered.`,
+        );
       }
 
       const rerunToken = `params-${randomBytes(4).toString("hex")}`;
@@ -3589,10 +3746,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           throw new V2HttpError(404, `Question "${questionId}" not found.`);
         }
         const questionChanged = existing.text.trim() !== trimmedText;
-        if (
-          questionChanged &&
-          (listMergedActiveRuns(projectId).length > 0 || autopilot.readStatus(projectId).isRunning)
-        ) {
+        if (questionChanged && hasForegroundRunActive(projectId)) {
           throw new V2HttpError(
             409,
             "Cannot change a research question while a run is in progress. Stop the run first.",
@@ -3844,11 +3998,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     await trackProjectOp(projectId, async () => {
       const projectDir = await resolveProjectDir(projectId);
       const undoToken = `undo-${randomBytes(4).toString("hex")}`;
-      if (
-        activeOutermostRunByProject.has(projectId) ||
-        listMergedActiveRuns(projectId).some((r) => !autoRecommendRunIds.has(r.id)) ||
-        autopilot.readStatus(projectId).isRunning
-      ) {
+      if (hasForegroundRunActive(projectId)) {
         throw new V2HttpError(409, "Cannot undo while an analysis run or autopilot session is active.");
       }
       activeOutermostRunByProject.set(projectId, undoToken);
@@ -3867,6 +4017,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         lastBriefingByProject.delete(projectId);
         lastRunSummaryByProject.delete(projectId);
         lastErrorByProject.delete(projectId);
+        lastRunNoticeByProject.delete(projectId);
         autopilot.clearProject(projectId);
         emitChanged(projectId);
       } finally {
@@ -4198,7 +4349,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         if (
           inFlightDirection !== undefined &&
           !autopilot.readStatus(projectId).isRunning &&
-          listMergedActiveRuns(projectId).every((r) => r.kind === "direction")
+          listMergedActiveRuns(projectId).every((r) => r.kind === "direction" || r.background === true)
         ) {
           abortedInFlightDirection = true;
           await inFlightDirection.launched.stop();
@@ -4952,6 +5103,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       }
 
       const isHypothesis = req.isHypothesis === true || detectHypothesisIntent(trimmedPrompt);
+      const explicitWebProhibition = detectAskWebAccessProhibition(trimmedPrompt);
       await launchTrackedUserRun(
         projectId,
         projectDir,
@@ -4975,7 +5127,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
                 onWorkerIngested,
               }),
         {
-          ...(req.allowWebSearch === false || req.planOnly === true ? { suppressAutoRecommend: true } : {}),
+          ...(req.allowWebSearch === false || req.planOnly === true || explicitWebProhibition
+            ? { suppressAutoRecommend: true }
+            : {}),
           ...(effectiveQuestionId !== undefined ? { questionId: effectiveQuestionId } : {}),
         },
       );
@@ -5418,6 +5572,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       assertAndReserveOutermostRun(projectId, apReserveToken);
       try {
         await autopilot.start(projectId, projectDir, config);
+        lastRunNoticeByProject.delete(projectId);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("already running")) {
@@ -5558,11 +5713,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         throw new V2HttpError(400, "tolerance must be a finite non-negative number.");
       }
 
-      if (
-        activeOutermostRunByProject.has(projectId) ||
-        listMergedActiveRuns(projectId).length > 0 ||
-        autopilot.readStatus(projectId).isRunning
-      ) {
+      if (hasForegroundRunActive(projectId)) {
         throw new V2HttpError(409, "Cannot export while an analysis run or autopilot session is active.");
       }
       const exportToken = `export-${randomBytes(4).toString("hex")}`;
@@ -6082,6 +6233,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         controller.abort("router-closed");
       }
       readQueueAbortByProject.clear();
+      lastRunNoticeByProject.clear();
       for (const conn of [...activeSseConnections]) {
         conn.close();
       }

@@ -1222,4 +1222,100 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("inconclusive passage check leaves untested claim in Hypotheses while inconclusive data check promotes to Findings", () => {
+    const chkInconclusivePassage: Check = {
+      id: "chk-pass-inc",
+      kind: "passage",
+      title: "Neutral background quote",
+      role: "context",
+      verdict: "inconclusive",
+      summary: "Paper mentions the pathway without measuring this effect.",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: ["p".repeat(64)],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["paper.pdf"],
+      passage: {
+        sourceFile: "paper.pdf",
+        sourceHash: "p".repeat(64),
+        page: 1,
+        quote: "Pathway activity varies across conditions.",
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+    };
+
+    const chkSupportingPassage: Check = {
+      ...chkInconclusivePassage,
+      id: "chk-pass-sup",
+      title: "Supporting quote",
+      verdict: "supports",
+      summary: "Paper directly reports increased growth.",
+    };
+
+    const chkInconclusiveData = makeDataCheck("chk-data-inc", {
+      verdict: "inconclusive",
+      summary: "Underpowered assay.",
+      result: {
+        verdict: "inconclusive",
+        summary: "Underpowered assay.",
+        metrics: { delta: 0.1 },
+      },
+    });
+
+    const claimIncPassage: Claim = {
+      id: "clm-inc-passage-only",
+      text: "Hypothesis with only an inconclusive background passage.",
+      evidence: [{ checkId: "chk-pass-inc", role: "context" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+
+    const claimIncData: Claim = {
+      id: "clm-inc-data",
+      text: "Claim with an executed inconclusive data check.",
+      evidence: [{ checkId: "chk-data-inc", role: "primary" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+
+    const claimSupPassage: Claim = {
+      id: "clm-sup-passage",
+      text: "Claim with a supporting passage.",
+      evidence: [{ checkId: "chk-pass-sup", role: "context" }],
+      authoredBy: { actor: "agent" },
+      createdAt: "2026-12-20T00:00:00Z",
+      updatedAt: "2026-12-20T00:00:00Z",
+    };
+
+    const proj = makeBaseProject({
+      claims: [claimIncPassage, claimIncData, claimSupPassage],
+      checks: {
+        "chk-pass-inc": chkInconclusivePassage,
+        "chk-pass-sup": chkSupportingPassage,
+        "chk-data-inc": chkInconclusiveData,
+      },
+    });
+
+    const evaluated = evaluateProject(proj);
+    const evIncPassage = evaluated.claims.find((c) => c.claim.id === "clm-inc-passage-only")!;
+    assert.deepEqual(evIncPassage.executedCheckIds, []);
+    assert.equal(isHypothesisClaim(evIncPassage, proj.checks, evaluated.checkFreshness), true);
+    assert.equal(resolvePlainOutcomeTone(evIncPassage, proj.checks, evaluated.checkFreshness), "not-tested");
+
+    const evIncData = evaluated.claims.find((c) => c.claim.id === "clm-inc-data")!;
+    assert.deepEqual(evIncData.executedCheckIds, ["chk-data-inc"]);
+    assert.equal(isHypothesisClaim(evIncData, proj.checks, evaluated.checkFreshness), false);
+    assert.equal(resolvePlainOutcomeTone(evIncData, proj.checks, evaluated.checkFreshness), "inconclusive");
+
+    const evSupPassage = evaluated.claims.find((c) => c.claim.id === "clm-sup-passage")!;
+    assert.deepEqual(evSupPassage.executedCheckIds, ["chk-pass-sup"]);
+    assert.equal(isHypothesisClaim(evSupPassage, proj.checks, evaluated.checkFreshness), false);
+  });
 });

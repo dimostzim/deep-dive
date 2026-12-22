@@ -15,7 +15,16 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
 import type {
   V2ActiveRunReport,
   V2FigureItem,
@@ -2203,6 +2212,8 @@ export function DraftDocument({
   const [isAddingTopHypothesis, setIsAddingTopHypothesis] = useState(false);
   const [isResolvingQuestionSuggestion, setIsResolvingQuestionSuggestion] = useState(false);
   const [internalDocTab, setInternalDocTab] = useState<DocTab>("findings");
+  const docTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const questionTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const currentDocTab: DocTab = activeDocTab ?? internalDocTab;
   const selectDocTab = (tab: DocTab) => {
@@ -2211,6 +2222,23 @@ export function DraftDocument({
     } else {
       setInternalDocTab(tab);
     }
+  };
+  const docTabOrder: readonly DocTab[] = ["findings", "hypotheses", "recommendations"];
+  const handleDocTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % docTabOrder.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + docTabOrder.length) % docTabOrder.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = docTabOrder.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    selectDocTab(docTabOrder[nextIndex]!);
+    docTabRefs.current[nextIndex]?.focus();
   };
 
   const projectQuestions = useMemo((): ProjectQuestion[] => {
@@ -2238,6 +2266,30 @@ export function DraftDocument({
 
   const primaryQuestionId = projectQuestions[0]?.id ?? "q-1";
   const hasMultipleQuestions = projectQuestions.length >= 2;
+  const questionTabIds = useMemo(
+    (): Array<string | "all"> => [...projectQuestions.map((q) => q.id), "all"],
+    [projectQuestions],
+  );
+  const handleQuestionTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    currentIndex: number,
+  ) => {
+    if (questionTabIds.length === 0) return;
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % questionTabIds.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + questionTabIds.length) % questionTabIds.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = questionTabIds.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    onSelectQuestionTab?.(questionTabIds[nextIndex]!);
+    questionTabRefs.current[nextIndex]?.focus();
+  };
   const effectiveSelectedQuestionId: string | "all" =
     hasMultipleQuestions && selectedQuestionId === "all"
       ? "all"
@@ -2452,9 +2504,13 @@ export function DraftDocument({
     [suggestedQuestions, project.checks, evaluated.checkFreshness],
   );
 
-  const directionRun = useMemo(
-    () => activeRuns.find((run) => run.kind === "direction"),
+  const foregroundRuns = useMemo(
+    () => activeRuns.filter((run) => !run.background),
     [activeRuns],
+  );
+  const directionRun = useMemo(
+    () => foregroundRuns.find((run) => run.kind === "direction"),
+    [foregroundRuns],
   );
   const projectForDirection = useMemo(() => {
     if (directionBrief === project.directionBrief) return project;
@@ -2464,8 +2520,8 @@ export function DraftDocument({
   }, [project, directionBrief]);
   const isDirectionBriefOpen = hasOpenDirectionBrief(projectForDirection);
   const hasParallelWorkers = useMemo(
-    () => activeRuns.some((run) => run.workers !== undefined && run.workers.length > 0),
-    [activeRuns],
+    () => foregroundRuns.some((run) => run.workers !== undefined && run.workers.length > 0),
+    [foregroundRuns],
   );
   const showDirectionProgress = directionRun !== undefined && activeClaims.length === 0;
   const showDirectionCard = !showDirectionProgress && isDirectionBriefOpen;
@@ -2491,7 +2547,7 @@ export function DraftDocument({
     return resolved;
   }, [directionRun?.progress, project.checks, evaluated.checkFreshness]);
 
-  const isRunning = activeRuns.length > 0;
+  const isRunning = foregroundRuns.length > 0;
   useEffect(() => {
     if (isRunning && editingQuestion) {
       setEditingQuestion(false);
@@ -2813,9 +2869,15 @@ export function DraftDocument({
                           </span>
                         )}
                         <button
+                          ref={(el) => {
+                            questionTabRefs.current[idx] = el;
+                          }}
+                          id={`v2-question-tab-${q.id}`}
                           type="button"
                           role="tab"
                           aria-selected={isTabActive}
+                          aria-controls={`v2-question-panel-${q.id}`}
+                          tabIndex={isTabActive ? 0 : -1}
                           title={resolvedTabTitle}
                           className={
                             isTabActive
@@ -2823,6 +2885,7 @@ export function DraftDocument({
                               : "v2-question-tab"
                           }
                           onClick={() => onSelectQuestionTab?.(q.id)}
+                          onKeyDown={(event) => handleQuestionTabKeyDown(event, idx)}
                         >
                           {label}
                         </button>
@@ -2833,15 +2896,22 @@ export function DraftDocument({
                     ·
                   </span>
                   <button
+                    ref={(el) => {
+                      questionTabRefs.current[projectQuestions.length] = el;
+                    }}
+                    id="v2-question-tab-all"
                     type="button"
                     role="tab"
                     aria-selected={effectiveSelectedQuestionId === "all"}
+                    aria-controls="v2-question-panel-all"
+                    tabIndex={effectiveSelectedQuestionId === "all" ? 0 : -1}
                     className={
                       effectiveSelectedQuestionId === "all"
                         ? "v2-question-tab v2-question-tab--active"
                         : "v2-question-tab"
                     }
                     onClick={() => onSelectQuestionTab?.("all")}
+                    onKeyDown={(event) => handleQuestionTabKeyDown(event, projectQuestions.length)}
                   >
                     All
                   </button>
@@ -2945,7 +3015,14 @@ export function DraftDocument({
               </form>
             )}
 
-            {effectiveSelectedQuestionId === "all" && hasMultipleQuestions ? (
+            <div
+              id={`v2-question-panel-${effectiveSelectedQuestionId}`}
+              role={hasMultipleQuestions ? "tabpanel" : undefined}
+              aria-labelledby={
+                hasMultipleQuestions ? `v2-question-tab-${effectiveSelectedQuestionId}` : undefined
+              }
+            >
+              {effectiveSelectedQuestionId === "all" && hasMultipleQuestions ? (
               <ul className="v2-all-questions-list" aria-label="All research questions">
                 {projectQuestions.map((q, idx) => {
                   const resolvedQText = resolveTextWithLiveValues(q.text, project.checks, {
@@ -3071,6 +3148,7 @@ export function DraftDocument({
                 </span>
               </div>
             )}
+            </div>
           </div>
         )}
 
@@ -3255,23 +3333,23 @@ export function DraftDocument({
                 </div>
               )}
             </div>
-          ) : activeRuns.length > 0 ? (
+          ) : foregroundRuns.length > 0 ? (
             hasParallelWorkers ? null : (
               <div className="v2-intake-progress-card">
                 <Loader2 size={16} className="v2-spin v2-accent-icon" aria-hidden="true" />
                 <div className="v2-direction-progress-copy">
                   <h2 className="v2-intake-title">
                     {formatActiveRunLabelPlain(
-                      activeRuns[0]!,
+                      foregroundRuns[0]!,
                       evaluated.claims,
                       project.checks,
                       evaluated.checkFreshness,
                     )}
                   </h2>
                   <p className="v2-intake-subtitle">
-                    {activeRuns[0]!.progress
+                    {foregroundRuns[0]!.progress
                       ? resolveTextWithLiveValues(
-                          sanitizeProgressMessage(activeRuns[0]!.progress, activeRuns[0]!.kind),
+                          sanitizeProgressMessage(foregroundRuns[0]!.progress, foregroundRuns[0]!.kind),
                           project.checks,
                           { checkFreshness: evaluated.checkFreshness },
                         )
@@ -3368,7 +3446,13 @@ export function DraftDocument({
         const linkableFindingsForCurrentQuestion = [...mainFindings, ...backgroundFindings];
 
         const findingsPanel = (
-          <div className="v2-doc-tab-panel v2-findings-main-col" role="tabpanel" aria-label="Findings">
+          <div
+            id="v2-doc-panel-findings"
+            className="v2-doc-tab-panel v2-findings-main-col"
+            role="tabpanel"
+            aria-labelledby="v2-doc-tab-findings"
+            aria-label="Findings"
+          >
             {mainFindings.length > 0 ? (
               <section className="v2-findings-section v2-findings-stream" aria-label="Findings">
                 {mainFindings.map((claim) => (
@@ -3542,8 +3626,10 @@ export function DraftDocument({
 
         const hypothesesPanel = (
           <section
+            id="v2-doc-panel-hypotheses"
             className="v2-doc-tab-panel v2-tab-section v2-hypotheses-section"
             role="tabpanel"
+            aria-labelledby="v2-doc-tab-hypotheses"
             aria-label="Hypotheses"
           >
             <div className="v2-section-heading-row">
@@ -3647,8 +3733,10 @@ export function DraftDocument({
 
         const recommendationsPanel = (
           <section
+            id="v2-doc-panel-recommendations"
             className="v2-doc-tab-panel v2-tab-section v2-recommendations-section v2-recommendations-section--tab"
             role="tabpanel"
+            aria-labelledby="v2-doc-tab-recommendations"
             aria-label="Papers & data"
           >
             <div className="v2-section-heading-row">
@@ -3721,43 +3809,67 @@ export function DraftDocument({
           <>
             <div className="v2-doc-tabs" role="tablist" aria-label="Workspace sections">
               <button
+                ref={(el) => {
+                  docTabRefs.current[0] = el;
+                }}
+                id="v2-doc-tab-findings"
                 type="button"
                 role="tab"
                 aria-selected={currentDocTab === "findings"}
+                aria-controls="v2-doc-panel-findings"
+                tabIndex={currentDocTab === "findings" ? 0 : -1}
                 className={
                   currentDocTab === "findings"
                     ? "v2-doc-tab-btn v2-doc-tab-btn--active"
                     : "v2-doc-tab-btn"
                 }
                 onClick={() => selectDocTab("findings")}
+                onKeyDown={(event) => handleDocTabKeyDown(event, 0)}
               >
                 Findings ({mainFindings.length})
               </button>
               <button
+                ref={(el) => {
+                  docTabRefs.current[1] = el;
+                }}
+                id="v2-doc-tab-hypotheses"
                 type="button"
                 role="tab"
                 aria-selected={currentDocTab === "hypotheses"}
+                aria-controls="v2-doc-panel-hypotheses"
+                tabIndex={currentDocTab === "hypotheses" ? 0 : -1}
                 className={
                   currentDocTab === "hypotheses"
                     ? "v2-doc-tab-btn v2-doc-tab-btn--active"
                     : "v2-doc-tab-btn"
                 }
                 onClick={() => selectDocTab("hypotheses")}
+                onKeyDown={(event) => handleDocTabKeyDown(event, 1)}
               >
                 Hypotheses ({hypothesisClaims.length})
               </button>
               <button
+                ref={(el) => {
+                  docTabRefs.current[2] = el;
+                }}
+                id="v2-doc-tab-recommendations"
                 type="button"
                 role="tab"
                 aria-selected={currentDocTab === "recommendations"}
+                aria-controls="v2-doc-panel-recommendations"
+                tabIndex={currentDocTab === "recommendations" ? 0 : -1}
                 className={
                   currentDocTab === "recommendations"
                     ? "v2-doc-tab-btn v2-doc-tab-btn--active"
                     : "v2-doc-tab-btn"
                 }
                 onClick={() => selectDocTab("recommendations")}
+                onKeyDown={(event) => handleDocTabKeyDown(event, 2)}
               >
-                Papers &amp; data ({recommendedSources.length})
+                <span>Papers &amp; data ({recommendedSources.length})</span>
+                {isSearchRunActive && (
+                  <Loader2 size={12} className="v2-spin v2-accent-icon" aria-hidden="true" />
+                )}
               </button>
             </div>
 

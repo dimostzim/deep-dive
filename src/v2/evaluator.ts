@@ -3,6 +3,7 @@
 import { collectSharedCompetingBoundaries, gradeIntervalPredictionBrowser } from "./draft-renderer.ts";
 import { classifyDataRelation, computeMaxDisjointClique, extractCheckRelationMeta } from "./independence.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
+import { isCorruptCheckPlaceholder } from "./store.ts";
 import type {
   Check,
   CheckFreshness,
@@ -41,6 +42,15 @@ export function evaluateCheckFreshness(check: Check, onDisk?: OnDiskCheckHashes)
 
   if (check.verdict === "stale") {
     reasons.push("Check verdict is explicitly marked stale");
+  }
+
+  if (isCorruptCheckPlaceholder(check)) {
+    return {
+      checkId: check.id,
+      isStale: true,
+      isCorrupt: true,
+      reasons: ["Check file is unreadable (corrupt check.json)"],
+    };
   }
 
   if (check.kind === "data") {
@@ -360,11 +370,24 @@ function evaluateSingleClaim(
       continue;
     }
 
+    if (isCorruptCheckPlaceholder(check)) {
+      hasRelevantStaleOrFailedRef = true;
+      staleReasons.push(`Linked ${link.role} check "${link.checkId}" is unreadable (corrupt check.json)`);
+      if (link.role === "break-it") {
+        allBreakItsHealthy = false;
+      }
+      continue;
+    }
+
     const freshness = Object.hasOwn(checkFreshness, check.id) ? checkFreshness[check.id] : undefined;
     const isStale = freshness ? freshness.isStale : check.verdict === "stale";
     const isFailed = check.verdict === "failed";
     const isValid = !isStale && !isFailed;
-    if (!isFailed && !seenExecutedCheckIds.has(check.id)) {
+    if (
+      !isFailed &&
+      !(check.kind === "passage" && check.verdict === "inconclusive") &&
+      !seenExecutedCheckIds.has(check.id)
+    ) {
       seenExecutedCheckIds.add(check.id);
       executedCheckIds.push(check.id);
     }

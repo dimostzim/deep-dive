@@ -145,22 +145,29 @@ function buildWebSearchScrubMatcher(
   const seenStems = new Set<string>();
   const columnNames = new Set<string>();
 
+  const escapeRegExpFlexSpace = (value: string): string =>
+    value
+      .trim()
+      .split(/\s+/)
+      .map(escapeRegExp)
+      .join("\\s+");
+
   const collectFile = (rawName: string): void => {
-    const trimmed = rawName.trim();
-    if (trimmed.length === 0) return;
-    const lowerTrimmed = trimmed.toLowerCase();
-    fileSubstringTokens.add(lowerTrimmed);
-    if (!seenFileTokens.has(lowerTrimmed)) {
-      seenFileTokens.add(lowerTrimmed);
-      fileNamePatterns.push(new RegExp(escapeRegExp(trimmed), "gi"));
+    const normalized = rawName.replace(/\s+/g, " ").trim();
+    if (normalized.length === 0) return;
+    const lowerNormalized = normalized.toLowerCase();
+    fileSubstringTokens.add(lowerNormalized);
+    if (!seenFileTokens.has(lowerNormalized)) {
+      seenFileTokens.add(lowerNormalized);
+      fileNamePatterns.push(new RegExp(escapeRegExpFlexSpace(normalized), "gi"));
     }
-    const base = trimmed.split("/").pop() ?? trimmed;
+    const base = normalized.split("/").pop() ?? normalized;
     if (base.length > 0) {
       const lowerBase = base.toLowerCase();
       fileSubstringTokens.add(lowerBase);
       if (!seenFileTokens.has(lowerBase)) {
         seenFileTokens.add(lowerBase);
-        fileNamePatterns.push(new RegExp(escapeRegExp(base), "gi"));
+        fileNamePatterns.push(new RegExp(escapeRegExpFlexSpace(base), "gi"));
       }
       const dotIdx = base.lastIndexOf(".");
       if (dotIdx > 0) {
@@ -168,10 +175,11 @@ function buildWebSearchScrubMatcher(
         const lowerStem = stem.toLowerCase();
         if (stem.length >= 4 && !seenStems.has(lowerStem)) {
           seenStems.add(lowerStem);
-          const stemRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(stem)}(?![A-Za-z0-9_])`, "i");
+          const stemFlex = escapeRegExpFlexSpace(stem);
+          const stemRe = new RegExp(`(?<![A-Za-z0-9_])${stemFlex}(?![A-Za-z0-9_])`, "i");
           stemPatterns.push(stemRe);
           if (isTechnicalStemForQuestionRedaction(stem)) {
-            technicalStemPatterns.push(new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(stem)}(?![A-Za-z0-9_])`, "gi"));
+            technicalStemPatterns.push(new RegExp(`(?<![A-Za-z0-9_])${stemFlex}(?![A-Za-z0-9_])`, "gi"));
           }
         }
       }
@@ -181,7 +189,7 @@ function buildWebSearchScrubMatcher(
   for (const source of sources) {
     collectFile(source.name);
     for (const col of source.columns ?? []) {
-      const trimmedCol = col.trim();
+      const trimmedCol = col.replace(/\s+/g, " ").trim();
       if (trimmedCol.length > 0 && isTechnicalColumnNameForScrub(trimmedCol)) {
         columnNames.add(trimmedCol);
       }
@@ -190,7 +198,7 @@ function buildWebSearchScrubMatcher(
   for (const profile of csvProfiles) {
     collectFile(profile.fileName);
     for (const col of profile.columns) {
-      const trimmedCol = col.name.trim();
+      const trimmedCol = col.name.replace(/\s+/g, " ").trim();
       if (trimmedCol.length > 0 && isTechnicalColumnNameForScrub(trimmedCol)) {
         columnNames.add(trimmedCol);
       }
@@ -199,18 +207,19 @@ function buildWebSearchScrubMatcher(
 
   const uniqueFileSubstrings = Array.from(fileSubstringTokens);
   const columnPatterns = Array.from(columnNames).map(
-    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "i"),
+    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExpFlexSpace(col)}(?![A-Za-z0-9_])`, "i"),
   );
   const columnRedactPatterns = Array.from(columnNames).map(
-    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(col)}(?![A-Za-z0-9_])`, "gi"),
+    (col) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExpFlexSpace(col)}(?![A-Za-z0-9_])`, "gi"),
   );
 
   return {
     isSensitive(text: string): boolean {
-      const lower = text.toLowerCase();
+      const normalized = text.replace(/\s+/g, " ").trim();
+      const lower = normalized.toLowerCase();
       if (uniqueFileSubstrings.some((tok) => lower.includes(tok))) return true;
-      if (stemPatterns.some((re) => re.test(text))) return true;
-      if (columnPatterns.some((re) => re.test(text))) return true;
+      if (stemPatterns.some((re) => re.test(normalized))) return true;
+      if (columnPatterns.some((re) => re.test(normalized))) return true;
       return false;
     },
     redactQuestion(text: string): string {
@@ -265,11 +274,11 @@ export function scrubTextForWebSearch(
   csvProfiles: readonly CsvProfile[] = [],
 ): string | undefined {
   if (typeof text !== "string") return undefined;
-  const trimmed = text.trim();
-  if (trimmed.length === 0) return undefined;
-  if (containsRawMeasuredNumber(trimmed)) return undefined;
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length === 0) return undefined;
+  if (containsRawMeasuredNumber(normalized)) return undefined;
   const matcher = buildWebSearchScrubMatcher(sources, csvProfiles);
-  return matcher.isSensitive(trimmed) ? undefined : trimmed;
+  return matcher.isSensitive(normalized) ? undefined : normalized;
 }
 
 /**

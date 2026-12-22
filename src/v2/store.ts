@@ -2253,7 +2253,183 @@ async function writeTextAtomicIfChanged(filePath: string, content: string): Prom
   return true;
 }
 
+const corruptCheckPlaceholders = new WeakSet<Check>();
+const corruptFingerprintSideFiles = new WeakMap<Check, boolean>();
+
+/** Returns true when `check` is an in-memory placeholder synthesized for a corrupt on-disk `check.json`. */
+export function isCorruptCheckPlaceholder(check: Check | undefined): boolean {
+  return check !== undefined && corruptCheckPlaceholders.has(check);
+}
+
+/** Returns true when `check` loaded cleanly from `check.json` but its `row-fingerprints.json` sidecar was corrupt. */
+export function isCorruptFingerprintSideFile(check: Check | undefined): boolean {
+  return check !== undefined && corruptFingerprintSideFiles.has(check);
+}
+
+/**
+ * Extracts a merged `DataUnit` across one or more declared input files (tabular + non-tabular).
+ *
+ * Invariants:
+ * - Always hashes every declared input file so `inputHashes` is complete even when a table cannot be parsed.
+ * - If any tabular file fails strict CSV parsing (e.g., blank index header or ragged row), preserves its hash,
+ *   sets `rowFingerprintsTruncated: true` (keeping independence `unknown`), and omits `unitIds`.
+ * - Only preserves `unitIds` / `unitColumn` / `unitKind` when ALL declared files are tabular and EVERY one
+ *   supplies complete identifiers for `unitColumn`; mixed tabular + non-tabular checks omit `unitIds` and set
+ *   `rowFingerprintsTruncated: true` while still collecting tabular `rowFingerprintCounts` for overlap detection.
+ */
+export async function extractMultiFileTabularDataUnit(
+  files: ReadonlyArray<{ relPath: string; absPath: string; isTabular: boolean }>,
+  options: {
+    unitColumn?: string;
+    unitKind?: DataUnitKind;
+    studyId?: string;
+    cohortIds: readonly string[];
+    derivedFromHashes: readonly string[];
+  },
+): Promise<DataUnit> {
+  const tabularFiles = files.filter((f) => f.isTabular);
+  if (files.length === 1 && tabularFiles.length === 1) {
+    const single = tabularFiles[0]!;
+    try {
+      return await extractCsvDataUnit(single.absPath, {
+        ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+        ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+        ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+        cohortIds: [...options.cohortIds],
+        derivedFromHashes: [...options.derivedFromHashes],
+      });
+    } catch (err) {
+      if (
+        options.unitColumn !== undefined &&
+        err instanceof Error &&
+        (err.message.includes("blank identifier") || err.message.includes("not found"))
+      ) {
+        return await extractCsvDataUnit(single.absPath, {
+          ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+          cohortIds: [...options.cohortIds],
+          derivedFromHashes: [...options.derivedFromHashes],
+        });
+      }
+      throw err;
+    }
+  }
+
+  const hasNonTabularInputs = tabularFiles.length < files.length;
+  const inputHashes: string[] = [];
+  const unitIdSet = new Set<string>();
+  const unitIds: string[] = [];
+  const rowFingerprintCounts: Record<string, number> = {};
+  let distinctFingerprintCount = 0;
+  let rowFingerprintsTruncated = hasNonTabularInputs && tabularFiles.length > 0;
+  let allTablesHaveCompleteUnitIds =
+    options.unitColumn !== undefined && tabularFiles.length > 0 && !hasNonTabularInputs;
+
+  for (const file of files) {
+    if (!file.isTabular) {
+      inputHashes.push(await sha256File(file.absPath));
+      continue;
+    }
+
+    if (
+      rowFingerprintsTruncated &&
+      distinctFingerprintCount >= MAX_ROW_FINGERPRINT_KEYS &&
+      !allTablesHaveCompleteUnitIds
+    ) {
+      inputHashes.push(await sha256File(file.absPath));
+      continue;
+    }
+
+    let extracted: DataUnit | undefined;
+    try {
+      extracted = await extractCsvDataUnit(file.absPath, {
+        ...(allTablesHaveCompleteUnitIds && options.unitColumn !== undefined
+          ? { unitColumn: options.unitColumn }
+          : {}),
+        ...(allTablesHaveCompleteUnitIds && options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+        ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+        cohortIds: [...options.cohortIds],
+        derivedFromHashes: [...options.derivedFromHashes],
+      });
+    } catch (err) {
+      if (
+        allTablesHaveCompleteUnitIds &&
+        options.unitColumn !== undefined &&
+        err instanceof Error &&
+        (err.message.includes("blank identifier") || err.message.includes("not found"))
+      ) {
+        allTablesHaveCompleteUnitIds = false;
+        try {
+          extracted = await extractCsvDataUnit(file.absPath, {
+            ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+            cohortIds: [...options.cohortIds],
+            derivedFromHashes: [...options.derivedFromHashes],
+          });
+        } catch {
+          // Malformed CSV/TSV (e.g., blank index header or ragged row): preserve hash and mark truncated.
+          extracted = undefined;
+        }
+      } else {
+        // Malformed secondary tabular file: preserve hash, mark fingerprints incomplete, drop partial unitIds.
+        allTablesHaveCompleteUnitIds = false;
+        extracted = undefined;
+      }
+    }
+
+    if (extracted === undefined) {
+      inputHashes.push(await sha256File(file.absPath));
+      rowFingerprintsTruncated = true;
+      continue;
+    }
+
+    inputHashes.push(...extracted.inputHashes);
+    if (allTablesHaveCompleteUnitIds) {
+      if (extracted.unitIds.length === 0) {
+        allTablesHaveCompleteUnitIds = false;
+      } else {
+        for (const unitId of extracted.unitIds) {
+          if (!unitIdSet.has(unitId)) {
+            unitIdSet.add(unitId);
+            unitIds.push(unitId);
+          }
+        }
+      }
+    }
+    if (extracted.rowFingerprintsTruncated === true) {
+      rowFingerprintsTruncated = true;
+    }
+    for (const [hash, count] of Object.entries(extracted.rowFingerprintCounts)) {
+      if (Object.hasOwn(rowFingerprintCounts, hash)) {
+        rowFingerprintCounts[hash] = rowFingerprintCounts[hash]! + count;
+      } else if (distinctFingerprintCount < MAX_ROW_FINGERPRINT_KEYS) {
+        rowFingerprintCounts[hash] = count;
+        distinctFingerprintCount += 1;
+      } else {
+        rowFingerprintsTruncated = true;
+        break;
+      }
+    }
+  }
+
+  const preserveUnitIds = allTablesHaveCompleteUnitIds && unitIds.length > 0;
+  return {
+    ...(preserveUnitIds && options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+    ...(preserveUnitIds && options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+    ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+    unitIds: preserveUnitIds ? unitIds : [],
+    inputHashes: Array.from(new Set(inputHashes)).sort(),
+    derivedFromHashes: Array.from(new Set(options.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
+    cohortIds: Array.from(new Set(options.cohortIds.map((c) => c.trim()).filter(Boolean))),
+    rowFingerprintCounts,
+    ...(rowFingerprintsTruncated ? { rowFingerprintsTruncated: true } : {}),
+  };
+}
+
 async function persistCheckJsonAndFingerprints(projectDir: string, check: Check): Promise<void> {
+  // Never overwrite an unreadable on-disk check.json or delete its row-fingerprints.json with an
+  // in-memory corrupt placeholder during unrelated saves.
+  if (corruptCheckPlaceholders.has(check)) {
+    return;
+  }
   const fp = check.dataUnit.rowFingerprintCounts;
   const hasFingerprints = Object.keys(fp).length > 0;
   const fpPath = await resolveSafeProjectPath(
@@ -2267,22 +2443,35 @@ async function persistCheckJsonAndFingerprints(projectDir: string, check: Check)
     `check(${check.id})`,
   );
 
+  const hasCorruptSideFile = corruptFingerprintSideFiles.has(check);
+  const originalTruncated = corruptFingerprintSideFiles.get(check) === true;
+
   if (hasFingerprints) {
+    corruptFingerprintSideFiles.delete(check);
     await writeTextAtomicIfChanged(fpPath, `${JSON.stringify(fp)}\n`);
-  } else {
+  } else if (!hasCorruptSideFile) {
     rowFingerprintsCache.delete(path.resolve(fpPath));
     await rm(fpPath, { force: true });
   }
 
-  const checkForDisk: Check = hasFingerprints
-    ? {
-        ...check,
-        dataUnit: {
-          ...check.dataUnit,
-          rowFingerprintCounts: {},
-        },
-      }
-    : check;
+  let checkForDisk: Check = check;
+  if (hasFingerprints) {
+    checkForDisk = {
+      ...check,
+      dataUnit: {
+        ...check.dataUnit,
+        rowFingerprintCounts: {},
+      },
+    };
+  } else if (hasCorruptSideFile && !originalTruncated && check.dataUnit.rowFingerprintsTruncated === true) {
+    // Do not persist the temporary in-memory rowFingerprintsTruncated flag onto an otherwise
+    // healthy check.json during unrelated saves while row-fingerprints.json is corrupt.
+    const { rowFingerprintsTruncated: _tempTruncated, ...restDataUnit } = check.dataUnit;
+    checkForDisk = {
+      ...check,
+      dataUnit: restDataUnit,
+    };
+  }
   await writeTextAtomicIfChanged(checkJsonPath, `${JSON.stringify(checkForDisk, null, 2)}\n`);
 }
 
@@ -2647,6 +2836,33 @@ export async function writeProject(projectDir: string, project: DraftProject): P
   await writeProjectFiles(projectDir, project);
 }
 
+function makeCorruptCheckPlaceholder(checkId: string, projectCreatedAt: unknown): Check {
+  const createdAt =
+    typeof projectCreatedAt === "string" && projectCreatedAt.trim().length > 0
+      ? projectCreatedAt
+      : new Date().toISOString();
+  const placeholder: Check = {
+    id: checkId,
+    kind: "data",
+    role: "context",
+    title: `Corrupt check (${checkId})`,
+    summary: "Check file could not be read (corrupt check.json)",
+    declaredInputs: [],
+    dataUnit: {
+      unitIds: [],
+      inputHashes: [],
+      derivedFromHashes: [],
+      cohortIds: [],
+      rowFingerprintCounts: {},
+    },
+    verdict: "failed",
+    authoredBy: { actor: "scientist" },
+    createdAt,
+  };
+  corruptCheckPlaceholders.add(placeholder);
+  return placeholder;
+}
+
 export async function readProject(projectDir: string): Promise<DraftProject> {
   const projectPath = await resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE);
   const claimsPath = await resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE);
@@ -2674,25 +2890,61 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
       `${CHECKS_DIR}/${entry}/${CHECK_FILE}`,
       `checks/${entry}/${CHECK_FILE}`,
     );
-    let checkRaw: string;
-    try {
-      checkRaw = await readFile(checkJsonPath, "utf8");
-    } catch (err) {
-      if (isErrnoWithCode(err, "ENOENT")) continue;
-      throw err;
-    }
-    const check = JSON.parse(checkRaw) as Check;
-    if (check.id !== entry) {
-      throw new Error(`Check folder "${entry}" does not match check.id "${String(check.id)}"`);
-    }
     const fpPath = await resolveSafeProjectPath(
       projectDir,
       `${CHECKS_DIR}/${entry}/${ROW_FINGERPRINTS_FILE}`,
       `checks/${entry}/${ROW_FINGERPRINTS_FILE}`,
     );
-    const parsedFp = await readRowFingerprintsCached(fpPath);
-    if (parsedFp !== undefined && isPlainObject(check.dataUnit)) {
-      check.dataUnit.rowFingerprintCounts = parsedFp;
+    let checkRaw: string;
+    try {
+      checkRaw = await readFile(checkJsonPath, "utf8");
+    } catch (err) {
+      if (isErrnoWithCode(err, "ENOENT")) continue;
+      // Rethrow real OS/transient I/O errors (EACCES, EMFILE, EIO) instead of substituting a placeholder.
+      throw err;
+    }
+    let check: Check;
+    try {
+      check = JSON.parse(checkRaw) as Check;
+      if (check.id !== entry) {
+        throw new Error(`Check folder "${entry}" does not match check.id "${String(check.id)}"`);
+      }
+      validateCheck(check);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn(`Warning: corrupt check "${entry}" at ${checkJsonPath}; substituting failed placeholder: ${detail}`);
+      checks[entry] = makeCorruptCheckPlaceholder(entry, meta.createdAt);
+      continue;
+    }
+    // Load sidecar row-fingerprints.json separately so a corrupt fingerprint file never discards
+    // an otherwise healthy check.json — instead keep the check and mark independence as truncated/unknown.
+    try {
+      const parsedFp = await readRowFingerprintsCached(fpPath);
+      if (parsedFp !== undefined && isPlainObject(check.dataUnit)) {
+        check.dataUnit.rowFingerprintCounts = parsedFp;
+        validateCheck(check);
+      }
+    } catch (fpErr) {
+      if (
+        typeof fpErr === "object" &&
+        fpErr !== null &&
+        typeof (fpErr as { code?: unknown }).code === "string" &&
+        !isErrnoWithCode(fpErr, "ENOENT")
+      ) {
+        throw fpErr;
+      }
+      const detail = fpErr instanceof Error ? fpErr.message : String(fpErr);
+      console.warn(`Warning: corrupt row-fingerprints.json for check "${entry}" at ${fpPath}; treating independence as unknown: ${detail}`);
+      const wasOriginallyTruncated = check.dataUnit.rowFingerprintsTruncated === true;
+      check = {
+        ...check,
+        dataUnit: {
+          ...check.dataUnit,
+          rowFingerprintCounts: {},
+          rowFingerprintsTruncated: true,
+        },
+      };
+      corruptFingerprintSideFiles.set(check, wasOriginallyTruncated);
     }
     if (Object.hasOwn(checks, check.id)) {
       throw new Error(`Duplicate check ID "${check.id}"`);

@@ -28,7 +28,9 @@ import { stringifyTableKey } from "./live-values.ts";
 import {
   assertSafeRelativePath,
   assertValidId,
-  extractCsvDataUnit,
+  extractMultiFileTabularDataUnit,
+  isCorruptCheckPlaceholder,
+  isCorruptFingerprintSideFile,
   normalizeCheckResultPayload,
   readCheckParams,
   readOnDiskCheckHashes,
@@ -918,48 +920,50 @@ async function refreshDataUnitOnInputChange(
       curKeys.some((k, i) => k !== prevKeys[i] || prevMap[k] !== inputHashes[k]);
   }
 
-  if (!dataUnitHashesChanged && !lastRunHashesChanged) {
+  const verifiedEntries = Array.from(verifiedInputs.entries()).map(([relPath, absPath]) => ({
+    relPath,
+    absPath,
+    isTabular: isTabularSourceFile(relPath),
+  }));
+  const hasTabularInputs = verifiedEntries.some((entry) => entry.isTabular);
+  const missingTabularFingerprints =
+    hasTabularInputs &&
+    Object.keys(check.dataUnit.rowFingerprintCounts).length === 0 &&
+    check.dataUnit.rowFingerprintsTruncated !== true;
+
+  if (
+    !dataUnitHashesChanged &&
+    !lastRunHashesChanged &&
+    !isCorruptFingerprintSideFile(check) &&
+    !missingTabularFingerprints
+  ) {
     return {
       ...check.dataUnit,
       inputHashes: sortedUniqueInputHashes,
     };
   }
 
-  if (check.declaredInputs.length === 1 && verifiedInputs.size === 1) {
-    const [singleRel, singleFull] = Array.from(verifiedInputs.entries())[0]!;
-    if (isTabularSourceFile(singleRel)) {
-      try {
-        return await extractCsvDataUnit(singleFull, {
-          ...(check.dataUnit.unitColumn !== undefined ? { unitColumn: check.dataUnit.unitColumn } : {}),
-          ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
-          ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
-          cohortIds: check.dataUnit.cohortIds,
-          derivedFromHashes: check.dataUnit.derivedFromHashes,
-        });
-      } catch {
-        // If unitColumn disappeared in the updated CSV, still refresh row fingerprints without stale unitIds.
-        if (check.dataUnit.unitColumn !== undefined) {
-          try {
-            return await extractCsvDataUnit(singleFull, {
-              ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
-              ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
-              cohortIds: check.dataUnit.cohortIds,
-              derivedFromHashes: check.dataUnit.derivedFromHashes,
-            });
-          } catch {
-            // Fall through to clearing stale provenance below.
-          }
-        }
-      }
+  if (verifiedEntries.length > 0 && hasTabularInputs) {
+    try {
+      return await extractMultiFileTabularDataUnit(verifiedEntries, {
+        ...(check.dataUnit.unitColumn !== undefined ? { unitColumn: check.dataUnit.unitColumn } : {}),
+        ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
+        ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
+        cohortIds: check.dataUnit.cohortIds,
+        derivedFromHashes: check.dataUnit.derivedFromHashes,
+      });
+    } catch {
+      // Fall through to clearing stale provenance with rowFingerprintsTruncated: true below.
     }
   }
 
-  const { rowFingerprintsTruncated: _clearedTruncated, ...restDataUnit } = check.dataUnit;
+  const { unitKind: _dropKind, unitColumn: _dropCol, ...restDataUnit } = check.dataUnit;
   return {
     ...restDataUnit,
     unitIds: [],
     inputHashes: sortedUniqueInputHashes,
     rowFingerprintCounts: {},
+    ...(verifiedEntries.some((entry) => entry.isTabular) ? { rowFingerprintsTruncated: true } : {}),
   };
 }
 
@@ -1261,6 +1265,9 @@ async function runDataCheckInternal(
   if (!check) {
     throw new Error(`Check "${safeCheckId}" not found in project "${project.id}"`);
   }
+  if (isCorruptCheckPlaceholder(check)) {
+    throw new Error(`Check "${safeCheckId}" has an unreadable check.json file and cannot be rerun until recovered`);
+  }
   if (check.kind !== "data") {
     throw new Error(`Check "${safeCheckId}" has kind "${check.kind}"; only "data" checks can be executed`);
   }
@@ -1386,6 +1393,11 @@ async function runDataCheckInternal(
       const latestCheck = latestProject.checks[safeCheckId];
       if (!latestCheck) {
         throw new Error(`Check "${safeCheckId}" was removed from project "${latestProject.id}" during execution`);
+      }
+      if (isCorruptCheckPlaceholder(latestCheck)) {
+        throw new Error(
+          `Check "${safeCheckId}" has an unreadable check.json file; aborting publication to protect on-disk files`,
+        );
       }
 
       // Verify on-disk params.json still matches the exact paramsHash that was executed.
@@ -1527,6 +1539,9 @@ export async function updateCheckParamsAndRerun(
     const targetCheck = projectBefore.checks[safeCheckId];
     if (!targetCheck) {
       throw new Error(`Check "${safeCheckId}" not found in project "${projectBefore.id}"`);
+    }
+    if (isCorruptCheckPlaceholder(targetCheck)) {
+      throw new Error(`Check "${safeCheckId}" has an unreadable check.json file and cannot be rerun until recovered`);
     }
     if (targetCheck.kind !== "data") {
       throw new Error(`Check "${safeCheckId}" has kind "${targetCheck.kind}"; only "data" checks have params.json`);

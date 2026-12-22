@@ -27,6 +27,7 @@ import { evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
 import { runSandboxedDataCheck } from "../../src/v2/sandbox-runner.ts";
+import { detectAskWebAccessProhibition, detectAskWebSearchIntent } from "../../src/v2/server-routes.ts";
 import {
   addBlockedSource,
   isSourceBlocked,
@@ -4540,5 +4541,711 @@ out_dir.mkdir(parents=True, exist_ok=True)
     assert.equal(addInitRes.body.analysisStarted, false);
     assert.equal(initSignalAbortedAfterStop, true, "Stop during runner init must abort the passed signal");
     assert.equal(initLaunchedStopCalled, true, "Stop during runner init must invoke launched.stop() before registering");
+  });
+
+  test("v1.4.3 Track B: background search non-blocking, model-only PATCH preserves Undo, failed POST /projects keeps sources, Stop updates briefing, and lastRunNotice surfaces partial/synthesis warnings", async (t) => {
+    const csvPath = path.join(root, "trackb-assay.csv");
+    await writeFile(csvPath, ASSAY_CSV, "utf8");
+
+    // 1. Failed initial launch on POST /projects preserves project + copied sources and sets lastError (201, NOT 500)!
+    {
+      const failDirMock = t.mock.method(V2AgentRunner.prototype, "startDirectionRun", async () => {
+        throw new Error("Simulated provider unavailable at initial launch");
+      });
+      const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+        method: "POST",
+        body: {
+          title: "Launch Failure Preserved",
+          question: "Does treatment raise assay values?",
+          sourcePaths: [csvPath],
+        },
+      });
+      failDirMock.mock.restore();
+
+      assert.equal(created.status, 201, "POST /projects must return 201 and keep project when only initial launch throws");
+      const preservedId = created.body.evaluated.project.id;
+      assert.match(created.body.lastError ?? "", /Simulated provider unavailable at initial launch/);
+      assert.ok(
+        created.body.sources.some((s) => s.name === "trackb-assay.csv"),
+        "Copied source file must be preserved on disk when initial launch fails",
+      );
+      const refetched = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${preservedId}`);
+      assert.equal(refetched.status, 200);
+      assert.ok(refetched.body.sources.some((s) => s.name === "trackb-assay.csv"));
+      assert.match(refetched.body.lastError ?? "", /Simulated provider unavailable at initial launch/);
+    }
+
+    // Create a clean project for the remaining Track B server assertions.
+    const createRes = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Track B Server Polish",
+        question: "Does treatment increase value?",
+        sourcePaths: [csvPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const projectId = createRes.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+
+    // 2. Model-only PATCH /meta preserves undoAvailable: true, while metadata edits still invalidate Undo.
+    const snap = await createRunSnapshot(projectDir, "run-undo-model-test", { runKind: "ask" });
+    const projBeforeSnap = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projBeforeSnap,
+      claims: [
+        ...projBeforeSnap.claims,
+        {
+          id: "claim-undo-keep",
+          text: "Undo test claim.",
+          evidence: [],
+          authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    await finalizeRunSnapshot(projectDir, snap.snapshotId);
+
+    const beforeChoiceSwitch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(beforeChoiceSwitch.body.undoAvailable, true, "Precondition: undoAvailable must be true");
+
+    const choiceOnlyPatch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/meta`, {
+      method: "PATCH",
+      body: {
+        choice: { agentProgram: "Codex", model: "gpt-5.4" },
+      },
+    });
+    assert.equal(choiceOnlyPatch.status, 200);
+    assert.deepEqual(choiceOnlyPatch.body.agentProgramChoice, { agentProgram: "Codex", model: "gpt-5.4" });
+    assert.equal(
+      choiceOnlyPatch.body.undoAvailable,
+      true,
+      "Model/provider-only PATCH /meta must NOT wipe Undo",
+    );
+
+    const titleEditPatch = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/meta`, {
+      method: "PATCH",
+      body: { title: "Track B Server Polish (Renamed)" },
+    });
+    assert.equal(titleEditPatch.status, 200);
+    assert.equal(titleEditPatch.body.undoAvailable, false, "Actual title edit must still invalidate Undo");
+
+    // 3. Background recommendation search sets background: true and does NOT block Export or question/meta edits!
+    let releaseBgSearch!: () => void;
+    const bgSearchGate = new Promise<void>((resolve) => {
+      releaseBgSearch = resolve;
+    });
+    let bgSearchEntered!: () => void;
+    const bgSearchEnteredPromise = new Promise<void>((resolve) => {
+      bgSearchEntered = resolve;
+    });
+    let capturedBgSearchFlag: boolean | undefined;
+    let activeBgReport: V2ProjectStateResponse["activeRuns"][number] | undefined;
+    const origListActiveRuns = V2AgentRunner.prototype.listActiveRuns;
+    const listRunsSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "listActiveRuns",
+      function (this: V2AgentRunner, pid: string) {
+        const base = origListActiveRuns.call(this, pid);
+        if (pid === projectId && activeBgReport !== undefined) {
+          return [...base, activeBgReport];
+        }
+        return base;
+      },
+    );
+    const bgSearchSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startSearchRun",
+      async (_pid: string, _pdir: string, opts?: { background?: boolean }) => {
+        capturedBgSearchFlag = opts?.background;
+        const report = {
+          id: "search-bg-trackb",
+          kind: "search" as const,
+          label: "Search online sources",
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          questionId: "q-1",
+          ...(opts?.background === true ? { background: true } : {}),
+          startedAt: new Date().toISOString(),
+          progress: "Discovering related papers…",
+        };
+        activeBgReport = report;
+        bgSearchEntered();
+        const done = (async () => {
+          await bgSearchGate;
+          activeBgReport = undefined;
+          return {
+            runId: report.id,
+            kind: "search" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+            keptFetchedFiles: [],
+          };
+        })();
+        return {
+          runId: report.id,
+          report,
+          done,
+          stop: async () => {
+            releaseBgSearch();
+            await done;
+          },
+        };
+      },
+    );
+
+    try {
+      await setAllowWebSearch(projectDir, true);
+      // Seed a questionSuggestion and apply it, which triggers maybeStartAutoRecommendations!
+      const pForSuggest = await readProject(projectDir);
+      await writeProject(projectDir, {
+        ...pForSuggest,
+        questionSuggestion: {
+          id: "qs-bg-1",
+          kind: "refine",
+          text: "Does treatment raise assay values across sites?",
+          rationale: "Clarify scope",
+          forQuestionId: "q-1",
+          createdAt: new Date().toISOString(),
+        },
+      });
+      const applyQsRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/question-suggestion`, {
+        method: "POST",
+        body: { action: "apply", suggestionId: "qs-bg-1" },
+      });
+      assert.equal(applyQsRes.status, 200);
+      await bgSearchEnteredPromise;
+
+      assert.equal(capturedBgSearchFlag, true, "maybeStartAutoRecommendations must pass background: true");
+      const duringBg = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      const bgRun = duringBg.body.activeRuns.find((r) => r.kind === "search");
+      assert.ok(bgRun, "Expected background recommendation search to appear in activeRuns");
+      assert.equal(bgRun.background, true, "Active recommendation search report must carry background: true");
+
+      // Export must succeed (201, NOT 409!) while background recommendation search is active!
+      const bgExportDest = path.join(root, "bg-export-dest");
+      const bgExportRes = await apiJson<V2ExportResponse>(`/api/v2/projects/${projectId}/export`, {
+        method: "POST",
+        body: { destinationFolder: bgExportDest },
+      });
+      assert.equal(bgExportRes.status, 201, "POST /export must NOT be blocked by background recommendation search");
+
+      // PATCH /meta question edit must succeed (200, NOT 409!) while background recommendation search is active!
+      const bgMetaEdit = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/meta`, {
+        method: "PATCH",
+        body: { question: "Does treatment raise assay values across SiteA and SiteB?" },
+      });
+      assert.equal(bgMetaEdit.status, 200, "PATCH /meta question edit must NOT be blocked by background search");
+
+      // PATCH /questions/q-1 edit must succeed (200, NOT 409!) while background recommendation search is active!
+      const bgQEdit = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/questions/q-1`, {
+        method: "PATCH",
+        body: { text: "Does treatment raise assay values across all sites?" },
+      });
+      assert.equal(bgQEdit.status, 200, "PATCH /questions/:id must NOT be blocked by background search");
+    } finally {
+      releaseBgSearch();
+      activeBgReport = undefined;
+      bgSearchSpy.mock.restore();
+      listRunsSpy.mock.restore();
+      await setAllowWebSearch(projectDir, false);
+      for (let i = 0; i < 60; i += 1) {
+        const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        if (poll.body.activeRuns.length === 0) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+
+    // 4. lastRunNotice surfaces partialFailures + synthesisError and clears on next foreground run!
+    {
+      const noticeSpy = t.mock.method(
+        V2AgentRunner.prototype,
+        "startOrchestratedAskRun",
+        async () => ({
+          runId: "ask-notice-1",
+          report: {
+            id: "ask-notice-1",
+            kind: "orchestrate" as const,
+            label: "Ask with partial failure",
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+            progress: "Running",
+          },
+          done: Promise.resolve({
+            runId: "ask-notice-1",
+            kind: "orchestrate" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 1,
+            partialFailures: {
+              succeeded: 2,
+              failed: 1,
+              errors: ["Worker 3: rate limit exceeded"],
+            },
+            synthesisError: "Synthesis timeout",
+          }),
+          stop: async () => {},
+        }),
+      );
+      const askNoticeRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+        method: "POST",
+        body: { prompt: "Run analysis with partial failure" },
+      });
+      assert.equal(askNoticeRes.status, 202);
+      for (let i = 0; i < 60; i += 1) {
+        const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        if (poll.body.activeRuns.length === 0 && poll.body.lastRunNotice !== undefined) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      noticeSpy.mock.restore();
+
+      const afterNotice = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      assert.ok(afterNotice.body.lastRunNotice, "Expected lastRunNotice to be populated");
+      assert.equal(afterNotice.body.lastRunNotice.tone, "warning");
+      assert.match(afterNotice.body.lastRunNotice.text, /2 of 3 analyses completed/);
+      assert.match(afterNotice.body.lastRunNotice.text, /1 failed/);
+      assert.match(afterNotice.body.lastRunNotice.text, /answer summary could not be refreshed/);
+      assert.match(afterNotice.body.lastRunNotice.detail ?? "", /rate limit exceeded/);
+      assert.match(afterNotice.body.lastRunNotice.detail ?? "", /Synthesis timeout/);
+    }
+
+    // 5. Stop after progressive landing updates lastBriefing and persistedBriefing with stopReason: "stopped-by-user"!
+    {
+      let releaseStoppedRun!: () => void;
+      const stopGate = new Promise<void>((resolve) => {
+        releaseStoppedRun = resolve;
+      });
+      let progressiveLanded!: () => void;
+      const progressiveLandedPromise = new Promise<void>((resolve) => {
+        progressiveLanded = resolve;
+      });
+
+      const stopSpy = t.mock.method(
+        V2AgentRunner.prototype,
+        "startOrchestratedAskRun",
+        async (
+          _pid: string,
+          pdir: string,
+          _prompt: string,
+          opts?: { onWorkerIngested?: (ingestion: unknown) => Promise<void> | void },
+        ) => {
+          const done = (async () => {
+            // Simulate Worker 1 landing a new claim + check progressively BEFORE user hits Stop.
+            const beforeProj = await readProject(pdir);
+            const beforeEval = evaluateProject(beforeProj, await readOnDiskCheckHashes(pdir, beforeProj));
+            const now = new Date().toISOString();
+            const newCheck: Check = {
+              id: "chk-partial-stop",
+              kind: "passage",
+              title: "Partial landed check before Stop",
+              role: "primary",
+              declaredInputs: ["trackb-assay.csv"],
+              dataUnit: {
+                unitIds: [],
+                inputHashes: [],
+                derivedFromHashes: [],
+                cohortIds: [],
+                rowFingerprintCounts: {},
+              },
+              verdict: "supports",
+              summary: "Landed before Stop",
+              passage: {
+                sourceFile: "trackb-assay.csv",
+                page: 1,
+                quote: "S1,SiteA,vehicle,10.0",
+                sourceHash: createHash("sha256").update(ASSAY_CSV).digest("hex"),
+              },
+              authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+              createdAt: now,
+            };
+            let mutated = {
+              ...beforeProj,
+              checks: { ...beforeProj.checks, [newCheck.id]: newCheck },
+              updatedAt: now,
+            };
+            mutated = proposeChange(
+              mutated,
+              {
+                id: "chg-partial-stop",
+                kind: "add-claim",
+                claimId: "claim-partial-stop",
+                proposedText: "Finding landed progressively before Stop.",
+                proposedEvidence: [{ checkId: "chk-partial-stop", role: "primary" }],
+                reason: "Worker 1 completed before Stop",
+              },
+              "agent",
+              now,
+            );
+            await writeProject(pdir, mutated);
+            const afterWorkerEval = evaluateProject(mutated, await readOnDiskCheckHashes(pdir, mutated));
+            await opts?.onWorkerIngested?.({
+              before: beforeEval,
+              after: afterWorkerEval,
+              diff: {
+                addedCheckIds: ["chk-partial-stop"],
+                updatedCheckIds: [],
+                addedClaimIds: [],
+                statusTransitions: [],
+                pendingChangeCount: 1,
+                headline: "1 check added",
+              },
+              addedCheckIds: ["chk-partial-stop"],
+              addedChangeIds: ["chg-partial-stop"],
+              rejectedItems: [],
+              executedCheckCount: 1,
+            });
+            progressiveLanded();
+            await stopGate;
+            return {
+              runId: "ask-partial-stop",
+              kind: "orchestrate" as const,
+              agentProgram: "Codex",
+              model: "gpt-5.4",
+              stopped: true,
+              executedCheckCount: 1,
+            };
+          })();
+
+          return {
+            runId: "ask-partial-stop",
+            report: {
+              id: "ask-partial-stop",
+              kind: "orchestrate" as const,
+              label: "Progressive stop run",
+              agentProgram: "Codex",
+              model: "gpt-5.4",
+              startedAt: new Date().toISOString(),
+              progress: "Running workers",
+            },
+            done,
+            stop: async () => {
+              releaseStoppedRun();
+              await done;
+            },
+          };
+        },
+      );
+
+      const origStopProjectRuns = V2AgentRunner.prototype.stopProjectRuns;
+      const stopRunsSpy = t.mock.method(
+        V2AgentRunner.prototype,
+        "stopProjectRuns",
+        async function (this: V2AgentRunner, pid: string) {
+          if (pid === projectId) {
+            releaseStoppedRun();
+          }
+          await origStopProjectRuns.call(this, pid);
+        },
+      );
+
+      try {
+        const startPartial = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+          method: "POST",
+          body: { prompt: "Run two workers then stop" },
+        });
+        assert.equal(startPartial.status, 202);
+        // Launching a new foreground run must also clear the previous run's lastRunNotice!
+        assert.equal(
+          startPartial.body.lastRunNotice,
+          undefined,
+          "Starting a new foreground run must clear previous lastRunNotice",
+        );
+
+        await progressiveLandedPromise;
+        const stopRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/runs/stop`, {
+          method: "POST",
+        });
+        assert.equal(stopRes.status, 200);
+
+        for (let i = 0; i < 60; i += 1) {
+          const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+          if (poll.body.activeRuns.length === 0 && poll.body.persistedBriefing?.stopReason === "stopped-by-user") break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+
+        const afterStop = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        assert.ok(afterStop.body.lastBriefing, "Expected lastBriefing to be updated after Stop with partial results");
+        assert.ok(
+          afterStop.body.lastBriefing.addedCheckIds.includes("chk-partial-stop"),
+          `Expected lastBriefing.addedCheckIds to include chk-partial-stop, got ${JSON.stringify(afterStop.body.lastBriefing.addedCheckIds)}`,
+        );
+        assert.equal(
+          afterStop.body.persistedBriefing?.stopReason,
+          "stopped-by-user",
+          "Expected persistedBriefing.stopReason to be stopped-by-user",
+        );
+      } finally {
+        releaseStoppedRun();
+        stopSpy.mock.restore();
+        stopRunsSpy.mock.restore();
+      }
+    }
+
+    // 6. Astra #6 & Opus L1 / Fable Low: multiline web-search prohibition ("Do not\nsearch PubMed...")
+    // blocks online search while unrelated negations on an earlier line do NOT suppress an explicit search line.
+    assert.deepEqual(
+      detectAskWebSearchIntent("Do not\nsearch PubMed for unpublished results"),
+      { isSearch: false },
+      "Multiline web-search negation must block web-search routing",
+    );
+    assert.deepEqual(
+      detectAskWebSearchIntent("Never\nuse the web to find papers"),
+      { isSearch: false },
+      "Multiline web-access prohibition must block web-search routing",
+    );
+    assert.deepEqual(
+      detectAskWebSearchIntent("Compound X has no effect in Lab 2\nSearch PubMed for similar results"),
+      { isSearch: true, kind: "papers" },
+      "Unrelated 'no effect' on an earlier line must not suppress explicit search request on next line",
+    );
+    assert.deepEqual(
+      detectAskWebSearchIntent("Do not change the plots\nSearch PubMed for similar results"),
+      { isSearch: true, kind: "papers" },
+      "Unrelated 'Do not change the plots' on an earlier line must not suppress explicit search on next line",
+    );
+    // Astra R3/R4 High #1 + Fable M1/Low 1 + Opus Low 1/Low 2:
+    assert.deepEqual(detectAskWebSearchIntent("Without\nusing the web, find papers on BRCA1"), { isSearch: false });
+    assert.equal(detectAskWebAccessProhibition("Without\nusing the web, find papers on BRCA1"), true);
+    assert.deepEqual(detectAskWebSearchIntent("No\nweb search. Find papers on BRCA1"), { isSearch: false });
+    assert.equal(detectAskWebAccessProhibition("No\nweb search. Summarize the data."), true);
+    assert.deepEqual(detectAskWebSearchIntent("Do not find public data on BRCA1"), { isSearch: false });
+    assert.equal(detectAskWebAccessProhibition("Do not find public data on BRCA1"), true);
+    assert.deepEqual(detectAskWebSearchIntent("Do not\nfind recent papers on BRCA1"), { isSearch: false });
+    assert.equal(detectAskWebAccessProhibition("Do not\nfind recent papers on BRCA1"), true);
+    assert.deepEqual(detectAskWebSearchIntent("Do not\nlook online for papers on BRCA1"), { isSearch: false });
+    assert.equal(detectAskWebAccessProhibition("Do not\nlook online for papers on BRCA1"), true);
+    assert.deepEqual(detectAskWebSearchIntent("Do not look\nonline for papers on BRCA1"), { isSearch: false });
+    assert.equal(detectAskWebAccessProhibition("Do not look\nonline for papers on BRCA1"), true);
+    assert.equal(detectAskWebAccessProhibition("I do not get why the data look noisy.\nSearch PubMed for BRCA1"), false);
+    assert.deepEqual(
+      detectAskWebSearchIntent("I do not get why the data look noisy.\nSearch PubMed for BRCA1"),
+      { isSearch: true, kind: "papers" },
+    );
+    assert.equal(detectAskWebAccessProhibition("Answer without\nusing the internet"), true);
+    assert.equal(detectAskWebAccessProhibition("Do not go\nonline"), true);
+    assert.equal(detectAskWebAccessProhibition("Please don't use any\nonline sources"), true);
+    assert.equal(
+      detectAskWebAccessProhibition("I do not get why the p-value is so high"),
+      false,
+      "Ordinary analysis wording ('do not get') must not trigger web prohibition",
+    );
+    assert.deepEqual(
+      detectAskWebSearchIntent("We do not find an effect.\nSearch online for papers on X"),
+      { isSearch: true, kind: "any" },
+      "Unrelated 'do not find an effect' must not block explicit online search on the next line",
+    );
+
+    // 6b. Astra R2 High #2: explicit web prohibition on a Web-enabled project must suppress
+    // automatic background recommendations after the local Ask finishes!
+    {
+      await setAllowWebSearch(projectDir, true);
+      let webSearchCalls = 0;
+      const searchGuardSpy = t.mock.method(V2AgentRunner.prototype, "startSearchRun", async () => {
+        webSearchCalls += 1;
+        throw new Error("startSearchRun must not be called when prompt explicitly prohibits web access");
+      });
+      const localAskSpy = t.mock.method(V2AgentRunner.prototype, "startOrchestratedAskRun", async () => ({
+        runId: "ask-no-web-prohibit",
+        report: {
+          id: "ask-no-web-prohibit",
+          kind: "orchestrate" as const,
+          label: "Local ask",
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          startedAt: new Date().toISOString(),
+          progress: "Running…",
+        },
+        done: Promise.resolve({
+          runId: "ask-no-web-prohibit",
+          kind: "orchestrate" as const,
+          agentProgram: "Codex",
+          model: "gpt-5.4",
+          stopped: false,
+          executedCheckCount: 0,
+        }),
+        stop: async () => {},
+      }));
+      try {
+        const prohibitedAsk = await apiJson(`/api/v2/projects/${projectId}/ask`, {
+          method: "POST",
+          body: { prompt: "Never\nuse the web to find papers" },
+        });
+        assert.equal(prohibitedAsk.status, 202);
+        for (let i = 0; i < 40; i += 1) {
+          const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+          if (poll.body.activeRuns.length === 0) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(
+          webSearchCalls,
+          0,
+          "Explicit web prohibition must suppress automatic background recommendations even when Web is ON",
+        );
+
+        const noWebSummarizeAsk = await apiJson(`/api/v2/projects/${projectId}/ask`, {
+          method: "POST",
+          body: { prompt: "No\nweb search. Summarize the data." },
+        });
+        assert.equal(noWebSummarizeAsk.status, 202);
+        for (let i = 0; i < 40; i += 1) {
+          const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+          if (poll.body.activeRuns.length === 0) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(
+          webSearchCalls,
+          0,
+          "'No\\nweb search. Summarize the data.' must also suppress automatic background recommendations",
+        );
+      } finally {
+        localAskSpy.mock.restore();
+        searchGuardSpy.mock.restore();
+        await setAllowWebSearch(projectDir, false);
+      }
+    }
+
+    // 6c. Astra R2 High #1 / Fable #1 / Opus H1-R: HTTP params rerun on a corrupt check.json returns 409
+    // BEFORE mutating params.json or invalidating Undo, leaving all files byte-for-byte unchanged.
+    {
+      const corruptDir = path.join(projectDir, "checks", "chk-corrupt-http");
+      await mkdir(path.join(corruptDir, "out"), { recursive: true });
+      const origCheckBytes = "{corrupt-http-check";
+      const origParamsBytes = '{"alpha":0.05}\n';
+      const origResultBytes = '{"verdict":"supports","summary":"old","metrics":{}}\n';
+      const origFpBytes = '{"fp1":1}\n';
+      await writeFile(path.join(corruptDir, "check.json"), origCheckBytes, "utf8");
+      await writeFile(path.join(corruptDir, "params.json"), origParamsBytes, "utf8");
+      await writeFile(path.join(corruptDir, "out", "result.json"), origResultBytes, "utf8");
+      await writeFile(path.join(corruptDir, "row-fingerprints.json"), origFpBytes, "utf8");
+
+      const rerunRes = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/checks/chk-corrupt-http/params`, {
+        method: "POST",
+        body: { paramsPatch: { alpha: 0.01 } },
+      });
+      assert.equal(rerunRes.status, 409, "Rerunning a corrupt check via HTTP must return 409 Conflict");
+      assert.equal(await readFile(path.join(corruptDir, "check.json"), "utf8"), origCheckBytes);
+      assert.equal(await readFile(path.join(corruptDir, "params.json"), "utf8"), origParamsBytes);
+      assert.equal(await readFile(path.join(corruptDir, "out", "result.json"), "utf8"), origResultBytes);
+      assert.equal(await readFile(path.join(corruptDir, "row-fingerprints.json"), "utf8"), origFpBytes);
+    }
+
+    // 7. Astra #7 & Opus M1: passage-only progress attached before Stop updates briefing via snapshot delta
+    // AND stopped run with worker errors must NOT show a spurious partial-failure lastRunNotice!
+    {
+      let releasePassageStop!: () => void;
+      const passageStopGate = new Promise<void>((resolve) => {
+        releasePassageStop = resolve;
+      });
+      let passageWritten!: () => void;
+      const passageWrittenPromise = new Promise<void>((resolve) => {
+        passageWritten = resolve;
+      });
+      const passageStopSpy = t.mock.method(V2AgentRunner.prototype, "stopProjectRuns", async () => {
+        releasePassageStop();
+      });
+      const passageAskSpy = t.mock.method(
+        V2AgentRunner.prototype,
+        "startOrchestratedAskRun",
+        async (_pid: string, pdir: string) => {
+          const done = (async () => {
+            const cur = await readProject(pdir);
+            const now = new Date().toISOString();
+            const passageCheck: Check = {
+              id: "chk-passage-stop",
+              kind: "passage",
+              role: "context",
+              title: "Passage attached before Stop",
+              declaredInputs: ["trackb-assay.csv"],
+              dataUnit: {
+                unitIds: [],
+                inputHashes: [],
+                derivedFromHashes: [],
+                cohortIds: [],
+                rowFingerprintCounts: {},
+              },
+              verdict: "supports",
+              summary: "Quote landed before Stop",
+              passage: {
+                sourceFile: "trackb-assay.csv",
+                page: 1,
+                quote: "S1,SiteA,vehicle,10.0",
+                sourceHash: createHash("sha256").update(ASSAY_CSV).digest("hex"),
+              },
+              authoredBy: { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+              createdAt: now,
+            };
+            await writeProject(pdir, {
+              ...cur,
+              checks: { ...cur.checks, [passageCheck.id]: passageCheck },
+              updatedAt: now,
+            });
+            passageWritten();
+            await passageStopGate;
+            return {
+              runId: "ask-passage-stop",
+              kind: "orchestrate" as const,
+              agentProgram: "Codex",
+              model: "gpt-5.4",
+              stopped: true,
+              executedCheckCount: 0,
+              partialFailures: { succeeded: 1, failed: 2, errors: ["aborted worker"] },
+            };
+          })();
+          return {
+            runId: "ask-passage-stop",
+            report: {
+              id: "ask-passage-stop",
+              kind: "orchestrate" as const,
+              label: "Passage stop test",
+              agentProgram: "Codex",
+              model: "gpt-5.4",
+              startedAt: new Date().toISOString(),
+              progress: "Running…",
+            },
+            done,
+            stop: async () => {
+              releasePassageStop();
+            },
+          };
+        },
+      );
+      try {
+        assert.equal(
+          (await apiJson(`/api/v2/projects/${projectId}/ask`, { method: "POST", body: { prompt: "Attach passage" } })).status,
+          202,
+        );
+        await passageWrittenPromise;
+        assert.equal((await apiJson(`/api/v2/projects/${projectId}/runs/stop`, { method: "POST" })).status, 200);
+        for (let i = 0; i < 60; i += 1) {
+          const poll = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+          if (poll.body.activeRuns.length === 0 && poll.body.lastBriefing?.addedCheckIds.includes("chk-passage-stop")) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const afterPassageStop = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+        assert.ok(
+          afterPassageStop.body.lastBriefing?.addedCheckIds.includes("chk-passage-stop"),
+          "Passage-only mutation landed before Stop must update lastBriefing via snapshot disk delta",
+        );
+        assert.equal(
+          afterPassageStop.body.lastRunNotice,
+          undefined,
+          "User-stopped run must not display a spurious partial-failure lastRunNotice",
+        );
+      } finally {
+        releasePassageStop();
+        passageAskSpy.mock.restore();
+        passageStopSpy.mock.restore();
+      }
+    }
   });
 });

@@ -543,6 +543,47 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
       );
       assert.equal(shortTitleMatch.ok, true);
 
+      // Long 10-word title matching only 3 topic words on a different paper -> REJECTED (needs >=6/10).
+      const weakLongTitleMatch = await downloadAndStageFetchedSource(
+        {
+          id: "cand-long-weak",
+          url: `${serverOrigin}/papers/flux.pdf?longweak=1`,
+          kind: "paper",
+          title: "Metabolic Flux Stress Mitochondrial Calcium Signaling Cardiac Myocytes Zebrafish Embryos",
+          reason: "Only 3 of 10 significant title words overlap",
+        },
+        {
+          stagingDir,
+          existingSourceHashes: new Set(),
+          existingUrls: new Set(),
+          searchState,
+          remainingSessionBytes: MAX_FETCH_SESSION_BYTES,
+          allowPrivateAddresses: true,
+        },
+      );
+      assert.equal(weakLongTitleMatch.ok, false);
+      assert.match(weakLongTitleMatch.reason, /matched 3\/6 required title words/);
+
+      // Long 10-word title matching 6/10 significant words on pages 1-2 -> ACCEPTED!
+      const strongLongTitleMatch = await downloadAndStageFetchedSource(
+        {
+          id: "cand-long-strong",
+          url: `${serverOrigin}/papers/flux.pdf?longstrong=1`,
+          kind: "paper",
+          title: "Metabolic Flux Rewiring Heat Stress Temperature Mitochondrial Calcium Cardiac Zebrafish",
+          reason: "6 of 10 significant title words match",
+        },
+        {
+          stagingDir,
+          existingSourceHashes: new Set(),
+          existingUrls: new Set(),
+          searchState,
+          remainingSessionBytes: MAX_FETCH_SESSION_BYTES,
+          allowPrivateAddresses: true,
+        },
+      );
+      assert.equal(strongLongTitleMatch.ok, true);
+
       // 2. Duplicate SHA-256 rejected.
       const dupHashResult = await downloadAndStageFetchedSource(
         {

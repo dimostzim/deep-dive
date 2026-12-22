@@ -105,6 +105,8 @@ export interface V2ActiveRunReport {
   claimId?: string;
   /** Optional active question ID scoped to this run (used to suppress stale-answer flicker during active synthesis). */
   questionId?: string;
+  /** True for non-blocking background runs (such as automatic post-run paper/data recommendations). */
+  background?: boolean;
   startedAt: string;
   progress: string;
   workers?: V2WorkerProgressItem[];
@@ -152,6 +154,13 @@ export interface V2ProjectStateResponse {
   undoAvailable?: boolean;
   guidance?: ProjectGuidanceItem[];
   lastError?: string;
+  /** Non-fatal notice from the most recent completed run (e.g., partial worker failures or synthesis error). */
+  lastRunNotice?: {
+    id?: string;
+    tone: "info" | "warning" | "error";
+    text: string;
+    detail?: string;
+  };
   agentProgramChoice?: AgentProgramChoice;
   allowWebSearch?: boolean;
   overviewSummary?: string;

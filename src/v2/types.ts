@@ -452,6 +452,7 @@ export interface ResolvedValueBinding {
 export interface CheckFreshness {
   checkId: string;
   isStale: boolean;
+  isCorrupt?: boolean;
   reasons: string[];
 }
 
