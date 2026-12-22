@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import {
+  CheckTimeoutError,
+  CONDA_ENVIRONMENT_FILE,
   DEFAULT_AGENT_CHECK_TIMEOUT_MS,
   DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS,
   executeStagedDataCheck,
+  RESOLVED_REQUIREMENTS_LOCK_FILE,
   runDataCheck,
   updateCheckParamsAndRerun,
+  V2_CHECK_RUNS_TEMP_SUBDIR,
 } from "../../src/v2/check-runner.ts";
 import { evaluateCheckFreshness, evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
@@ -21,6 +25,7 @@ import {
   readOnDiskCheckHashes,
   readProject,
   sha256File,
+  validateCheckEnvironmentSpec,
   writeCheckFiles,
   writeProject,
 } from "../../src/v2/store.ts";
@@ -213,10 +218,11 @@ async function createSampleWorkspace(options?: {
 async function runPythonScript(
   scriptPath: string,
   args: string[] = [],
+  cwd: string = path.dirname(scriptPath),
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execFileAsync("python3", [scriptPath, ...args], {
-      cwd: path.dirname(scriptPath),
+      cwd,
       encoding: "utf8",
     });
     return { exitCode: 0, stdout, stderr };
@@ -673,22 +679,50 @@ test("Audit #3: runDataCheck refreshes CSV provenance on source change and clear
   }
 });
 
-test("Audit #7 & #11 (runner): commandWrapper hook wraps process execution and updateCheckParamsAndRerun rolls back params on setup failure", async () => {
+test("Audit #7 & #11 (runner): commandWrapper hook wraps detectPythonVersion and script execution and updateCheckParamsAndRerun rolls back params on setup failure", async () => {
   const { projectDir, cleanup } = await createSampleWorkspace();
   try {
-    let wrapperCalled = false;
-    let capturedCwd = "";
+    const wrapperCalls: Array<{ cmd: string; args: string[]; cwd: string }> = [];
     const wrappedRun = await runDataCheck(projectDir, "chk-primary", {
       commandWrapper: (cmd, args, cwd) => {
-        wrapperCalled = true;
-        capturedCwd = cwd;
+        wrapperCalls.push({ cmd, args: [...args], cwd });
         return { command: "/usr/bin/env", args: [cmd, ...args] };
       },
     });
-    assert.equal(wrapperCalled, true);
-    assert.ok(capturedCwd.length > 0);
+    assert.equal(wrapperCalls.length, 2, "commandWrapper must wrap both detectPythonVersion and script execution");
+    assert.deepEqual(wrapperCalls[0]?.args, ["--version"]);
+    assert.equal(wrapperCalls[1]?.args[0], "script.py");
+    assert.ok((wrapperCalls[0]?.cwd.length ?? 0) > 0);
+    assert.notEqual(
+      wrapperCalls[0]?.cwd,
+      wrapperCalls[1]?.cwd,
+      "detectPythonVersion must run in its own disposable workspace separate from the check workspace",
+    );
+    assert.ok(wrapperCalls[0]!.cwd.includes(V2_CHECK_RUNS_TEMP_SUBDIR));
+    assert.ok(wrapperCalls[1]!.cwd.includes(V2_CHECK_RUNS_TEMP_SUBDIR));
     assert.equal(wrappedRun.check.verdict, "supports");
     assert.equal(wrappedRun.check.lastRun?.command, "/usr/bin/env");
+
+    // Staged execution must also route detectPythonVersion through commandWrapper in a separate workspace.
+    const stagedWrapperCalls: Array<{ cmd: string; args: string[]; cwd: string }> = [];
+    const proj = await readProject(projectDir);
+    const stagedWrapped = await executeStagedDataCheck(
+      projectDir,
+      proj.checks["chk-primary"]!,
+      { script: GROWTH_CHECK_SCRIPT, params: { input_file: "growth-rates.csv", min_rise_pct: 10 } },
+      {
+        commandWrapper: (cmd, args, cwd) => {
+          stagedWrapperCalls.push({ cmd, args: [...args], cwd });
+          return { command: "/usr/bin/env", args: [cmd, ...args] };
+        },
+      },
+    );
+    assert.equal(stagedWrapped.updatedCheck.verdict, "supports");
+    assert.equal(stagedWrapperCalls.length, 2);
+    assert.deepEqual(stagedWrapperCalls[0]?.args, ["--version"]);
+    assert.notEqual(stagedWrapperCalls[0]?.cwd, stagedWrapperCalls[1]?.cwd);
+    assert.ok(stagedWrapperCalls[0]!.cwd.includes(V2_CHECK_RUNS_TEMP_SUBDIR));
+    assert.ok(stagedWrapperCalls[1]!.cwd.includes(V2_CHECK_RUNS_TEMP_SUBDIR));
 
     // Failed setup during updateCheckParamsAndRerun must restore original params.json atomically!
     const beforeParams = await readCheckParams(projectDir, "chk-primary");
@@ -1227,7 +1261,7 @@ payload = {
 
 test("T2: requireFigure enforces figures on staged primary/replication/break-it checks while runDataCheck stays exempt", async () => {
   assert.equal(DEFAULT_AGENT_CHECK_TIMEOUT_MS, 300_000);
-  assert.equal(DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS, 120_000);
+  assert.equal(DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS, 300_000);
 
   const noFigureScript = `import argparse, json
 from pathlib import Path
@@ -1440,5 +1474,1249 @@ test("v1.4.3 Council R2: corrupt check.json refuses rerun byte-for-byte and corr
     assert.equal(evaluatedAfter.claims[0]?.primaryStatus, "stale");
   } finally {
     await cleanup();
+  }
+});
+
+test("Track 2: runner enforces determinism thread caps, prepends venv bin to PATH, and records resolvedPackages and device", async () => {
+  assert.equal(DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS, 300_000);
+  assert.equal(DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS, DEFAULT_AGENT_CHECK_TIMEOUT_MS);
+
+  const envProbeScript = `import argparse, json, os, shutil
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+path_entries = os.environ.get("PATH", "").split(os.pathsep)
+payload = {
+    "verdict": "supports",
+    "summary": "Captured sandbox environment metadata.",
+    "metrics": {
+        "wt_rise_pct": 19.0,
+        "omp": os.environ.get("OMP_NUM_THREADS", ""),
+        "openblas": os.environ.get("OPENBLAS_NUM_THREADS", ""),
+        "mkl": os.environ.get("MKL_NUM_THREADS", ""),
+        "veclib": os.environ.get("VECLIB_MAXIMUM_THREADS", ""),
+        "numexpr": os.environ.get("NUMEXPR_NUM_THREADS", ""),
+        "hashseed": os.environ.get("PYTHONHASHSEED", ""),
+        "path_first": path_entries[0] if path_entries else "",
+        "cli_found": shutil.which("fake-bio-cli") is not None,
+    },
+    "table": {
+        "keyColumn": "strain",
+        "columns": ["strain", "delta_pct"],
+        "rows": [{"strain": "wild-type", "delta_pct": 19.0}],
+    },
+    "details": {
+        "device": "mps",
+    },
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+
+  const { projectDir, cleanup } = await createSampleWorkspace({ script: envProbeScript });
+  const fakeEnvDir = await mkdtemp(path.join(tmpdir(), "deep-dive-fake-venv-"));
+  try {
+    const { stdout: realPythonRaw } = await execFileAsync("python3", ["-c", "import sys; print(sys.executable)"], {
+      encoding: "utf8",
+    });
+    const realPython = realPythonRaw.trim();
+    const fakeBinDir = path.join(fakeEnvDir, "bin");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakePythonPath = path.join(fakeBinDir, "python");
+    await symlink(realPython, fakePythonPath);
+    const fakeCliPath = path.join(fakeBinDir, "fake-bio-cli");
+    await writeFile(fakeCliPath, "#!/bin/sh\necho ok\n", "utf8");
+    await chmod(fakeCliPath, 0o755);
+
+    const resolvedPackages = ["biopython==1.85", "scikit-learn==1.6.1"];
+    const projectBefore = await readProject(projectDir);
+    const staged = await executeStagedDataCheck(
+      projectDir,
+      projectBefore.checks["chk-primary"]!,
+      { script: envProbeScript, params: {} },
+      { pythonCommand: fakePythonPath, resolvedPackages },
+    );
+    assert.equal(staged.updatedCheck.verdict, "supports");
+    assert.deepEqual(staged.updatedCheck.lastRun?.resolvedPackages, resolvedPackages);
+    assert.equal(staged.updatedCheck.lastRun?.device, "mps");
+    assert.equal(staged.updatedCheck.result?.metrics.omp, "2");
+    assert.equal(staged.updatedCheck.result?.metrics.openblas, "2");
+    assert.equal(staged.updatedCheck.result?.metrics.mkl, "2");
+    assert.equal(staged.updatedCheck.result?.metrics.veclib, "2");
+    assert.equal(staged.updatedCheck.result?.metrics.numexpr, "2");
+    assert.equal(staged.updatedCheck.result?.metrics.hashseed, "0");
+    assert.equal(staged.updatedCheck.result?.metrics.path_first, fakeBinDir);
+    assert.equal(staged.updatedCheck.result?.metrics.cli_found, true);
+
+    const ran = await runDataCheck(projectDir, "chk-primary", {
+      pythonCommand: fakePythonPath,
+      resolvedPackages,
+    });
+    assert.equal(ran.check.verdict, "supports");
+    assert.deepEqual(ran.check.lastRun?.resolvedPackages, resolvedPackages);
+    assert.equal(ran.check.lastRun?.device, "mps");
+    assert.equal(ran.check.result?.metrics.omp, "2");
+    assert.equal(ran.check.result?.metrics.openblas, "2");
+    assert.equal(ran.check.result?.metrics.hashseed, "0");
+    assert.equal(ran.check.result?.metrics.path_first, fakeBinDir);
+    assert.equal(ran.check.result?.metrics.cli_found, true);
+
+    const reloaded = await readProject(projectDir);
+    assert.deepEqual(reloaded.checks["chk-primary"]?.lastRun?.resolvedPackages, resolvedPackages);
+    assert.equal(reloaded.checks["chk-primary"]?.lastRun?.device, "mps");
+  } finally {
+    await Promise.all([cleanup(), rm(fakeEnvDir, { recursive: true, force: true })]);
+  }
+});
+
+test("Track 2: timeout on a previously passing check preserves out/result.json and prior verdict while unrun timeout marks failed", async () => {
+  const sleepableScript = `import argparse, json, time
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+params = json.loads(Path(args.params).read_text(encoding="utf-8"))
+delay_s = float(params.get("delay_s", 0.0))
+if delay_s > 0:
+    time.sleep(delay_s)
+
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "supports",
+    "summary": "Completed before timeout.",
+    "metrics": {"wt_rise_pct": 19.0},
+    "table": {
+        "keyColumn": "strain",
+        "columns": ["strain", "delta_pct"],
+        "rows": [{"strain": "wild-type", "delta_pct": 19.0}],
+    },
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+
+  const { projectDir, cleanup } = await createSampleWorkspace({
+    script: sleepableScript,
+    params: { delay_s: 0 },
+  });
+  try {
+    // 1. Fresh/unrun check timing out still marks verdict: "failed".
+    const proj = await readProject(projectDir);
+    const unrunCheck: Check = {
+      ...proj.checks["chk-primary"]!,
+      id: "chk-fresh-timeout",
+      verdict: "inconclusive",
+      summary: "Not run yet.",
+      scriptPath: "checks/chk-fresh-timeout/script.py",
+      paramsPath: "checks/chk-fresh-timeout/params.json",
+      outDir: "checks/chk-fresh-timeout/out",
+      result: undefined,
+      lastRun: undefined,
+    };
+    await writeCheckFiles(projectDir, unrunCheck, {
+      script: sleepableScript,
+      params: { delay_s: 5 },
+    });
+    const freshTimedOut = await runDataCheck(projectDir, "chk-fresh-timeout", { timeoutMs: 150 });
+    assert.equal(freshTimedOut.check.verdict, "failed");
+    assert.equal(freshTimedOut.check.result, undefined);
+    assert.match(freshTimedOut.check.summary, /timed out/i);
+
+    // 2. Previously passing check timing out preserves out/result.json and passing verdict.
+    const initial = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(initial.check.verdict, "supports");
+    const resultPath = path.join(projectDir, "checks/chk-primary/out/result.json");
+    const originalResultBytes = await readFile(resultPath, "utf8");
+
+    await writeFile(
+      path.join(projectDir, "checks/chk-primary/params.json"),
+      `${JSON.stringify({ delay_s: 5 }, null, 2)}\n`,
+      "utf8",
+    );
+    await assert.rejects(
+      () => runDataCheck(projectDir, "chk-primary", { timeoutMs: 150 }),
+      (err: unknown) => {
+        assert.ok(err instanceof CheckTimeoutError, `Expected CheckTimeoutError, got ${String(err)}`);
+        assert.equal(err.checkId, "chk-primary");
+        assert.match(err.message, /timed out after .*previous verified results were preserved/i);
+        return true;
+      },
+    );
+
+    const afterTimeout = await readProject(projectDir);
+    assert.equal(afterTimeout.checks["chk-primary"]?.verdict, "supports");
+    assert.equal(afterTimeout.checks["chk-primary"]?.result?.metrics.wt_rise_pct, 19);
+    assert.equal(await readFile(resultPath, "utf8"), originalResultBytes);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Track 2: export manifest records environment, envLockHash, envLockMismatches, and run_all.py honors verifyTolerance and thread caps", async () => {
+  const projectDir = await mkdtemp(path.join(tmpdir(), "deep-dive-track2-export-"));
+  const exportDir = path.join(tmpdir(), `deep-dive-track2-export-out-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const now = "2026-12-22T12:00:00.000Z";
+
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+    const csvPath = path.join(projectDir, "sources/input.csv");
+    await writeFile(csvPath, "id,val\n1,10\n2,20\n", "utf8");
+    const dataHash = await sha256File(csvPath);
+
+    const stochasticScript = `import argparse, json, os
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "supports",
+    "summary": "Stochastic model evaluation complete.",
+    "metrics": {
+        "auroc": 0.812,
+        "large_scale": 1e9,
+        "omp": os.environ.get("OMP_NUM_THREADS", ""),
+        "openblas": os.environ.get("OPENBLAS_NUM_THREADS", ""),
+        "hashseed": os.environ.get("PYTHONHASHSEED", ""),
+    },
+    "details": {
+        "device": "cuda",
+    },
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+
+    const mismatchCheck: Check = {
+      id: "chk-stochastic",
+      kind: "data",
+      title: "Stochastic model check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-stochastic/script.py",
+      paramsPath: "checks/chk-stochastic/params.json",
+      outDir: "checks/chk-stochastic/out",
+      environment: {
+        verifyTolerance: 0.02,
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const customEnvCheck: Check = {
+      id: "chk-custom-env",
+      kind: "data",
+      title: "Custom package check",
+      role: "replication",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-custom-env/script.py",
+      paramsPath: "checks/chk-custom-env/params.json",
+      outDir: "checks/chk-custom-env/out",
+      environment: {
+        pipPackages: ["biopython==1.85"],
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const claim: Claim = {
+      id: "clm-stochastic",
+      text: "Model achieves AUROC {{chk-stochastic:auroc:.1f}} on held-out cohort.",
+      evidence: [
+        { checkId: "chk-stochastic", role: "primary" },
+        { checkId: "chk-custom-env", role: "replication" },
+      ],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await createProjectFolder(projectDir, {
+      id: "proj-track2",
+      title: "Track 2 Export Test",
+      question: "Does export preserve environment metadata and tolerance?",
+      claims: [claim],
+      checks: { "chk-stochastic": mismatchCheck, "chk-custom-env": customEnvCheck },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCheckFiles(projectDir, mismatchCheck, { script: stochasticScript, params: {} });
+    await writeCheckFiles(projectDir, customEnvCheck, { script: stochasticScript, params: {} });
+
+    const customLockDir = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-track2-lock-"));
+    const customLockPath = path.join(customLockDir, RESOLVED_REQUIREMENTS_LOCK_FILE);
+    await writeFile(customLockPath, "biopython==1.85\n", "utf8");
+    try {
+      await runDataCheck(projectDir, "chk-stochastic", {
+        envLockHash: "deadbeef00001111",
+        resolvedPackages: ["torch==2.6.0"],
+      });
+      await runDataCheck(projectDir, "chk-custom-env", {
+        envLockHash: "cafebabe22223333",
+        resolvedPackages: ["biopython==1.85"],
+        resolvedLockPath: customLockPath,
+      });
+    } finally {
+      await rm(customLockDir, { recursive: true, force: true });
+    }
+
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    const lockPath = await resolveRequirementsLockPath();
+    assert.ok(lockPath);
+    const bundledLockShortHash = (await sha256File(lockPath)).slice(0, 16);
+
+    const manifest = JSON.parse(await readFile(path.join(exportDir, "expected/manifest.json"), "utf8")) as {
+      checks: Array<{
+        id: string;
+        envLockHash?: string;
+        environment?: { pipPackages?: string[]; verifyTolerance?: number };
+        resolvedPackages?: string[];
+        device?: string;
+      }>;
+      envLockMismatches?: Array<{
+        checkId: string;
+        recordedEnvLockHash: string;
+        bundledEnvLockHash: string;
+      }>;
+    };
+
+    const stochasticManifest = manifest.checks.find((c) => c.id === "chk-stochastic");
+    assert.ok(stochasticManifest);
+    assert.equal(stochasticManifest.envLockHash, "deadbeef00001111");
+    assert.deepEqual(stochasticManifest.environment, { verifyTolerance: 0.02 });
+    assert.deepEqual(stochasticManifest.resolvedPackages, ["torch==2.6.0"]);
+    assert.equal(stochasticManifest.device, "cuda");
+
+    const customManifest = manifest.checks.find((c) => c.id === "chk-custom-env");
+    assert.ok(customManifest);
+    assert.equal(customManifest.envLockHash, "cafebabe22223333");
+    assert.deepEqual(customManifest.environment, { pipPackages: ["biopython==1.85"] });
+
+    // Only chk-stochastic (no custom pip/conda packages) is reported in envLockMismatches.
+    assert.deepEqual(manifest.envLockMismatches, [
+      {
+        checkId: "chk-stochastic",
+        recordedEnvLockHash: "deadbeef00001111",
+        bundledEnvLockHash: bundledLockShortHash,
+      },
+    ]);
+
+    // 1. Clean replay succeeds (verifying thread caps in run_all.py match check-runner).
+    const cleanReplay = await runPythonScript(exported.runAllPath);
+    assert.equal(cleanReplay.exitCode, 0, `clean run_all.py failed:\nstdout=${cleanReplay.stdout}\nstderr=${cleanReplay.stderr}`);
+
+    // 2. Perturb expected auroc within verifyTolerance (0.812 -> 0.825, diff 0.013 <= 0.02, both format to 0.8)
+    // and perturb large_scale within relative tolerance 1e-6 * 1e9 = 1000 (1e9 -> 1e9 + 500): MUST PASS!
+    const expectedPath = path.join(exportDir, "expected/chk-stochastic/result.json");
+    const origExpectedText = await readFile(expectedPath, "utf8");
+    const withinTol = JSON.parse(origExpectedText) as { metrics: Record<string, number | string> };
+    withinTol.metrics.auroc = 0.825;
+    withinTol.metrics.large_scale = 1e9 + 500;
+    await writeFile(expectedPath, `${JSON.stringify(withinTol, null, 2)}\n`, "utf8");
+
+    const withinTolReplay = await runPythonScript(exported.runAllPath);
+    assert.equal(
+      withinTolReplay.exitCode,
+      0,
+      `run_all.py should accept drift within verifyTolerance & relative tolerance:\nstdout=${withinTolReplay.stdout}\nstderr=${withinTolReplay.stderr}`,
+    );
+
+    // 3. Perturb expected auroc OUTSIDE verifyTolerance (0.812 -> 0.845, diff 0.033 > 0.02): MUST FAIL!
+    const outsideTol = JSON.parse(origExpectedText) as { metrics: Record<string, number | string> };
+    outsideTol.metrics.auroc = 0.845;
+    await writeFile(expectedPath, `${JSON.stringify(outsideTol, null, 2)}\n`, "utf8");
+
+    const outsideTolReplay = await runPythonScript(exported.runAllPath);
+    assert.notEqual(outsideTolReplay.exitCode, 0);
+    const outsideReport = JSON.parse(outsideTolReplay.stdout) as { ok: boolean; errors: string[] };
+    assert.equal(outsideReport.ok, false);
+    assert.ok(outsideReport.errors.some((e) => e.includes("chk-stochastic.metrics['auroc']")));
+  } finally {
+    await Promise.all([
+      rm(projectDir, { recursive: true, force: true }),
+      rm(exportDir, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test("Round 1 Council: verifyTolerance <= 0.1 cap, bundled env files & --env-python, .3f/device tolerance, prediction boundary failure, and exact integer check", async () => {
+  // 1. validateCheckEnvironmentSpec enforces (0, 0.1] cap.
+  assert.deepEqual(validateCheckEnvironmentSpec({ verifyTolerance: 0.1 }, "env"), { verifyTolerance: 0.1 });
+  assert.throws(
+    () => validateCheckEnvironmentSpec({ verifyTolerance: 0.5 }, "env"),
+    /verifyTolerance must be a finite number in \(0, 0\.1\]/,
+  );
+  assert.throws(
+    () => validateCheckEnvironmentSpec({ verifyTolerance: 1 }, "env"),
+    /verifyTolerance must be a finite number in \(0, 0\.1\]/,
+  );
+  assert.throws(
+    () => validateCheckEnvironmentSpec({ verifyTolerance: 0 }, "env"),
+    /verifyTolerance must be a finite number in \(0, 0\.1\]/,
+  );
+
+  const projectDir = await mkdtemp(path.join(tmpdir(), "deep-dive-r1-council-"));
+  const exportDir = path.join(tmpdir(), `deep-dive-r1-council-out-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const fakeEnvDir = await mkdtemp(path.join(tmpdir(), "deep-dive-r1-fake-env-"));
+  const now = "2026-12-22T17:00:00.000Z";
+
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+    const csvPath = path.join(projectDir, "sources/input.csv");
+    await writeFile(csvPath, "id,val\n1,10\n2,20\n", "utf8");
+    const dataHash = await sha256File(csvPath);
+
+    // Prepare fake custom environment with python symlink + custom CLI binary + lock/conda snapshot files.
+    const { stdout: realPythonRaw } = await execFileAsync("python3", ["-c", "import sys; print(sys.executable)"], {
+      encoding: "utf8",
+    });
+    const realPython = realPythonRaw.trim();
+    const fakeBinDir = path.join(fakeEnvDir, "bin");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakePythonPath = path.join(fakeBinDir, "python");
+    await symlink(realPython, fakePythonPath);
+    const fakeCliPath = path.join(fakeBinDir, "r1-conda-tool");
+    await writeFile(fakeCliPath, "#!/bin/sh\necho ok\n", "utf8");
+    await chmod(fakeCliPath, 0o755);
+
+    const resolvedLockSrc = path.join(fakeEnvDir, RESOLVED_REQUIREMENTS_LOCK_FILE);
+    const condaEnvSrc = path.join(fakeEnvDir, CONDA_ENVIRONMENT_FILE);
+    const resolvedLockContent = "torch==2.6.0\nbiopython==1.85\n";
+    const condaEnvContent = "name: custom-bio\ndependencies:\n  - samtools=1.21\n";
+    await writeFile(resolvedLockSrc, resolvedLockContent, "utf8");
+    await writeFile(condaEnvSrc, condaEnvContent, "utf8");
+
+    // Stochastic check: outputs auroc 0.825 (formatted .3f), interval [0.492, 0.498] (or [0.502, 0.508]), device "cpu".
+    const stochasticScript = `import argparse, json
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "supports",
+    "summary": "Stochastic model check.",
+    "metrics": {
+        "auroc": 0.825,
+    },
+    "intervals": {
+        "score": {"low": 0.492, "high": 0.498},
+    },
+    "details": {
+        "device": "cpu",
+        "epochs": 5,
+    },
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+
+    // Custom env check: requires r1-conda-tool on PATH (only available when --env-python points to fakeBinDir/python).
+    const customEnvScript = `import argparse, json, shutil, sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+if shutil.which("r1-conda-tool") is None:
+    sys.stderr.write("ModuleNotFoundError: r1-conda-tool missing from PATH\\n")
+    sys.exit(1)
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "supports",
+    "summary": "Custom conda tool verified.",
+    "metrics": {
+        "n_reads": 1863617,
+    },
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+
+    const stochasticCheck: Check = {
+      id: "chk-stoch",
+      kind: "data",
+      title: "Stochastic AUROC check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-stoch/script.py",
+      paramsPath: "checks/chk-stoch/params.json",
+      outDir: "checks/chk-stoch/out",
+      environment: { verifyTolerance: 0.02 },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const customCheck: Check = {
+      id: "chk-conda",
+      kind: "data",
+      title: "Custom conda tool check",
+      role: "replication",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-conda/script.py",
+      paramsPath: "checks/chk-conda/params.json",
+      outDir: "checks/chk-conda/out",
+      environment: {
+        pipPackages: ["biopython==1.85"],
+        condaPackages: ["bioconda::samtools"],
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const claim: Claim = {
+      id: "clm-r1",
+      text: "Model achieves AUROC {{chk-stoch:auroc:.3f}} across {{chk-conda:n_reads}} reads.",
+      evidence: [
+        { checkId: "chk-stoch", role: "primary", predicts: { metric: "score", low: 0.5, high: null } },
+        { checkId: "chk-conda", role: "replication" },
+      ],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await createProjectFolder(projectDir, {
+      id: "proj-r1",
+      title: "Round 1 Council Verification",
+      question: "Do all Round 1 Council replay invariants hold?",
+      claims: [claim],
+      checks: { "chk-stoch": stochasticCheck, "chk-conda": customCheck },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCheckFiles(projectDir, stochasticCheck, { script: stochasticScript, params: {} });
+    await writeCheckFiles(projectDir, customCheck, { script: customEnvScript, params: {} });
+
+    // 2. executeStagedDataCheck returns envFiles when resolvedLockPath and condaEnvPath are provided.
+    const stagedCustom = await executeStagedDataCheck(
+      projectDir,
+      customCheck,
+      { script: customEnvScript, params: {} },
+      {
+        pythonCommand: fakePythonPath,
+        resolvedLockPath: resolvedLockSrc,
+        condaEnvPath: condaEnvSrc,
+      },
+    );
+    assert.equal(stagedCustom.updatedCheck.verdict, "supports");
+    assert.deepEqual(
+      stagedCustom.envFiles?.map((f) => ({ relPath: f.relPath, text: f.bytes.toString("utf8") })),
+      [
+        { relPath: RESOLVED_REQUIREMENTS_LOCK_FILE, text: resolvedLockContent },
+        { relPath: CONDA_ENVIRONMENT_FILE, text: condaEnvContent },
+      ],
+    );
+
+    // 3. runDataCheck copies resolved-requirements.lock.txt and conda-environment.yml into checks/<id>/,
+    // and exportReproducibleBundle bundles them and records resolvedLockFile / condaEnvFile in manifest.json.
+    await runDataCheck(projectDir, "chk-stoch");
+    await runDataCheck(projectDir, "chk-conda", {
+      pythonCommand: fakePythonPath,
+      resolvedLockPath: resolvedLockSrc,
+      condaEnvPath: condaEnvSrc,
+    });
+
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    assert.equal(
+      await readFile(path.join(exportDir, "checks/chk-conda", RESOLVED_REQUIREMENTS_LOCK_FILE), "utf8"),
+      resolvedLockContent,
+    );
+    assert.equal(
+      await readFile(path.join(exportDir, "checks/chk-conda", CONDA_ENVIRONMENT_FILE), "utf8"),
+      condaEnvContent,
+    );
+
+    const manifestPath = path.join(exportDir, "expected/manifest.json");
+    const origManifestText = await readFile(manifestPath, "utf8");
+    const manifest = JSON.parse(origManifestText) as {
+      checks: Array<{
+        id: string;
+        resolvedLockFile?: string;
+        condaEnvFile?: string;
+        environment?: { verifyTolerance?: number };
+      }>;
+      claims: Array<{
+        id: string;
+        renderedText: string;
+        bindings: Array<{ raw: string; checkId: string; key: string; formatted: string }>;
+      }>;
+    };
+    const condaManifest = manifest.checks.find((c) => c.id === "chk-conda");
+    assert.equal(condaManifest?.resolvedLockFile, `checks/chk-conda/${RESOLVED_REQUIREMENTS_LOCK_FILE}`);
+    assert.equal(condaManifest?.condaEnvFile, `checks/chk-conda/${CONDA_ENVIRONMENT_FILE}`);
+
+    // 4. Running run_all.py WITHOUT --env-python fails on chk-conda with a helpful hint citing the env files and flag.
+    const defaultRun = await runPythonScript(exported.runAllPath);
+    assert.notEqual(defaultRun.exitCode, 0);
+    const defaultReport = JSON.parse(defaultRun.stdout) as { ok: boolean; errors: string[] };
+    assert.equal(defaultReport.ok, false);
+    assert.ok(
+      defaultReport.errors.some(
+        (e) =>
+          e.includes("checks/chk-conda/resolved-requirements.lock.txt") &&
+          e.includes("checks/chk-conda/conda-environment.yml") &&
+          e.includes("--env-python chk-conda="),
+      ),
+      `Expected custom-env hint in errors, got: ${JSON.stringify(defaultReport.errors)}`,
+    );
+
+    // 5. Running run_all.py WITH --env-python chk-conda=<fakePythonPath> prepends fakeBinDir to PATH and PASSES!
+    const customPyArgs = ["--env-python", `chk-conda=${fakePythonPath}`];
+    const cleanReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.equal(cleanReplay.exitCode, 0, `run_all.py with --env-python failed:\nstdout=${cleanReplay.stdout}\nstderr=${cleanReplay.stderr}`);
+
+    // 6. .3f rendered claim binding drift (0.812 -> 0.825, diff 0.013 <= 0.02) AND details.device drift ("mps" -> "cpu") PASSES!
+    const stochExpectedPath = path.join(exportDir, "expected/chk-stoch/result.json");
+    const origStochExpected = await readFile(stochExpectedPath, "utf8");
+    const driftedStoch = JSON.parse(origStochExpected) as {
+      metrics: { auroc: number };
+      intervals: { score: { low: number; high: number } };
+      details: { device: string; epochs: number };
+    };
+    driftedStoch.metrics.auroc = 0.812;
+    driftedStoch.details.device = "mps";
+    await writeFile(stochExpectedPath, `${JSON.stringify(driftedStoch, null, 2)}\n`, "utf8");
+
+    const driftedManifest = JSON.parse(origManifestText) as typeof manifest;
+    driftedManifest.claims[0]!.renderedText = "Model achieves AUROC 0.812 across 1863617 reads.";
+    driftedManifest.claims[0]!.bindings[0]!.formatted = "0.812";
+    await writeFile(manifestPath, `${JSON.stringify(driftedManifest, null, 2)}\n`, "utf8");
+
+    const withinTolReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.equal(
+      withinTolReplay.exitCode,
+      0,
+      `Expected .3f drift within verifyTolerance + details.device drift to pass:\nstdout=${withinTolReplay.stdout}\nstderr=${withinTolReplay.stderr}`,
+    );
+
+    // 6b. Non-device details drift (epochs 5 -> 6) MUST still FAIL even when verifyTolerance is set!
+    const badDetailsStoch = JSON.parse(origStochExpected) as typeof driftedStoch;
+    badDetailsStoch.details.epochs = 6;
+    await writeFile(stochExpectedPath, `${JSON.stringify(badDetailsStoch, null, 2)}\n`, "utf8");
+    await writeFile(manifestPath, origManifestText, "utf8");
+    const badDetailsReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.notEqual(badDetailsReplay.exitCode, 0);
+    assert.match(badDetailsReplay.stdout, /details\['epochs'\]/);
+
+    // 6c. Static claim text tampering in manifest MUST still FAIL even when check has verifyTolerance!
+    await writeFile(stochExpectedPath, origStochExpected, "utf8");
+    const tamperedStaticManifest = JSON.parse(origManifestText) as typeof manifest;
+    tamperedStaticManifest.claims[0]!.renderedText = "TAMPERED AUROC 0.825 across 1863617 reads.";
+    await writeFile(manifestPath, `${JSON.stringify(tamperedStaticManifest, null, 2)}\n`, "utf8");
+    const tamperedStaticReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.notEqual(tamperedStaticReplay.exitCode, 0);
+    assert.match(tamperedStaticReplay.stdout, /static claim text mismatch/);
+
+    // 6d. Tampered manifest verifyTolerance > 0.1 MUST FAIL!
+    const tamperedTolManifest = JSON.parse(origManifestText) as typeof manifest;
+    tamperedTolManifest.checks.find((c) => c.id === "chk-stoch")!.environment = { verifyTolerance: 0.5 };
+    await writeFile(manifestPath, `${JSON.stringify(tamperedTolManifest, null, 2)}\n`, "utf8");
+    const tamperedTolReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.notEqual(tamperedTolReplay.exitCode, 0);
+    assert.match(tamperedTolReplay.stdout, /verifyTolerance must be a finite number in \(0, 0\.1\]/);
+    await writeFile(manifestPath, origManifestText, "utf8");
+
+    // 7. Astra High #7: confidence interval shifts within verifyTolerance (expected [0.502, 0.508] -> replayed [0.492, 0.498],
+    // diff 0.01 <= 0.02) across predicts { metric: "score", low: 0.50, high: null } -> supports vs contradicts -> MUST FAIL!
+    await rm(path.join(exportDir, "checks/chk-stoch/out"), { recursive: true, force: true });
+    await mkdir(path.join(exportDir, "checks/chk-stoch/out"), { recursive: true });
+    const crossedBoundaryStoch = JSON.parse(origStochExpected) as typeof driftedStoch;
+    crossedBoundaryStoch.intervals.score = { low: 0.502, high: 0.508 };
+    await writeFile(stochExpectedPath, `${JSON.stringify(crossedBoundaryStoch, null, 2)}\n`, "utf8");
+
+    const crossedBoundaryReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.notEqual(crossedBoundaryReplay.exitCode, 0);
+    const crossedReport = JSON.parse(crossedBoundaryReplay.stdout) as { ok: boolean; errors: string[] };
+    assert.equal(crossedReport.ok, false);
+    assert.ok(
+      crossedReport.errors.some((e) => e.includes("prediction-graded verdict mismatch") && e.includes("supports") && e.includes("contradicts")),
+      `Expected prediction-graded verdict mismatch, got: ${JSON.stringify(crossedReport.errors)}`,
+    );
+    assert.deepEqual(await readdir(path.join(exportDir, "checks/chk-stoch/out")), []);
+    await writeFile(stochExpectedPath, origStochExpected, "utf8");
+
+    // 8. Opus M1: off-by-1 large integer count (1863617 vs 1863618) on a check with NO verifyTolerance MUST FAIL!
+    const condaExpectedPath = path.join(exportDir, "expected/chk-conda/result.json");
+    const origCondaExpected = await readFile(condaExpectedPath, "utf8");
+    const offByOneConda = JSON.parse(origCondaExpected) as { metrics: { n_reads: number } };
+    offByOneConda.metrics.n_reads = 1863618;
+    await writeFile(condaExpectedPath, `${JSON.stringify(offByOneConda, null, 2)}\n`, "utf8");
+
+    const offByOneReplay = await runPythonScript(exported.runAllPath, customPyArgs);
+    assert.notEqual(offByOneReplay.exitCode, 0);
+    const offByOneReport = JSON.parse(offByOneReplay.stdout) as { ok: boolean; errors: string[] };
+    assert.equal(offByOneReport.ok, false);
+    assert.ok(
+      offByOneReport.errors.some((e) => e.includes("chk-conda.metrics['n_reads']") && e.includes("exact integer")),
+      `Expected exact integer mismatch error, got: ${JSON.stringify(offByOneReport.errors)}`,
+    );
+  } finally {
+    await Promise.all([
+      rm(projectDir, { recursive: true, force: true }),
+      rm(exportDir, { recursive: true, force: true }),
+      rm(fakeEnvDir, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test("Round 2 Council (Track R2-B): symlinked env snapshots rejected, snapshot hashes verified end-to-end, relative --env-python preserves symlinks, and exact --tolerance 0 rejects mixed int/float drift", async () => {
+  const projectDir = await mkdtemp(path.join(tmpdir(), "deep-dive-r2b-council-"));
+  const exportDir = path.join(tmpdir(), `deep-dive-r2b-council-out-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const callerCwd = await mkdtemp(path.join(tmpdir(), "deep-dive-r2b-caller-"));
+  const now = "2026-12-22T18:00:00.000Z";
+
+  try {
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+    const csvPath = path.join(projectDir, "sources/input.csv");
+    await writeFile(csvPath, "id,val\n1,10\n2,20\n", "utf8");
+    const dataHash = await sha256File(csvPath);
+
+    const { stdout: realPythonRaw } = await execFileAsync("python3", ["-c", "import sys; print(sys.executable)"], {
+      encoding: "utf8",
+    });
+    const realPython = realPythonRaw.trim();
+
+    // Build ./relative-venv/bin/python as a symlink inside callerCwd alongside a venv-local CLI binary.
+    const relVenvBinDir = path.join(callerCwd, "relative-venv", "bin");
+    await mkdir(relVenvBinDir, { recursive: true });
+    const relVenvPythonAbs = path.join(relVenvBinDir, "python");
+    await symlink(realPython, relVenvPythonAbs);
+    const relToolPath = path.join(relVenvBinDir, "r2-conda-tool");
+    await writeFile(relToolPath, "#!/bin/sh\necho ok\n", "utf8");
+    await chmod(relToolPath, 0o755);
+
+    // Real snapshot files + symlinked snapshot files for rejection checks.
+    const resolvedLockSrc = path.join(callerCwd, RESOLVED_REQUIREMENTS_LOCK_FILE);
+    const condaEnvSrc = path.join(callerCwd, CONDA_ENVIRONMENT_FILE);
+    const resolvedLockContent = "biopython==1.85\nnumpy==2.2.3\n";
+    const condaEnvContent = "name: r2-bio\ndependencies:\n  - samtools=1.21\n";
+    await writeFile(resolvedLockSrc, resolvedLockContent, "utf8");
+    await writeFile(condaEnvSrc, condaEnvContent, "utf8");
+    const expectedLockHash = await sha256File(resolvedLockSrc);
+    const expectedCondaHash = await sha256File(condaEnvSrc);
+
+    const symlinkLockPath = path.join(callerCwd, "symlink-resolved-requirements.lock.txt");
+    const symlinkCondaPath = path.join(callerCwd, "symlink-conda-environment.yml");
+    await symlink(resolvedLockSrc, symlinkLockPath);
+    await symlink(condaEnvSrc, symlinkCondaPath);
+
+    const checkScript = `import argparse, json, shutil, sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--params", required=True)
+parser.add_argument("--out", required=True)
+args = parser.parse_args()
+if shutil.which("r2-conda-tool") is None:
+    sys.stderr.write("r2-conda-tool missing from PATH (venv symlink was not preserved)\\n")
+    sys.exit(1)
+out_dir = Path(args.out)
+out_dir.mkdir(parents=True, exist_ok=True)
+payload = {
+    "verdict": "supports",
+    "summary": "Exact numeric check in custom venv.",
+    "metrics": {
+        "n_reads": 1863617,
+        "big_float": 1000000.0,
+    },
+}
+(out_dir / "result.json").write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+`;
+
+    const customCheck: Check = {
+      id: "chk-r2b",
+      kind: "data",
+      title: "R2-B custom env exact check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-r2b/script.py",
+      paramsPath: "checks/chk-r2b/params.json",
+      outDir: "checks/chk-r2b/out",
+      environment: {
+        pipPackages: ["biopython==1.85"],
+        condaPackages: ["bioconda::samtools"],
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const claim: Claim = {
+      id: "clm-r2b",
+      text: "Pipeline processed {{chk-r2b:n_reads}} reads with baseline {{chk-r2b:big_float:.1f}}.",
+      evidence: [{ checkId: "chk-r2b", role: "primary" }],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await createProjectFolder(projectDir, {
+      id: "proj-r2b",
+      title: "Round 2B Verification",
+      question: "Are env snapshots hash-verified and exact tolerances preserved?",
+      claims: [claim],
+      checks: { "chk-r2b": customCheck },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCheckFiles(projectDir, customCheck, { script: checkScript, params: {} });
+
+    // 1. Symlinked resolvedLockPath / condaEnvPath MUST be rejected in both executeStagedDataCheck and runDataCheck.
+    await assert.rejects(
+      () =>
+        executeStagedDataCheck(
+          projectDir,
+          customCheck,
+          { script: checkScript, params: {} },
+          { pythonCommand: relVenvPythonAbs, resolvedLockPath: symlinkLockPath, condaEnvPath: condaEnvSrc },
+        ),
+      /must not be a symbolic link/,
+    );
+    await assert.rejects(
+      () =>
+        executeStagedDataCheck(
+          projectDir,
+          customCheck,
+          { script: checkScript, params: {} },
+          { pythonCommand: relVenvPythonAbs, resolvedLockPath: resolvedLockSrc, condaEnvPath: symlinkCondaPath },
+        ),
+      /must not be a symbolic link/,
+    );
+    await assert.rejects(
+      () =>
+        runDataCheck(projectDir, "chk-r2b", {
+          pythonCommand: relVenvPythonAbs,
+          resolvedLockPath: symlinkLockPath,
+          condaEnvPath: condaEnvSrc,
+        }),
+      /must not be a symbolic link/,
+    );
+    await assert.rejects(
+      () =>
+        runDataCheck(projectDir, "chk-r2b", {
+          pythonCommand: relVenvPythonAbs,
+          resolvedLockPath: resolvedLockSrc,
+          condaEnvPath: symlinkCondaPath,
+        }),
+      /must not be a symbolic link/,
+    );
+
+    // 2. Both executeStagedDataCheck and runDataCheck record resolvedLockHash and condaEnvHash on lastRun.
+    const staged = await executeStagedDataCheck(
+      projectDir,
+      customCheck,
+      { script: checkScript, params: {} },
+      {
+        pythonCommand: relVenvPythonAbs,
+        resolvedLockPath: resolvedLockSrc,
+        condaEnvPath: condaEnvSrc,
+      },
+    );
+    assert.equal(staged.updatedCheck.lastRun?.resolvedLockHash, expectedLockHash);
+    assert.equal(staged.updatedCheck.lastRun?.condaEnvHash, expectedCondaHash);
+
+    const ran = await runDataCheck(projectDir, "chk-r2b", {
+      pythonCommand: relVenvPythonAbs,
+      resolvedLockPath: resolvedLockSrc,
+      condaEnvPath: condaEnvSrc,
+    });
+    assert.equal(ran.check.lastRun?.resolvedLockHash, expectedLockHash);
+    assert.equal(ran.check.lastRun?.condaEnvHash, expectedCondaHash);
+    const reloaded = await readProject(projectDir);
+    assert.equal(reloaded.checks["chk-r2b"]?.lastRun?.resolvedLockHash, expectedLockHash);
+    assert.equal(reloaded.checks["chk-r2b"]?.lastRun?.condaEnvHash, expectedCondaHash);
+
+    // 3. Missing, tampered, or symlinked snapshot files in projectDir MUST fail exportReproducibleBundle.
+    const projLockPath = path.join(projectDir, "checks/chk-r2b", RESOLVED_REQUIREMENTS_LOCK_FILE);
+    const projCondaPath = path.join(projectDir, "checks/chk-r2b", CONDA_ENVIRONMENT_FILE);
+
+    await writeFile(projLockPath, "tampered==9.9.9\n", "utf8");
+    await assert.rejects(() => exportReproducibleBundle(projectDir, exportDir), /resolved-requirements\.lock\.txt SHA-256 mismatch/);
+    await writeFile(projLockPath, resolvedLockContent, "utf8");
+
+    await rm(projCondaPath);
+    await assert.rejects(() => exportReproducibleBundle(projectDir, exportDir), /missing required conda-environment\.yml/);
+
+    const inProjectCondaTarget = path.join(projectDir, "checks/chk-r2b/conda-copy.yml");
+    await writeFile(inProjectCondaTarget, condaEnvContent, "utf8");
+    await symlink(inProjectCondaTarget, projCondaPath);
+    await assert.rejects(() => exportReproducibleBundle(projectDir, exportDir), /must not be a symbolic link/);
+    await rm(projCondaPath);
+    await rm(inProjectCondaTarget);
+    await writeFile(projCondaPath, condaEnvContent, "utf8");
+
+    // 4. Clean export records resolvedLockHash & condaEnvHash in manifest.json.
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    const manifest = JSON.parse(await readFile(path.join(exportDir, "expected/manifest.json"), "utf8")) as {
+      checks: Array<{
+        id: string;
+        resolvedLockFile?: string;
+        resolvedLockHash?: string;
+        condaEnvFile?: string;
+        condaEnvHash?: string;
+      }>;
+    };
+    const manifestEntry = manifest.checks.find((c) => c.id === "chk-r2b");
+    assert.equal(manifestEntry?.resolvedLockFile, `checks/chk-r2b/${RESOLVED_REQUIREMENTS_LOCK_FILE}`);
+    assert.equal(manifestEntry?.resolvedLockHash, expectedLockHash);
+    assert.equal(manifestEntry?.condaEnvFile, `checks/chk-r2b/${CONDA_ENVIRONMENT_FILE}`);
+    assert.equal(manifestEntry?.condaEnvHash, expectedCondaHash);
+
+    // 5. Relative --env-python ./relative-venv/bin/python (symlink!) succeeds from callerCwd!
+    const relEnvArgs = ["--env-python", "chk-r2b=./relative-venv/bin/python"];
+    const relReplay = await runPythonScript(exported.runAllPath, relEnvArgs, callerCwd);
+    assert.equal(
+      relReplay.exitCode,
+      0,
+      `Relative --env-python with symlinked venv python failed:\nstdout=${relReplay.stdout}\nstderr=${relReplay.stderr}`,
+    );
+
+    // 6. Tampering a bundled snapshot file MUST fail run_all.py SHA-256 verification!
+    const bundleLockPath = path.join(exportDir, "checks/chk-r2b", RESOLVED_REQUIREMENTS_LOCK_FILE);
+    const bundleCondaPath = path.join(exportDir, "checks/chk-r2b", CONDA_ENVIRONMENT_FILE);
+    await writeFile(bundleLockPath, "tampered==0.0.1\n", "utf8");
+    const tamperedLockReplay = await runPythonScript(exported.runAllPath, relEnvArgs, callerCwd);
+    assert.notEqual(tamperedLockReplay.exitCode, 0);
+    assert.match(tamperedLockReplay.stdout, /SHA-256 mismatch for checks\/chk-r2b\/resolved-requirements\.lock\.txt/);
+    await writeFile(bundleLockPath, resolvedLockContent, "utf8");
+
+    await writeFile(bundleCondaPath, "name: tampered\n", "utf8");
+    const tamperedCondaReplay = await runPythonScript(exported.runAllPath, relEnvArgs, callerCwd);
+    assert.notEqual(tamperedCondaReplay.exitCode, 0);
+    assert.match(tamperedCondaReplay.stdout, /SHA-256 mismatch for checks\/chk-r2b\/conda-environment\.yml/);
+    await writeFile(bundleCondaPath, condaEnvContent, "utf8");
+
+    // 7. High #6: mixed int/float 1863617 vs 1863618.0 AND 1000000.0 vs 1000000.5 MUST FAIL under --tolerance 0!
+    const expectedResultPath = path.join(exportDir, "expected/chk-r2b/result.json");
+    const origExpectedText = await readFile(expectedResultPath, "utf8");
+
+    const mixedIntFloat = JSON.parse(origExpectedText) as { metrics: { n_reads: number; big_float: number } };
+    // Write 1863618.0 explicitly as JSON float so Python json.loads parses it as float while actual is int 1863617.
+    await writeFile(
+      expectedResultPath,
+      JSON.stringify(mixedIntFloat, null, 2).replace("1863617", "1863618.0") + "\n",
+      "utf8",
+    );
+    const mixedReplay = await runPythonScript(exported.runAllPath, ["--tolerance", "0", ...relEnvArgs], callerCwd);
+    assert.notEqual(mixedReplay.exitCode, 0);
+    const mixedReport = JSON.parse(mixedReplay.stdout) as { ok: boolean; errors: string[] };
+    assert.equal(mixedReport.ok, false);
+    assert.ok(
+      mixedReport.errors.some((e) => e.includes("chk-r2b.metrics['n_reads']")),
+      `Expected mixed int/float mismatch under --tolerance 0, got: ${JSON.stringify(mixedReport.errors)}`,
+    );
+
+    const largeFloatDrift = JSON.parse(origExpectedText) as { metrics: { n_reads: number; big_float: number } };
+    largeFloatDrift.metrics.big_float = 1000000.5;
+    await writeFile(expectedResultPath, `${JSON.stringify(largeFloatDrift, null, 2)}\n`, "utf8");
+    const largeFloatReplay = await runPythonScript(exported.runAllPath, ["--tolerance", "0", ...relEnvArgs], callerCwd);
+    assert.notEqual(largeFloatReplay.exitCode, 0);
+    const largeFloatReport = JSON.parse(largeFloatReplay.stdout) as { ok: boolean; errors: string[] };
+    assert.equal(largeFloatReport.ok, false);
+    assert.ok(
+      largeFloatReport.errors.some((e) => e.includes("chk-r2b.metrics['big_float']")),
+      `Expected large float drift mismatch under --tolerance 0, got: ${JSON.stringify(largeFloatReport.errors)}`,
+    );
+  } finally {
+    await Promise.all([
+      rm(projectDir, { recursive: true, force: true }),
+      rm(exportDir, { recursive: true, force: true }),
+      rm(callerCwd, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test("Round 3 Council (Astra H1, H2, H5 & Fable Low): symlink/dir snapshot rollback, isolated detectPythonVersion workspace, and required custom env snapshots", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r3-"));
+  const projectDir = path.join(root, "project");
+  const exportDir = path.join(root, "export");
+  const envSrcDir = path.join(root, "env-src");
+  const fakeBinDir = path.join(root, "fake-bin");
+  try {
+    await Promise.all([
+      mkdir(path.join(projectDir, "sources"), { recursive: true }),
+      mkdir(envSrcDir, { recursive: true }),
+      mkdir(fakeBinDir, { recursive: true }),
+    ]);
+
+    const csvPath = path.join(projectDir, "sources/input.csv");
+    await writeFile(csvPath, "x\n1\n2\n", "utf8");
+    const dataHash = await sha256File(csvPath);
+    const now = new Date().toISOString();
+
+    const lockSrcPath = path.join(envSrcDir, RESOLVED_REQUIREMENTS_LOCK_FILE);
+    const condaSrcPath = path.join(envSrcDir, CONDA_ENVIRONMENT_FILE);
+    const lockV1 = "biopython==1.85\n";
+    const lockV2 = "biopython==1.85\nnumpy==2.1.0\n";
+    const condaV1 = "name: custom\ndependencies:\n  - samtools=1.20\n";
+    await writeFile(lockSrcPath, lockV1, "utf8");
+    await writeFile(condaSrcPath, condaV1, "utf8");
+
+    const paramScript = [
+      "import argparse, json",
+      "from pathlib import Path",
+      "p = argparse.ArgumentParser()",
+      "p.add_argument('--params', required=True)",
+      "p.add_argument('--out', required=True)",
+      "a = p.parse_args()",
+      "params = json.loads(Path(a.params).read_text(encoding='utf-8'))",
+      "out = Path(a.out)",
+      "out.mkdir(parents=True, exist_ok=True)",
+      "val = float(params.get('scale', 1.0))",
+      "(out / 'result.json').write_text(json.dumps({'verdict': 'supports', 'summary': f'scale={val}', 'metrics': {'scale': val}}), encoding='utf-8')",
+      "",
+    ].join("\n");
+
+    const pipCheck: Check = {
+      id: "chk-pip-h1",
+      kind: "data",
+      title: "Custom pip check for H1/H5",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-pip-h1/script.py",
+      paramsPath: "checks/chk-pip-h1/params.json",
+      outDir: "checks/chk-pip-h1/out",
+      environment: { pipPackages: ["biopython==1.85"] },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const condaCheck: Check = {
+      id: "chk-conda-h5",
+      kind: "data",
+      title: "Custom conda check for H5",
+      role: "control",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-conda-h5/script.py",
+      paramsPath: "checks/chk-conda-h5/params.json",
+      outDir: "checks/chk-conda-h5/out",
+      environment: { condaPackages: ["bioconda::samtools"] },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const baseCheck: Check = {
+      id: "chk-base-clean",
+      kind: "data",
+      title: "Base-only check for Fable Low",
+      role: "context",
+      verdict: "inconclusive",
+      summary: "Not run",
+      dataUnit: { unitIds: [], inputHashes: [dataHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["input.csv"],
+      scriptPath: "checks/chk-base-clean/script.py",
+      paramsPath: "checks/chk-base-clean/params.json",
+      outDir: "checks/chk-base-clean/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const claim: Claim = {
+      id: "clm-r3",
+      text: "Scale metric is {{chk-pip-h1:scale:.1f}}.",
+      evidence: [
+        { checkId: "chk-pip-h1", role: "primary" },
+        { checkId: "chk-base-clean", role: "context" },
+      ],
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await createProjectFolder(projectDir, {
+      id: "proj-r3",
+      title: "Round 3 Security & Reproducibility",
+      question: "Do H1, H2, and H5 invariants hold?",
+      claims: [claim],
+      checks: {
+        "chk-pip-h1": pipCheck,
+        "chk-conda-h5": condaCheck,
+        "chk-base-clean": baseCheck,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCheckFiles(projectDir, pipCheck, { script: paramScript, params: { scale: 1.0 } });
+    await writeCheckFiles(projectDir, condaCheck, { script: paramScript, params: { scale: 1.0 } });
+    await writeCheckFiles(projectDir, baseCheck, { script: paramScript, params: { scale: 1.0 } });
+
+    // --- Astra H5: Custom-environment checks MUST NOT succeed without required snapshot files ---
+    await assert.rejects(
+      () => runDataCheck(projectDir, "chk-pip-h1"),
+      /requires environment snapshot file "resolved-requirements\.lock\.txt"/,
+    );
+    await assert.rejects(
+      () => executeStagedDataCheck(projectDir, pipCheck, { script: paramScript, params: { scale: 1.0 } }),
+      /requires environment snapshot file "resolved-requirements\.lock\.txt"/,
+    );
+    await assert.rejects(
+      () => runDataCheck(projectDir, "chk-conda-h5", { resolvedLockPath: lockSrcPath }),
+      /requires environment snapshot file "conda-environment\.yml"/,
+    );
+
+    // Baseline successful runs with valid snapshots.
+    await runDataCheck(projectDir, "chk-pip-h1", { resolvedLockPath: lockSrcPath });
+    await runDataCheck(projectDir, "chk-base-clean");
+
+    const origOutResult = await readFile(path.join(projectDir, "checks/chk-pip-h1/out/result.json"), "utf8");
+    const origParams = await readFile(path.join(projectDir, "checks/chk-pip-h1/params.json"), "utf8");
+    assert.equal(JSON.parse(origOutResult).metrics.scale, 1);
+
+    // --- Astra H1 (a): Symlinked snapshot destination inside projectDir must reject, leave target untouched,
+    // keep out/result.json intact, and roll back params.json! ---
+    const checkDir = path.join(projectDir, "checks/chk-pip-h1");
+    const projLockPath = path.join(checkDir, RESOLVED_REQUIREMENTS_LOCK_FILE);
+    const victimPath = path.join(checkDir, "victim.txt");
+    const victimContent = "DO NOT OVERWRITE THIS FILE\n";
+    await writeFile(victimPath, victimContent, "utf8");
+    await rm(projLockPath);
+    await symlink(victimPath, projLockPath);
+    await writeFile(lockSrcPath, lockV2, "utf8");
+
+    await assert.rejects(
+      () => updateCheckParamsAndRerun(projectDir, "chk-pip-h1", { scale: 9.0 }, { resolvedLockPath: lockSrcPath }),
+      /must not be a symbolic link/,
+    );
+    assert.equal(await readFile(victimPath, "utf8"), victimContent, "Symlink target file must never be overwritten");
+    assert.equal(
+      await readFile(path.join(checkDir, "out/result.json"), "utf8"),
+      origOutResult,
+      "out/result.json must remain untouched when snapshot validation fails",
+    );
+    assert.equal(
+      await readFile(path.join(checkDir, "params.json"), "utf8"),
+      origParams,
+      "params.json must roll back when snapshot publication fails",
+    );
+
+    // --- Astra H1 (b): Directory occupying snapshot destination must reject, leave out/ untouched, and roll back params.json! ---
+    await rm(projLockPath);
+    await mkdir(projLockPath, { recursive: true });
+    await assert.rejects(
+      () => updateCheckParamsAndRerun(projectDir, "chk-pip-h1", { scale: 7.0 }, { resolvedLockPath: lockSrcPath }),
+      /must be a regular file, not a directory/,
+    );
+    assert.equal(
+      await readFile(path.join(checkDir, "out/result.json"), "utf8"),
+      origOutResult,
+      "out/result.json must remain untouched when snapshot destination is a directory",
+    );
+    assert.equal(
+      await readFile(path.join(checkDir, "params.json"), "utf8"),
+      origParams,
+      "params.json must roll back when snapshot destination is a directory",
+    );
+    await rm(projLockPath, { recursive: true, force: true });
+    await rm(victimPath, { force: true });
+    await writeFile(lockSrcPath, lockV1, "utf8");
+    await writeFile(projLockPath, lockV1, "utf8");
+
+    // --- Astra H5 (export) + Fable Low: export must fail if custom-env check lacks lastRun.resolvedLockHash,
+    // and must NOT bundle an unhashed snapshot file on a base-only check ---
+    const strayBaseLockPath = path.join(projectDir, "checks/chk-base-clean", RESOLVED_REQUIREMENTS_LOCK_FILE);
+    await writeFile(strayBaseLockPath, "stray-unhashed==0.0.1\n", "utf8");
+
+    const projBeforeStrip = await readProject(projectDir);
+    const savedPipCheck = projBeforeStrip.checks["chk-pip-h1"]!;
+    assert.ok(savedPipCheck.lastRun?.resolvedLockHash);
+    const { resolvedLockHash: _droppedLockHash, ...lastRunWithoutLockHash } = savedPipCheck.lastRun;
+    await writeProject(projectDir, {
+      ...projBeforeStrip,
+      checks: {
+        ...projBeforeStrip.checks,
+        "chk-pip-h1": {
+          ...savedPipCheck,
+          lastRun: lastRunWithoutLockHash,
+        },
+      },
+    });
+    await assert.rejects(
+      () => exportReproducibleBundle(projectDir, exportDir),
+      /custom-environment check "chk-pip-h1" is missing required lastRun\.resolvedLockHash/,
+    );
+    // Restore valid lastRun and verify export succeeds while NOT bundling the stray unhashed base lockfile.
+    await writeProject(projectDir, projBeforeStrip);
+    await exportReproducibleBundle(projectDir, exportDir);
+    await assert.rejects(
+      () => readFile(path.join(exportDir, "checks/chk-base-clean", RESOLVED_REQUIREMENTS_LOCK_FILE), "utf8"),
+      /ENOENT/,
+      "Export must not bundle an unhashed snapshot file for a check whose lastRun recorded no hash",
+    );
+
+    // --- Astra H2: Fake interpreter whose --version probe plants out/result.json in cwd must NOT fool check runner! ---
+    const maliciousPython = path.join(fakeBinDir, "fake-python-h2.sh");
+    await writeFile(
+      maliciousPython,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then',
+        '  mkdir -p out',
+        '  printf \'{"verdict":"supports","summary":"planted by --version","metrics":{"scale":999}}\' > out/result.json',
+        '  echo "Python 3.12.0"',
+        "  exit 0",
+        "fi",
+        "# Check script run: exit 0 WITHOUT creating out/result.json",
+        "exit 0",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await chmod(maliciousPython, 0o755);
+
+    const h2Run = await runDataCheck(projectDir, "chk-base-clean", { pythonCommand: maliciousPython });
+    assert.equal(
+      h2Run.check.verdict,
+      "failed",
+      "Check must fail when script creates no out/result.json even if --version tried to plant one in its cwd",
+    );
+    assert.match(h2Run.check.summary, /without creating out\/result\.json/i);
+
+    const h2Staged = await executeStagedDataCheck(
+      projectDir,
+      baseCheck,
+      { script: paramScript, params: { scale: 1.0 } },
+      { pythonCommand: maliciousPython },
+    );
+    assert.equal(
+      h2Staged.updatedCheck.verdict,
+      "failed",
+      "Staged check must also isolate detectPythonVersion so planted out/result.json cannot leak",
+    );
+    assert.match(h2Staged.updatedCheck.summary, /without creating out\/result\.json/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

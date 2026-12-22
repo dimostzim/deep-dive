@@ -67,7 +67,13 @@ import {
   type SubgroupReversalParams,
 } from "./break-it.ts";
 import { planDeterministicBreakIts } from "./break-it-plan.ts";
-import { CheckAbortedError, PLOT_STYLE_FILE, publishStagedOutputDir } from "./check-runner.ts";
+import {
+  CheckAbortedError,
+  DEFAULT_AGENT_CHECK_TIMEOUT_MS,
+  DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS,
+  PLOT_STYLE_FILE,
+  publishStagedOutputDir,
+} from "./check-runner.ts";
 import {
   countCsvDataRowsStreaming,
   isTabularSourceFile,
@@ -103,6 +109,7 @@ import {
   removeRecommendedSource,
   upsertRecommendedSources,
 } from "./search-log.ts";
+import { describeV2PythonRuntime, ensureV2CheckRunsRoot, hasExtraEnvPackages } from "./python-env.ts";
 import {
   downloadAndStageFetchedSource,
   FETCHED_SOURCES_SUBDIR,
@@ -138,10 +145,12 @@ import {
   syncPrimaryQuestionMirrors,
   updateProjectMeta,
   validateCheck,
+  validateCheckEnvironmentSpec,
   validateMetricPrediction,
   withProjectLock,
   writeCheckFiles,
   writeProject,
+  writeProjectFileNoSymlinkAtomic,
 } from "./store.ts";
 import {
   appendAgentCheck,
@@ -158,6 +167,7 @@ import type {
   EvaluatedClaim,
   Check,
   CheckDesign,
+  CheckEnvironmentSpec,
   CheckDesignComparison,
   CheckKind,
   CheckRole,
@@ -200,8 +210,6 @@ const PDF_PREVIEW_MAX_PAGES = 3;
 const PDF_PREVIEW_MAX_CHARS = 4_000;
 const PDF_PREVIEW_TIMEOUT_MS = 5_000;
 const MAX_PDF_PREVIEW_CACHE_ENTRIES = 200;
-const DEFAULT_AGENT_CHECK_TIMEOUT_MS = 300_000;
-const DEFAULT_DETERMINISTIC_BREAK_IT_TIMEOUT_MS = 120_000;
 const MIN_NEEDS_DATA_LENGTH = 10;
 const MAX_NEEDS_DATA_LENGTH = 300;
 const MAX_SUGGESTED_QUESTIONS = 3;
@@ -250,9 +258,16 @@ export interface V2ResolvedPythonEnv {
   pythonPath: string;
   envLockHash?: string;
   mplCacheDir?: string;
+  resolvedPackages?: string[];
+  resolvedLockPath?: string;
+  condaEnvPath?: string;
 }
 
-export type V2PythonEnvResolver = (signal?: AbortSignal) => Promise<V2ResolvedPythonEnv>;
+export type V2PythonEnvResolver = (
+  signal?: AbortSignal,
+  envSpec?: CheckEnvironmentSpec,
+  extraOptions?: { pinnedRequirementsPath?: string },
+) => Promise<V2ResolvedPythonEnv>;
 
 export interface ProposalItemError {
   itemRef: string;
@@ -290,6 +305,7 @@ export interface ProposedCheckInput {
   scriptFile?: string;
   params?: Record<string, unknown>;
   design?: CheckDesign;
+  environment?: CheckEnvironmentSpec;
   passage?: ProposedPassageCheckInput;
   verdict?: Exclude<CheckVerdict, "stale" | "failed">;
   summary?: string;
@@ -756,7 +772,7 @@ async function buildImmutableSourcesRoot(
   stagedFetchedSources: ReadonlyMap<string, StagedFetchedSourceEntry>,
   scratchParent?: string,
 ): Promise<string> {
-  const parent = scratchParent ?? tmpdir();
+  const parent = scratchParent ?? (await ensureV2CheckRunsRoot());
   if (scratchParent !== undefined) {
     await mkdir(parent, { recursive: true });
   }
@@ -2427,10 +2443,11 @@ function buildStagingProtocolInstructions(
   if (extraContext && extraContext.trim().length > 0) {
     parts.push(extraContext.trim(), "");
   }
-  const pythonEnvLine =
-    options?.pythonPath !== undefined && options.pythonPath.trim().length > 0
-      ? `- Available Python runtime: \`${options.pythonPath.trim()}\` with packages \`numpy\`, \`pandas\`, \`scipy\`, \`matplotlib\` (plus the Python standard library). Do not import other third-party packages.`
-      : "- Available Python packages: `numpy`, `pandas`, `scipy`, `matplotlib` (plus the Python standard library). Do not import other third-party packages.";
+  const pythonEnvLine = `- ${describeV2PythonRuntime({
+    ...(options?.pythonPath !== undefined && options.pythonPath.trim().length > 0
+      ? { pythonPath: options.pythonPath.trim() }
+      : {}),
+  })}`;
   const figureRuleLine = options?.requireFigure
     ? `- Every primary, replication, or break-it data check MUST render a figure to \`<out>/figure.svg\` (or \`<out>/figure.png\`) and set \`"figurePath": "figure.svg"\` in \`result.json\`. A publication Matplotlib stylesheet (\`${PLOT_STYLE_FILE}\`) is available in the check working directory when Matplotlib is installed; otherwise emit clean standalone SVG. Keep figures visually clean: NO suptitles, subtitles, footnotes, or caption paragraphs inside the plot; use short panel labels, clear axis labels, and \`bbox_inches="tight"\` so no text clips.`
     : `- Every primary, replication, or break-it data check with quantitative comparisons must render a clean figure to \`<out>/figure.svg\` (or \`<out>/figure.png\`) and set \`"figurePath": "figure.svg"\` in \`result.json\`. A publication Matplotlib stylesheet (\`${PLOT_STYLE_FILE}\`) is available in the check working directory when Matplotlib is installed; otherwise emit clean standalone SVG. Keep figures visually clean: NO suptitles, subtitles, footnotes, or caption paragraphs inside the plot; use short panel labels, clear axis labels, and \`bbox_inches="tight"\` so no text clips.`;
@@ -2445,7 +2462,7 @@ function buildStagingProtocolInstructions(
     "- Each Python data check script must accept `--params <path> --out <dir>`, read declared inputs from `sources/<filename>`, and write `<out>/result.json` with `{ verdict, summary, metrics, intervals?, table?, figurePath?, needsData?, details? }`.",
     "- Optional `result.table` MUST use the canonical keyed-table schema: `{ keyColumn: string, columns: string[], rows: Record<string, string | number | boolean | null>[] }` where `keyColumn` is listed in `columns` and every cell is a string, finite number, boolean, or null.",
     "- Set `result.needsData` (non-empty string) when available data cannot decide the test and describe what measurement is missing.",
-    "- `result.details` MUST be a JSON object (`{ ... }`) or omitted — never a list, string, or null.",
+    "- `result.details` MUST be a JSON object (`{ ... }`) or omitted — never a list, string, or null. When a check uses GPU/hardware acceleration (e.g. PyTorch `mps` or `cuda`), report the actual selected device string in `result.details.device` (e.g. `\"mps\"`, `\"cuda\"`, or `\"cpu\"`).",
     figureRuleLine,
     "- Whenever a primary data check runs a `two-group` (`{ kind: \"two-group\", condition_column, group_a, group_b, control_label? }`) or `threshold` (`{ kind: \"threshold\", threshold_column, cutoff }`) comparison on a CSV or TSV, declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, optional `group_columns` max 3) matching exact table column names and values so deterministic Break-It checks can run automatically.",
     "- When a check tests a quantitative hypothesis (especially discriminating between rivals), report confidence intervals in `result.intervals` (`{ \"<metric>\": { \"low\": <num>, \"high\": <num> } }`) and declare non-overlapping `predicts: { metric, low, high }` bounds on each claim's `targetLinks` or `proposedEvidence` entry so the app grades the verdict mechanically (inside → supports, outside → contradicts, straddling → inconclusive).",
@@ -2833,6 +2850,7 @@ interface ValidatedDataCheckSpec {
   scriptFullPath: string;
   params: Record<string, unknown>;
   design?: CheckDesign;
+  environment?: CheckEnvironmentSpec;
   summary?: string;
   refutesClaimOnFailure?: boolean;
 }
@@ -3781,6 +3799,20 @@ async function validateProposalDocument(
             csvProfileErrors,
           );
         }
+        let environment: CheckEnvironmentSpec | undefined;
+        if (raw.environment !== undefined) {
+          const validatedEnv = validateCheckEnvironmentSpec(
+            raw.environment,
+            `proposal.checks[${i}].environment`,
+          );
+          if (
+            validatedEnv.pipPackages !== undefined ||
+            validatedEnv.condaPackages !== undefined ||
+            validatedEnv.verifyTolerance !== undefined
+          ) {
+            environment = validatedEnv;
+          }
+        }
         const summary = typeof raw.summary === "string" && raw.summary.trim().length > 0 ? raw.summary.trim() : undefined;
 
         seenNewCheckIds.add(id);
@@ -3800,12 +3832,16 @@ async function validateProposalDocument(
           scriptFullPath,
           params,
           ...(design !== undefined ? { design } : {}),
+          ...(environment !== undefined ? { environment } : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure } : {}),
         });
       } else {
         if (raw.design !== undefined) {
           throw new Error(`proposal.checks[${i}] ("${id}"): design is only allowed on data checks`);
+        }
+        if (raw.environment !== undefined) {
+          throw new Error(`proposal.checks[${i}] ("${id}"): environment is only allowed on data checks`);
         }
         if (!isPlainObject(raw.passage)) {
           throw new Error(`proposal.checks[${i}] ("${id}") of kind "passage" requires passage object`);
@@ -5109,6 +5145,30 @@ export async function ingestAgentProposal(
   for (const spec of validChecks) {
     try {
       if (spec.kind === "data") {
+        // Reject symlinked `checks/` ancestors or pre-existing `checks/<id>` entries (including symlinks
+        // or leftover directories missing check.json) before executing or staging the check.
+        const projectReal = await realpath(projectDir);
+        const checksDirFull = path.resolve(projectReal, CHECKS_DIR);
+        const checksDirStat = await lstat(checksDirFull).catch((err: unknown) => {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+          throw err;
+        });
+        if (checksDirStat !== undefined && (checksDirStat.isSymbolicLink() || !checksDirStat.isDirectory())) {
+          throw new Error(`Cannot publish check "${spec.id}": "${CHECKS_DIR}" must be a regular directory`);
+        }
+        const candidateCheckDir = path.resolve(checksDirFull, spec.id);
+        if (path.dirname(candidateCheckDir) !== checksDirFull) {
+          throw new Error(`Cannot publish check "${spec.id}": check directory escapes "${CHECKS_DIR}"`);
+        }
+        const existingCheckEntry = await lstat(candidateCheckDir).catch((err: unknown) => {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+          throw err;
+        });
+        if (existingCheckEntry !== undefined) {
+          throw new Error(
+            `Cannot publish check "${spec.id}": destination "${CHECKS_DIR}/${spec.id}" already exists on disk`,
+          );
+        }
         const fetchedPdfInput = findFetchedPdfInput(spec.declaredInputs, projectBefore, stagedFetchedSources);
         if (fetchedPdfInput !== undefined && !options.allowPublishedValueDataChecks) {
           throw new Error(
@@ -5146,6 +5206,7 @@ export async function ingestAgentProposal(
           paramsPath: `${CHECKS_DIR}/${spec.id}/params.json`,
           outDir: `${CHECKS_DIR}/${spec.id}/out`,
           ...(spec.design !== undefined ? { design: spec.design } : {}),
+          ...(spec.environment !== undefined ? { environment: spec.environment } : {}),
           authoredBy: agentStamp,
           createdAt: now,
         };
@@ -5319,11 +5380,40 @@ export async function ingestAgentProposal(
     return newlyPromoted;
   };
 
-  let resolvedEnv: V2ResolvedPythonEnv | undefined;
-  if (preparedDataSpecs.length > 0 && options.pythonCommand === undefined && options.resolvePythonEnv !== undefined) {
-    resolvedEnv = await options.resolvePythonEnv(options.signal);
-  }
-  const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
+  const resolvedEnvByKey = new Map<string, V2ResolvedPythonEnv>();
+  const failedEnvErrorsByKey = new Map<string, string>();
+  const resolveEnvForCheck = async (envSpec?: CheckEnvironmentSpec): Promise<V2ResolvedPythonEnv | undefined> => {
+    if (options.pythonCommand !== undefined || options.resolvePythonEnv === undefined) {
+      return undefined;
+    }
+    const usesExtra = hasExtraEnvPackages(envSpec);
+    const key = usesExtra
+      ? JSON.stringify({
+          pip: [...(envSpec?.pipPackages ?? [])].sort(),
+          conda: [...(envSpec?.condaPackages ?? [])].sort(),
+        })
+      : "base";
+    const cached = resolvedEnvByKey.get(key);
+    if (cached !== undefined) return cached;
+    if (usesExtra) {
+      const cachedFailure = failedEnvErrorsByKey.get(key);
+      if (cachedFailure !== undefined) {
+        throw new Error(cachedFailure);
+      }
+    }
+    try {
+      const resolved = usesExtra
+        ? await options.resolvePythonEnv(options.signal, envSpec)
+        : await options.resolvePythonEnv(options.signal);
+      resolvedEnvByKey.set(key, resolved);
+      return resolved;
+    } catch (envErr) {
+      if (usesExtra && !(envErr instanceof CheckAbortedError) && !options.signal?.aborted) {
+        failedEnvErrorsByKey.set(key, envErr instanceof Error ? envErr.message : String(envErr));
+      }
+      throw envErr;
+    }
+  };
   const effectiveTimeoutMs = options.timeoutMs ?? DEFAULT_AGENT_CHECK_TIMEOUT_MS;
 
   const addedCheckIds: string[] = [];
@@ -5345,7 +5435,7 @@ export async function ingestAgentProposal(
       });
       continue;
     }
-    if (options.sharedCheckBudget !== undefined && !options.sharedCheckBudget.tryReserve()) {
+    if (options.sharedCheckBudget !== undefined && options.sharedCheckBudget.getRemaining() === 0) {
       unexecutedDataCheckIds.add(item.spec.id);
       rejectedItems.push({
         itemRef: `check:${item.spec.id}`,
@@ -5360,6 +5450,45 @@ export async function ingestAgentProposal(
       });
     }
 
+    let checkEnv: V2ResolvedPythonEnv | undefined;
+    try {
+      checkEnv = await resolveEnvForCheck(item.spec.environment);
+    } catch (envErr) {
+      if (envErr instanceof CheckAbortedError || options.signal?.aborted) {
+        throw new CheckAbortedError(
+          envErr instanceof Error ? envErr.message : "Environment setup aborted",
+          { executedCheckCount, addedCheckIds: [...addedCheckIds] },
+        );
+      }
+      if (!hasExtraEnvPackages(item.spec.environment)) {
+        // Base scientific environment failure must fail loudly (never silently fall back).
+        throw envErr;
+      }
+      // On-demand extra package installation failure isolates to this check so sibling checks survive.
+      failedCheckIds.add(item.spec.id);
+      unexecutedDataCheckIds.add(item.spec.id);
+      rejectedItems.push({
+        itemRef: `check:${item.spec.id}`,
+        error: `Failed to install requested check environment: ${envErr instanceof Error ? envErr.message : String(envErr)}`,
+      });
+      continue;
+    }
+    if (options.signal?.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+      throw new CheckAbortedError("Agent proposal ingestion aborted before next data check", {
+        executedCheckCount,
+        addedCheckIds: [...addedCheckIds],
+      });
+    }
+    if (options.sharedCheckBudget !== undefined && !options.sharedCheckBudget.tryReserve()) {
+      unexecutedDataCheckIds.add(item.spec.id);
+      rejectedItems.push({
+        itemRef: `check:${item.spec.id}`,
+        error: `Data check "${item.spec.id}" did not execute because the shared run check execution budget was reached`,
+      });
+      continue;
+    }
+    const effectivePythonCommand = options.pythonCommand ?? checkEnv?.pythonPath;
+
     const execOptions: RunSandboxedDataCheckOptions = {
       ...(effectivePythonCommand !== undefined ? { pythonCommand: effectivePythonCommand } : {}),
       timeoutMs: effectiveTimeoutMs,
@@ -5372,8 +5501,11 @@ export async function ingestAgentProposal(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
       ...(options.requireFigure !== undefined ? { requireFigure: options.requireFigure } : {}),
-      ...(resolvedEnv?.envLockHash !== undefined ? { envLockHash: resolvedEnv.envLockHash } : {}),
-      ...(resolvedEnv?.mplCacheDir !== undefined ? { mplCacheDir: resolvedEnv.mplCacheDir } : {}),
+      ...(checkEnv?.envLockHash !== undefined ? { envLockHash: checkEnv.envLockHash } : {}),
+      ...(checkEnv?.mplCacheDir !== undefined ? { mplCacheDir: checkEnv.mplCacheDir } : {}),
+      ...(checkEnv?.resolvedPackages !== undefined ? { resolvedPackages: checkEnv.resolvedPackages } : {}),
+      ...(checkEnv?.resolvedLockPath !== undefined ? { resolvedLockPath: checkEnv.resolvedLockPath } : {}),
+      ...(checkEnv?.condaEnvPath !== undefined ? { condaEnvPath: checkEnv.condaEnvPath } : {}),
     };
 
     let execResult;
@@ -5432,21 +5564,62 @@ export async function ingestAgentProposal(
       }
       const nextProject = appendAgentCheck(latestProject, finalCheckToCommit, linksToAttach, now);
       const committedCheck = nextProject.checks[item.spec.id]!;
-      const checkDirFull = await resolveSafeProjectPath(projectDir, `${CHECKS_DIR}/${item.spec.id}`, `checkDir(${item.spec.id})`);
-      const outFull = await resolveSafeProjectPath(
-        projectDir,
+      // Reject symlinked `checks/` ancestors and pre-existing `checks/<id>` entries (including symlinks
+      // or leftover directories missing check.json) BEFORE writing anything, and exclusively create
+      // `checks/<id>` so failure cleanup can only ever remove a directory created by this operation.
+      const projectReal = await realpath(projectDir);
+      const checksDirFull = path.resolve(projectReal, CHECKS_DIR);
+      const checksDirStat = await lstat(checksDirFull).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+        throw err;
+      });
+      if (checksDirStat === undefined) {
+        await mkdir(checksDirFull);
+      } else if (checksDirStat.isSymbolicLink() || !checksDirStat.isDirectory()) {
+        throw new Error(`Cannot publish check "${item.spec.id}": "${CHECKS_DIR}" must be a regular directory`);
+      }
+      const checkDirFull = path.resolve(checksDirFull, item.spec.id);
+      if (path.dirname(checkDirFull) !== checksDirFull) {
+        throw new Error(`Cannot publish check "${item.spec.id}": check directory escapes "${CHECKS_DIR}"`);
+      }
+      const existingCheckDir = await lstat(checkDirFull).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+        throw err;
+      });
+      if (existingCheckDir !== undefined) {
+        throw new Error(
+          `Cannot publish check "${item.spec.id}": destination "${CHECKS_DIR}/${item.spec.id}" already exists on disk`,
+        );
+      }
+      const safeOutRel = assertSafeRelativePath(
         committedCheck.outDir ?? `${CHECKS_DIR}/${item.spec.id}/out`,
         `outDir(${item.spec.id})`,
       );
+      if (safeOutRel !== `${CHECKS_DIR}/${item.spec.id}/out`) {
+        throw new Error(`Cannot publish check "${item.spec.id}": unexpected outDir "${safeOutRel}"`);
+      }
+      const outFull = path.resolve(checkDirFull, "out");
       let createdCheckDir = false;
       let writeProjectStarted = false;
       try {
+        await mkdir(checkDirFull);
+        createdCheckDir = true;
         await writeCheckFiles(projectDir, committedCheck, {
           script: execResult.scriptText,
           params: item.params,
         });
-        createdCheckDir = true;
         await publishStagedOutputDir(outFull, execResult.outputFiles);
+        if (execResult.envFiles !== undefined && execResult.envFiles.length > 0) {
+          for (const envFile of execResult.envFiles) {
+            const safeEnvRel = assertSafeRelativePath(envFile.relPath, `check(${item.spec.id}).envFile`);
+            await writeProjectFileNoSymlinkAtomic(
+              projectDir,
+              `${CHECKS_DIR}/${item.spec.id}/${safeEnvRel}`,
+              envFile.bytes,
+              `check(${item.spec.id}).envFile`,
+            );
+          }
+        }
         writeProjectStarted = true;
         await writeProject(projectDir, nextProject);
       } catch (err) {
@@ -5854,7 +6027,7 @@ export async function runDeterministicBreakIt(
   const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
   const execOptions: RunSandboxedDataCheckOptions = {
     ...(effectivePythonCommand !== undefined ? { pythonCommand: effectivePythonCommand } : {}),
-    timeoutMs: options.timeoutMs ?? DEFAULT_DETERMINISTIC_BREAK_IT_TIMEOUT_MS,
+    timeoutMs: options.timeoutMs ?? DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS,
     ...(options.sandboxMode !== undefined ? { sandboxMode: options.sandboxMode } : {}),
     ...(options.pythonsFolder !== undefined ? { pythonsFolder: options.pythonsFolder } : {}),
     ...(options.uvPath !== undefined ? { uvPath: options.uvPath } : {}),
@@ -6427,11 +6600,17 @@ export class V2AgentRunner extends EventEmitter {
       }),
     ]);
     const { program, choice } = this.resolveProgramChoice(options.choice);
-    const taskPrompt = createDirectionPrompt(project, sources, csvProfiles, pdfPreviews);
+    const taskPrompt = createDirectionPrompt(
+      project,
+      sources,
+      csvProfiles,
+      pdfPreviews,
+      describeV2PythonRuntime(),
+    );
 
     const runId = generateValidId("direction");
     const stagingRelDir = `${WORK_RUNS_REL_DIR}/${runId}`;
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -7008,7 +7187,7 @@ export class V2AgentRunner extends EventEmitter {
     const sourcesSummaryText = sources.length > 0 ? `Source summaries (JSON):\n${JSON.stringify(sources, null, 2)}` : undefined;
 
     const runId = generateValidId("orchestrate");
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -7071,6 +7250,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
           ? { reusableChecks: qCtx.reusableChecks }
           : {}),
+        runtimeDescription: describeV2PythonRuntime(),
       });
       const plannerInstruction = buildOrchestratorPlanProtocolInstructions(plannerWs.stagingRelDir, planPrompt);
       const plannerRequest: RunRequest = {
@@ -7867,6 +8047,7 @@ export class V2AgentRunner extends EventEmitter {
       csvProfiles,
       guidance,
       rejectedNotes,
+      isFollowUp: true,
       ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
       ...(qCtx.otherQuestions.length > 0 && !restrictExistingClaimsToActiveQuestion
         ? { otherQuestions: qCtx.otherQuestions }
@@ -8716,7 +8897,7 @@ export class V2AgentRunner extends EventEmitter {
     const questionAtLaunch = qCtx.activeQuestionText;
 
     const runId = generateValidId("orchestrate");
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -8813,6 +8994,7 @@ export class V2AgentRunner extends EventEmitter {
           ...(targetClaim !== undefined ? { targetClaim } : {}),
           ...(options.isHypothesis === true ? { isHypothesis: true } : {}),
           ...(isPlanOnly ? { planOnly: true } : {}),
+          runtimeDescription: describeV2PythonRuntime(),
         });
         const plannerInstruction = buildOrchestratorPlanProtocolInstructions(
           plannerWs.stagingRelDir,
@@ -8910,6 +9092,7 @@ export class V2AgentRunner extends EventEmitter {
         csvProfiles,
         guidance,
         rejectedNotes,
+        isFollowUp: true,
         ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
         ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
         ...(qCtx.otherQuestions.length > 0 && qCtx.reusableChecks.length > 0
@@ -9290,6 +9473,7 @@ export class V2AgentRunner extends EventEmitter {
                 csvProfiles,
                 guidance,
                 rejectedNotes,
+                isFollowUp: true,
                 ...(qCtx.activeQuestion !== undefined ? { activeQuestion: qCtx.activeQuestion } : {}),
                 ...(qCtx.otherQuestions.length > 0 ? { otherQuestions: qCtx.otherQuestions } : {}),
                 ...(qCtx.otherQuestions.length > 0 && qCtx.existingFindings.length > 0
@@ -9692,7 +9876,7 @@ export class V2AgentRunner extends EventEmitter {
     const workstreamSpecs = workItems.map((item) => item.ws);
 
     const runId = generateValidId("orchestrate");
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -10129,7 +10313,7 @@ export class V2AgentRunner extends EventEmitter {
     // Parallel Read new sources: fan out 1 worker per new file (up to MAX_CONCURRENT_WORKERS = 8),
     // followed by 1 lightweight synthesis refresh.
     const runId = generateValidId("orchestrate");
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -10718,7 +10902,7 @@ export class V2AgentRunner extends EventEmitter {
 
     // Parallel Stress-Test Orchestrator (cross-provider first, active-provider fallback on auth/quota).
     const runId = generateValidId("break-it");
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -11589,7 +11773,7 @@ export class V2AgentRunner extends EventEmitter {
 
     const tempDirsToClean: string[] = [];
     const makeScratchDir = async (prefix: string): Promise<string> => {
-      const scratchParent = this.scratchRootFolder ?? tmpdir();
+      const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
       if (this.scratchRootFolder !== undefined) {
         await mkdir(scratchParent, { recursive: true });
       }
@@ -12767,7 +12951,7 @@ export class V2AgentRunner extends EventEmitter {
     );
     const { choice } = this.resolveProgramChoice(options.choice);
 
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }
@@ -13195,7 +13379,7 @@ export class V2AgentRunner extends EventEmitter {
     // Create a disposable workspace OUTSIDE projectDir so the agent has zero write access to canonical project files,
     // and inside scratchRootFolder (e.g. appDataFolder/v2-agent-workspaces, outside os.tmpdir()) when configured so
     // Antigravity's temp-folder write deny rule does not reject the staging folder.
-    const scratchParent = this.scratchRootFolder ?? tmpdir();
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
     if (this.scratchRootFolder !== undefined) {
       await mkdir(scratchParent, { recursive: true });
     }

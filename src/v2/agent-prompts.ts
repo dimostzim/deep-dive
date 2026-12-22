@@ -369,6 +369,13 @@ export interface PromptContextOptions {
   otherQuestions?: readonly PromptQuestionSummary[];
   existingFindings?: readonly PromptExistingFindingSummary[];
   reusableChecks?: readonly PromptReusableCheckSummary[];
+  runtimeDescription?: string;
+  isFollowUp?: boolean;
+}
+
+function formatRuntimeNote(runtimeDescription?: string): string | null {
+  const trimmed = runtimeDescription?.trim();
+  return trimmed && trimmed.length > 0 ? `Available scientific runtime: ${trimmed}` : null;
 }
 
 /**
@@ -518,10 +525,12 @@ export function createDirectionPrompt(
   sources: readonly V2SourceInfo[],
   csvProfiles: readonly CsvProfile[],
   pdfPreviews: readonly PdfPreviewSummary[] = [],
+  runtimeDescription?: string,
 ): string {
   const trimmedQuestion = project.question.trim();
   const isBlankQuestion = trimmedQuestion.length === 0;
   const guidance = project.guidance ?? [];
+  const runtimeNote = formatRuntimeNote(runtimeDescription);
 
   const payload: Record<string, unknown> = {
     question: trimmedQuestion,
@@ -560,7 +569,7 @@ export function createDirectionPrompt(
         "2. Do NOT add question 2 or question 3 while the main research question is still unset—once the scientist picks an overarching direction, Deep Dive will optionally ask any needed follow-up focus questions tailored to it.",
       ]
     : [
-        '1. Return 0 to 2 questions (default `[]`). Every question MUST have `"effect": "focus"` resolving a genuine, mutually exclusive scientific judgment call that Deep Dive cannot simply test all options for (e.g., two incompatible target definitions, whether a known contaminated batch should be excluded, or a real goal tradeoff such as fast interpretable biological insight vs heavier deep-learning benchmark).',
+        '1. Return 0 to 2 questions (default `[]`). Every question MUST have `"effect": "focus"` resolving a genuine, mutually exclusive scientific judgment call that Deep Dive cannot simply test all options for (e.g., two incompatible target definitions or whether a known contaminated batch should be excluded).',
         '2. NEVER ask a false choice where all options can be tested together in the same run (for example, NEVER ask "feature A only vs feature B only vs both", "baseline A vs baseline B vs both", or "one subgroup vs all subgroups")—Deep Dive runs ablations and subgroup breakdowns automatically. When no genuine mutually exclusive ambiguity exists, return `"directionQuestions": []` so investigation starts immediately without extra prompts.',
         '3. NEVER use `"effect": "sets-question"` and NEVER rewrite or replace the scientist\'s typed question.',
       ];
@@ -575,6 +584,7 @@ export function createDirectionPrompt(
     "",
     "Project input (JSON):",
     JSON.stringify(payload, null, 2),
+    ...(runtimeNote !== null ? ["", runtimeNote] : []),
     "",
     "Tasks:",
     "1. Set `overviewSummary` in `proposal.json` to a structured, high-level plain-English overview for a scientist: write ONE crisp lead sentence followed by 2–4 short plain-English bullet lines separated by newlines (for example, `- Data: ...`, `- Papers: ...`, `- Possible angles: ...`). Keep it strictly high-level and easy to scan: ZERO exact row/sample/parameter counts, ZERO parenthetical metric dumps, and ZERO raw column names, snake_case identifiers, or file paths.",
@@ -582,6 +592,7 @@ export function createDirectionPrompt(
     "",
     "Question rules:",
     ...questionRules,
+    "- NEVER ask about model complexity, compute budget, number of folds, or Python packages: the first pass always starts fast and interpretable, and heavier models (such as CNNs, neural benchmarks, or specialized external tools) are proposed afterwards as follow-up Hypotheses. An architecture or method in an attached paper is context, not a mandate to train it on Step 1.",
     "- Anti-filler: ask ONLY if the answer changes which analyses or comparisons run. Never ask something the CSV/TSV column profile already answers.",
     "- Plain scientific English: write every `prompt` and option `label` without raw column names, snake_case identifiers, or filenames (for example, say 'excluding read support' or 'by transcript region' rather than raw column headers).",
     "- Keep each `prompt` at most 120 characters.",
@@ -1405,10 +1416,12 @@ export function createOrchestratorPlanPrompt(
     otherQuestions?: readonly PromptQuestionSummary[];
     existingFindings?: readonly PromptExistingFindingSummary[];
     reusableChecks?: readonly PromptReusableCheckSummary[];
+    runtimeDescription?: string;
   } = {},
 ): string {
   const hasDataSources = csvProfiles.length > 0 || sources.some((s) => s.kind !== "pdf");
   const activeQuestionText = (options.activeQuestion?.text ?? project.question).trim();
+  const runtimeNote = formatRuntimeNote(options.runtimeDescription);
   const payload: Record<string, unknown> = {
     question: activeQuestionText,
     ...(options.activeQuestion !== undefined ? { activeQuestionId: options.activeQuestion.id } : {}),
@@ -1456,6 +1469,7 @@ export function createOrchestratorPlanPrompt(
     "",
     "Project input (JSON):",
     JSON.stringify(payload, null, 2),
+    ...(runtimeNote !== null ? ["", runtimeNote] : []),
     "",
     "Task:",
     "Split this investigation into as many genuinely distinct, non-overlapping parallel worker tasks in `proposal.json` under `workstreams` as the sources and question warrant so parallel workers can run simultaneously and land findings progressively.",
@@ -1482,7 +1496,7 @@ export function createOrchestratorPlanPrompt(
     "- At least ONE workstream MUST have `estimatedSpeed: \"fast\"` (for example, a quick dataset/split/balance audit or fast baseline check) so verified findings appear on screen quickly while deeper workers finish.",
     ...(hasDataSources
       ? [
-          "- Keep each data workstream tight and fast on CPU (1–2 focused checks per worker, avoiding heavy multi-minute deep-learning training loops on the first wave; prefer fast baselines, ablations, stratified checks, or lightweight models).",
+          "- Keep each first-wave data workstream fast and interpretable on CPU (1–2 focused checks per worker, target <45 s, `n_jobs=1`): focus on data audits, confounders, leakage checks, stratified ablations, and fast interpretable baselines using the base scientific stack (`numpy`, `pandas`, `scipy`, `matplotlib`, `scikit-learn`, `statsmodels`, `biopython`). Do NOT schedule deep-learning or neural-network training loops on the first wave—leave heavier models or specialized external tools for follow-up Hypotheses.",
           "- If the project includes both papers and data files, assign papers/literature baselines to a dedicated `papers` workstream so it runs in parallel with `data` workers.",
         ]
       : [
@@ -1521,6 +1535,7 @@ export function createWorkerTaskPrompt(
     workstream.kind === "papers" || (csvProfiles.length === 0 && !hasNonPdfSourceFiles(sourceFiles));
   const targetClaimId = context.targetClaimId;
   const explicitTargetRole: PlannedTestRole | undefined = context.targetTestRole ?? workstream.role;
+  const runtimeNote = formatRuntimeNote(context.runtimeDescription);
 
   const activeQuestionText = (context.activeQuestion?.text ?? project.question).trim();
   const payload: Record<string, unknown> = {
@@ -1596,6 +1611,7 @@ export function createWorkerTaskPrompt(
     "",
     "Worker input (JSON):",
     JSON.stringify(payload, null, 2),
+    ...(runtimeNote !== null ? ["", runtimeNote] : []),
     "",
     "Tasks:",
     ...(isPapersOnlyWorker
@@ -1618,7 +1634,9 @@ export function createWorkerTaskPrompt(
               ? `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "${explicitTargetRole}"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`
               : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role\` to the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates (reserve \`role: "context"\` strictly for auxiliary background excerpts).`
             : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "primary"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`,
-          "2. RUNTIME BUDGET & CLEAN PLOTS: Keep each Python script fast and lean—it MUST finish in under 45 seconds on CPU. Do NOT train slow multi-minute neural networks or run huge grid searches on this first pass; use fast vectorized baselines, concise cross-validation/holdout runs, or lightweight models that complete reliably and emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips.",
+          targetClaimId !== undefined || context.isFollowUp === true
+            ? "2. RUNTIME BUDGET & CLEAN PLOTS: Use fast interpretable checks (`n_jobs=1`, <45 s) when sufficient, OR when this targeted or follow-up test requires a deeper model or specialized library, deeper follow-up models and external tools are explicitly allowed within the 300 s hard timeout—for example, a PyTorch CNN using `mps`/`cuda`/`cpu` device fallback via `environment: { pipPackages: [\"torch\"], verifyTolerance: 0.02 }`, or alignment/specialized bioinformatics tools via `environment: { condaPackages: [\"bioconda::...\"] }`. Emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips."
+            : "2. RUNTIME BUDGET & CLEAN PLOTS: Keep each first-pass Python script fast and interpretable—target under 45 seconds on CPU with `n_jobs=1`. Focus on data audits, confounders, leakage checks, stratified ablations, and fast interpretable baselines using the base scientific stack (`numpy`, `pandas`, `scipy`, `matplotlib`, `scikit-learn`, `statsmodels`, `biopython`); do NOT train neural networks, CNNs, or run huge grid searches on the first pass. Emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips.",
           ...(targetClaimId !== undefined
             ? [
                 explicitTargetRole !== undefined
@@ -1741,6 +1759,7 @@ export function createWaveSynthesisPrompt(
     "2. Set `hypotheses` to 2 to 4 **overarching scientific or mechanistic hypotheses** to investigate next (NOT tiny routine metric tweaks or narrow parameter nudges). Each item: `{ \"text\": \"1 plain overarching scientific sentence\", \"explainsClaimId\"?: \"<id from liveFindings>\", \"relatedClaimIds\"?: [\"<ids from liveFindings>\"], \"competingGroupId\"?: \"short-slug\", \"needsData\"?: \"exact missing measurement if files cannot test it\", \"plannedTests\"?: [{ \"text\": \"Concrete test step\", \"role\": \"primary\" | \"control\" | \"break-it\" }] }`.",
     "   - Set `explainsClaimId` ONLY when proposing a causal rival explanation of one specific finding. Use `relatedClaimIds` (0, 1, or multiple finding IDs from `liveFindings`) for overarching hypotheses connected to findings (or omit both if the hypothesis spans the overall question).",
     "   - Whenever a hypothesis can be tested on the current files (`needsData` omitted), attach as many concrete `plannedTests` as genuinely needed: use `role: \"primary\"` for the main test and `role: \"break-it\"` or `role: \"control\"` for subgroup, ablation, sensitivity, or negative-control angles (so subgroup fragility downgrades a Finding to Fragile rather than falsely marking it Rejected).",
+    "   - When initial fast baselines leave a clear methodological gap, you may propose AT MOST ONE heavier/deeper follow-up hypothesis (for example, testing whether a lightweight PyTorch neural model matching an attached paper's architecture, or a specialized sequence/alignment test, captures nonlinear signal missed by fast baselines) with a concrete `plannedTests` step that runs ONLY when the scientist chooses to test it (never a routine metric or hyperparameter tweak).",
     "   - Include `needsData` ONLY when the current files genuinely lack the measurement needed (omit `plannedTests` when `needsData` is set).",
     "   - Write each `text` and `plannedTests[].text` in plain scientific English with NO `{{...}}` placeholders, NO raw column names, and NO dense parenthetical stats.",
     "3. OPTIONAL `questionSuggestion`: emit `{ \"kind\": \"refine\" | \"new-question\", \"text\": \"...\", \"rationale\": \"1 concise sentence\" }` ONLY when genuinely warranted:",
@@ -1774,6 +1793,7 @@ export function createTaskOrchestratorPlanPrompt(
     context.targetClaim,
   );
   const isPlanOnly = context.planOnly === true;
+  const runtimeNote = formatRuntimeNote(context.runtimeDescription);
 
   return [
     isPlanOnly
@@ -1791,6 +1811,7 @@ export function createTaskOrchestratorPlanPrompt(
     "",
     "Project context (JSON):",
     JSON.stringify(contextPayload, null, 2),
+    ...(runtimeNote !== null ? ["", runtimeNote] : []),
     "",
     "Rules:",
     isPlanOnly
@@ -1805,7 +1826,9 @@ export function createTaskOrchestratorPlanPrompt(
       ? []
       : ['- Or return `{ "singleWorker": true }` if this is a single self-contained check that does not benefit from splitting.']),
     ...(hasDataSources
-      ? ["- Keep each data workstream lean (< 45s on CPU) with clear, non-overlapping scope."]
+      ? [
+          "- Keep each data workstream focused with clear, non-overlapping scope. Use fast interpretable checks (<45 s on CPU, `n_jobs=1`) when sufficient; when the request or hypothesis calls for a deeper model or specialized library, deeper follow-up workstreams (e.g., a PyTorch CNN with `mps`/`cuda`/`cpu` fallback via `environment: { pipPackages: [\"torch\"], verifyTolerance: 0.02 }`, or specialized bioinformatics/alignment tools via `environment: { condaPackages: [\"bioconda::...\"] }`) are explicitly allowed within the 300 s hard timeout.",
+        ]
       : ['- Because there are no local data files, every workstream MUST have `kind: "papers"`.']),
     "- Write every `title` (max 80 chars) and `goal` (max 320 chars) in plain scientific English without raw snake_case dumps or `{{...}}` placeholders.",
     "- Leave `checks` and `changes` omitted or empty (`[]`).",

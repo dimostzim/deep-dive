@@ -1976,6 +1976,41 @@ export function EvidenceDrawer({
                             <dt>Python</dt>
                             <dd>{check.lastRun.pythonVersion}</dd>
                           </div>
+                          {check.lastRun.device !== undefined && (
+                            <div className="v2-kv-row">
+                              <dt>Device</dt>
+                              <dd><code>{check.lastRun.device}</code></dd>
+                            </div>
+                          )}
+                          {((check.environment?.pipPackages?.length ?? 0) > 0 ||
+                            (check.environment?.condaPackages?.length ?? 0) > 0) && (
+                            <div className="v2-kv-row">
+                              <dt>Environment</dt>
+                              <dd>
+                                <code>
+                                  {[
+                                    ...(check.environment?.condaPackages ?? []).map((pkg) => `conda:${pkg}`),
+                                    ...(check.environment?.pipPackages ?? []),
+                                  ].join(", ")}
+                                </code>
+                              </dd>
+                            </div>
+                          )}
+                          {(check.lastRun.resolvedPackages?.length ?? 0) > 0 && (
+                            <div className="v2-kv-row">
+                              <dt>Packages</dt>
+                              <dd>
+                                {check.lastRun.resolvedPackages!.length <= 6 ? (
+                                  <code>{check.lastRun.resolvedPackages!.join(", ")}</code>
+                                ) : (
+                                  <details>
+                                    <summary>{check.lastRun.resolvedPackages!.length} installed packages</summary>
+                                    <code>{check.lastRun.resolvedPackages!.join(", ")}</code>
+                                  </details>
+                                )}
+                              </dd>
+                            </div>
+                          )}
                           <div className="v2-kv-row">
                             <dt>Duration</dt>
                             <dd>{check.lastRun.durationMs} ms</dd>

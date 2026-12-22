@@ -5249,3 +5249,193 @@ out_dir.mkdir(parents=True, exist_ok=True)
     }
   });
 });
+
+test("Round 3 Council (Astra M1 & Fable M3): tampered lockfile rejects 409 before resolvePythonEnv and preserves Undo on 409/install failure", async () => {
+  const { createServer } = await import("node:http");
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+  const { RESOLVED_REQUIREMENTS_LOCK_FILE } = await import("../../src/v2/check-runner.ts");
+  const { getLatestUndoableSnapshot } = await import("../../src/v2/snapshot.ts");
+  const { createProjectFolder, sha256File } = await import("../../src/v2/store.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r3-m1-"));
+  const boardsDir = path.join(root, "boards");
+  const pythonsDir = path.join(root, "pythons");
+  const pkgCacheDir = path.join(root, "pkg-cache");
+  await Promise.all([mkdir(boardsDir), mkdir(pythonsDir), mkdir(pkgCacheDir)]);
+
+  let resolveCalls = 0;
+  let resolveMode: "ok" | "conda-drift" | "throw-error" = "ok";
+
+  const router = createV2ServerRouter({
+    boardsFolder: boardsDir,
+    agentPrograms: [],
+    packageCacheFolder: pkgCacheDir,
+    pythonsFolder: pythonsDir,
+    uvPath: "uv",
+    sandboxMode: "workspace-only",
+    resolvePythonEnv: async (_signal, _envSpec) => {
+      resolveCalls += 1;
+      if (resolveMode === "throw-error") {
+        throw new Error("Simulated installer network failure");
+      }
+      if (resolveMode === "conda-drift") {
+        return {
+          pythonPath: "python3",
+          envLockHash: "driftedhash99999",
+          resolvedPackages: ["samtools==1.21"],
+        };
+      }
+      return {
+        pythonPath: "python3",
+        envLockHash: "origenvhash12345",
+        resolvedPackages: ["biopython==1.85"],
+      };
+    },
+    openSourcePage: async () => {},
+  });
+
+  const httpServer = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled && !res.headersSent) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  const address = httpServer.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    const projectId = "proj-r3-m1";
+    const projectDir = path.join(boardsDir, projectId);
+    await mkdir(path.join(projectDir, "sources"), { recursive: true });
+    const csvPath = path.join(projectDir, "sources", "assay.csv");
+    await writeFile(csvPath, ASSAY_CSV, "utf8");
+    const csvHash = await sha256File(csvPath);
+    const now = new Date().toISOString();
+
+    const lockText = "biopython==1.85\n";
+    const lockHash = createHash("sha256").update(lockText, "utf8").digest("hex");
+    const condaText = "name: custom\ndependencies:\n  - samtools=1.20\n";
+    const condaHash = createHash("sha256").update(condaText, "utf8").digest("hex");
+
+    const script = [
+      "import argparse, json",
+      "from pathlib import Path",
+      "p = argparse.ArgumentParser()",
+      "p.add_argument('--params', required=True)",
+      "p.add_argument('--out', required=True)",
+      "a = p.parse_args()",
+      "out = Path(a.out)",
+      "out.mkdir(parents=True, exist_ok=True)",
+      "(out / 'result.json').write_text(json.dumps({'verdict':'supports','summary':'ok','metrics':{'v':1}}), encoding='utf-8')",
+      "",
+    ].join("\n");
+
+    const pipCheck: Check = {
+      id: "chk-pip-m1",
+      kind: "data",
+      title: "Custom pip check",
+      role: "primary",
+      verdict: "supports",
+      summary: "ok",
+      dataUnit: { unitIds: [], inputHashes: [csvHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["assay.csv"],
+      scriptPath: "checks/chk-pip-m1/script.py",
+      paramsPath: "checks/chk-pip-m1/params.json",
+      outDir: "checks/chk-pip-m1/out",
+      environment: { pipPackages: ["biopython==1.85"] },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: createHash("sha256").update(script, "utf8").digest("hex"),
+        paramsHash: createHash("sha256").update('{"alpha":0.05}\n', "utf8").digest("hex"),
+        inputHashes: { "assay.csv": csvHash },
+        resultHash: "abc",
+        envLockHash: "origenvhash12345",
+        resolvedLockHash: lockHash,
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    const condaCheck: Check = {
+      ...pipCheck,
+      id: "chk-conda-m3",
+      title: "Custom conda check",
+      scriptPath: "checks/chk-conda-m3/script.py",
+      paramsPath: "checks/chk-conda-m3/params.json",
+      outDir: "checks/chk-conda-m3/out",
+      environment: { condaPackages: ["bioconda::samtools"] },
+      lastRun: {
+        ...pipCheck.lastRun!,
+        condaEnvHash: condaHash,
+      },
+    };
+
+    await createProjectFolder(projectDir, {
+      id: projectId,
+      title: "Astra M1 Test",
+      question: "Does lockfile mismatch reject before install and preserve Undo?",
+      claims: [],
+      checks: {
+        "chk-pip-m1": pipCheck,
+        "chk-conda-m3": condaCheck,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeCheckFiles(projectDir, pipCheck, { script, params: { alpha: 0.05 } });
+    await writeCheckFiles(projectDir, condaCheck, { script, params: { alpha: 0.05 } });
+    const lockPath = path.join(projectDir, "checks/chk-pip-m1", RESOLVED_REQUIREMENTS_LOCK_FILE);
+    await writeFile(lockPath, "biopython==9.9.9\n", "utf8"); // tampered!
+
+    const snap = await createRunSnapshot(projectDir, "run-before-m1-reject");
+    await finalizeRunSnapshot(projectDir, snap.snapshotId);
+    assert.ok(await getLatestUndoableSnapshot(projectDir), "Undo snapshot must exist before rerun attempt");
+
+    const patchParams = async (checkId: string) => {
+      const resp = await fetch(`${baseUrl}/api/v2/projects/${projectId}/checks/${checkId}/params`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paramsPatch: { alpha: 0.01 } }),
+      });
+      return { status: resp.status, body: (await resp.json()) as { error?: string } };
+    };
+
+    // 1. Tampered lockfile -> 409 BEFORE resolvePythonEnv is called, Undo preserved!
+    const tamperedResp = await patchParams("chk-pip-m1");
+    assert.equal(tamperedResp.status, 409, `Expected 409 for tampered lockfile, got ${tamperedResp.status}`);
+    assert.match(tamperedResp.body.error ?? "", /SHA-256.*does not match/i);
+    assert.equal(resolveCalls, 0, "resolvePythonEnv must NOT be invoked when lockfile SHA-256 fails");
+    assert.ok(await getLatestUndoableSnapshot(projectDir), "Undo must remain available after 409 tampered-lockfile rejection");
+
+    // 2. Conda env drift -> 409 with actionable re-run/re-propose guidance, Undo preserved!
+    resolveMode = "conda-drift";
+    const condaDriftResp = await patchParams("chk-conda-m3");
+    assert.equal(condaDriftResp.status, 409);
+    assert.equal(resolveCalls, 1);
+    assert.match(condaDriftResp.body.error ?? "", /conda environment.*drifted.*re-run or re-propose/i);
+    assert.ok(await getLatestUndoableSnapshot(projectDir), "Undo must remain available after 409 conda drift rejection");
+
+    // 3. Installer failure during resolvePythonEnv -> non-200 error, Undo STILL preserved!
+    await writeFile(lockPath, lockText, "utf8"); // restore valid lockfile
+    resolveMode = "throw-error";
+    const installFailResp = await patchParams("chk-pip-m1");
+    assert.notEqual(installFailResp.status, 200);
+    assert.equal(resolveCalls, 2);
+    assert.ok(await getLatestUndoableSnapshot(projectDir), "Undo must remain available when resolvePythonEnv fails");
+  } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

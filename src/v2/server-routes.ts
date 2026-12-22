@@ -69,6 +69,7 @@ import {
   readPersistedBriefing,
   writePersistedBriefing,
 } from "./briefing.ts";
+import { RESOLVED_REQUIREMENTS_LOCK_FILE } from "./check-runner.ts";
 import { parseCsvRecords, profileCsvFile, type CsvProfile } from "./csv-profile.ts";
 import { isHypothesisClaim, renderDraftMarkdown, resolveTextWithLiveValues } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
@@ -117,6 +118,7 @@ import {
   readCheckParams,
   readOnDiskCheckHashes,
   readProject,
+  resolveSafeProjectFileNoSymlink,
   resolveSafeProjectPath,
   sanitizePlannedTests,
   sha256File,
@@ -3142,19 +3144,78 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
       assertAndReserveOutermostRun(projectId, rerunToken);
       let rerun: Awaited<ReturnType<typeof updateCheckParamsAndRerunSandboxed>>;
       try {
-        // Reserve activeOutermostRunByProject and invalidate Undo BEFORE mutating params.json
-        // or running Python so Undo cannot race with an in-flight parameter rerun.
+        const targetCheck = project.checks[checkId]!;
+        const targetCheckEnv = targetCheck.environment;
+        const hasExtraPip = (targetCheckEnv?.pipPackages?.length ?? 0) > 0;
+        const hasExtraConda = (targetCheckEnv?.condaPackages?.length ?? 0) > 0;
+        const hasExtraPackages = hasExtraPip || hasExtraConda;
+
+        let pinnedRequirementsPath: string | undefined;
+        if (hasExtraPip && !hasExtraConda) {
+          const lockRelPath = `checks/${checkId}/${RESOLVED_REQUIREMENTS_LOCK_FILE}`;
+          let resolvedLock: { fullPath: string; exists: boolean };
+          try {
+            resolvedLock = await resolveSafeProjectFileNoSymlink(
+              projectDir,
+              lockRelPath,
+              `check("${checkId}").${RESOLVED_REQUIREMENTS_LOCK_FILE}`,
+            );
+          } catch (err) {
+            throw new V2HttpError(
+              409,
+              `Cannot rerun check "${checkId}": ${RESOLVED_REQUIREMENTS_LOCK_FILE} is invalid or symlinked (${err instanceof Error ? err.message : String(err)}). Re-run or re-propose the analysis to regenerate a clean environment snapshot.`,
+            );
+          }
+          const recordedLockHash = targetCheck.lastRun?.resolvedLockHash;
+          if (recordedLockHash !== undefined) {
+            if (!resolvedLock.exists) {
+              throw new V2HttpError(
+                409,
+                `Cannot rerun check "${checkId}": required ${RESOLVED_REQUIREMENTS_LOCK_FILE} is missing (expected SHA-256 ${recordedLockHash}). Restore the lockfile or re-run the analysis to adopt updated package versions.`,
+              );
+            }
+            const actualLockHash = await sha256File(resolvedLock.fullPath);
+            if (actualLockHash !== recordedLockHash) {
+              throw new V2HttpError(
+                409,
+                `Cannot rerun check "${checkId}": ${RESOLVED_REQUIREMENTS_LOCK_FILE} SHA-256 (${actualLockHash}) does not match the check's recorded lockfile (${recordedLockHash}). Restore the original lockfile or re-run the analysis to adopt updated package versions.`,
+              );
+            }
+            pinnedRequirementsPath = resolvedLock.fullPath;
+          } else if (resolvedLock.exists && targetCheck.lastRun === undefined) {
+            pinnedRequirementsPath = resolvedLock.fullPath;
+          }
+        }
+
+        const resolvedEnv =
+          options.pythonCommand === undefined && options.resolvePythonEnv !== undefined
+            ? pinnedRequirementsPath !== undefined
+              ? await options.resolvePythonEnv(undefined, targetCheckEnv, { pinnedRequirementsPath })
+              : await options.resolvePythonEnv(undefined, targetCheckEnv)
+            : undefined;
+        if (
+          hasExtraPackages &&
+          targetCheck.lastRun?.envLockHash !== undefined &&
+          resolvedEnv?.envLockHash !== undefined &&
+          resolvedEnv.envLockHash !== targetCheck.lastRun.envLockHash
+        ) {
+          throw new V2HttpError(
+            409,
+            hasExtraConda
+              ? `Cannot rerun check "${checkId}": the cached conda environment's resolved package versions (${resolvedEnv.envLockHash}) drifted from the check's recorded environment (${targetCheck.lastRun.envLockHash}). Re-run or re-propose the analysis to adopt the updated package versions.`
+              : `Cannot rerun check "${checkId}": the rebuilt custom environment's resolved package versions (${resolvedEnv.envLockHash}) differ from the check's recorded environment (${targetCheck.lastRun.envLockHash}). Restore the original lockfile or re-run the analysis to adopt the updated package versions.`,
+          );
+        }
+        const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
+
+        // Invalidate Undo AFTER environment validation/resolution and the 409 drift check,
+        // right before mutating params.json or running Python, so rejected 409/502 reruns
+        // preserve Undo while activeOutermostRunByProject still prevents concurrent Undo races.
         await withProjectLock(projectDir, async () => {
           if (!deletingProjects.has(projectId)) {
             await invalidateUndoForScientistEdit(projectId, projectDir);
           }
         });
-
-        const resolvedEnv =
-          options.pythonCommand === undefined && options.resolvePythonEnv !== undefined
-            ? await options.resolvePythonEnv()
-            : undefined;
-        const effectivePythonCommand = options.pythonCommand ?? resolvedEnv?.pythonPath;
 
         rerun = await updateCheckParamsAndRerunSandboxed(projectDir, checkId, req.paramsPatch, {
           pythonsFolder: options.pythonsFolder,
@@ -3163,6 +3224,9 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
           ...(effectivePythonCommand !== undefined ? { pythonCommand: effectivePythonCommand } : {}),
           ...(resolvedEnv?.envLockHash !== undefined ? { envLockHash: resolvedEnv.envLockHash } : {}),
           ...(resolvedEnv?.mplCacheDir !== undefined ? { mplCacheDir: resolvedEnv.mplCacheDir } : {}),
+          ...(resolvedEnv?.resolvedPackages !== undefined ? { resolvedPackages: resolvedEnv.resolvedPackages } : {}),
+          ...(resolvedEnv?.resolvedLockPath !== undefined ? { resolvedLockPath: resolvedEnv.resolvedLockPath } : {}),
+          ...(resolvedEnv?.condaEnvPath !== undefined ? { condaEnvPath: resolvedEnv.condaEnvPath } : {}),
         });
       } finally {
         releaseOutermostRun(projectId, rerunToken);
@@ -5864,6 +5928,20 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
     }
     if (error instanceof Error) {
       const msg = error.message;
+      if (
+        error.name === "CheckTimeoutError" ||
+        /timed out after .* previous verified results were preserved/i.test(msg)
+      ) {
+        return { status: 504, message: msg };
+      }
+      if (
+        /^(?:Timed out trying to |SHA-256 mismatch .*micromamba)/i.test(msg) ||
+        /Failed to (?:create|install|download|verify|export|extract|freeze) .*(?:Python|micromamba|uv pip|uv venv|packages|environment)/i.test(
+          msg,
+        )
+      ) {
+        return { status: 502, message: msg };
+      }
       if (/not found/i.test(msg)) {
         return { status: 404, message: msg };
       }

@@ -80,6 +80,7 @@ import { InvalidUserCardRequest, MAX_USER_CARD_BODY_BYTES } from "./user-card.ts
 import { findSystemCommand } from "./platform.ts";
 import { ensureV2PythonEnv } from "../v2/python-env.ts";
 import { createV2ServerRouter } from "../v2/server-routes.ts";
+import type { CheckEnvironmentSpec } from "../v2/types.ts";
 
 export interface ServerOptions {
   boardsFolder: string;
@@ -267,7 +268,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     pythonsFolder: python.pythonsFolder,
     uvPath: resolvedV2UvPath,
     ...(pdfToolsFolder !== undefined ? { pdfToolsFolder } : {}),
-    resolvePythonEnv: async (signal) => {
+    resolvePythonEnv: async (
+      signal?: AbortSignal,
+      envSpec?: CheckEnvironmentSpec,
+      extraOpts?: { pinnedRequirementsPath?: string },
+    ) => {
       const effectiveSignal = signal ?? closingController.signal;
       const uvPath = await python.ensureUv(effectiveSignal);
       if (uvPath === undefined) {
@@ -278,7 +283,13 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         uvPath,
         pythonsFolder: python.pythonsFolder,
         packageCacheFolder: python.packageCacheFolder,
+        installerCacheFolder: path.join(python.pythonsFolder, ".installer-cache"),
+        boardsFolder: options.boardsFolder,
         basePythonPath,
+        ...(envSpec !== undefined ? { envSpec } : {}),
+        ...(extraOpts?.pinnedRequirementsPath !== undefined
+          ? { pinnedRequirementsPath: extraOpts.pinnedRequirementsPath }
+          : {}),
         signal: effectiveSignal,
       });
     },

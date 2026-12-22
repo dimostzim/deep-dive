@@ -4540,18 +4540,23 @@
   border-left: 2px solid var(--border-strong);
 }
 
+.v2-source-overview .v2-doc-kicker {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 .v2-source-overview-body {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-top: 4px;
+  gap: 7px;
+  margin-top: 6px;
 }
 
 .v2-source-overview-text {
   margin: 4px 0 0;
-  font-size: var(--text-ui);
-  line-height: 1.5;
-  color: var(--text-secondary);
+  font-size: var(--text-body);
+  line-height: 1.56;
+  color: var(--text);
 }
 
 .v2-source-overview-body > .v2-source-overview-text {
@@ -4563,14 +4568,15 @@
   padding-left: 17px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   list-style: disc;
 }
 
 .v2-source-overview-item {
-  font-size: var(--text-ui);
-  line-height: 1.48;
-  color: var(--text-secondary);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.54;
+  color: var(--text);
 }
 
 .v2-source-overview-label {

@@ -175,6 +175,15 @@ export interface CheckResultPayload {
   details?: Record<string, unknown>;
 }
 
+export interface CheckEnvironmentSpec {
+  /** Extra PyPI package specs installed on demand via host-side `uv` (no URLs, paths, or CLI flags). */
+  pipPackages?: string[];
+  /** Extra conda/bioconda package specs installed on demand via host-side `micromamba` (conda-forge + bioconda). */
+  condaPackages?: string[];
+  /** Optional numeric comparison tolerance for GPU/stochastic checks in export verification (0 < tol <= 0.1). */
+  verifyTolerance?: number;
+}
+
 export interface CheckRunRecord {
   command: string;
   args: string[];
@@ -186,6 +195,14 @@ export interface CheckRunRecord {
   resultHash: string;
   /** Optional hash of the locked Python environment used to execute this check. */
   envLockHash?: string;
+  /** Optional resolved extra package pins (e.g. from pip freeze / micromamba) used during execution. */
+  resolvedPackages?: string[];
+  /** Optional SHA-256 hash of checks/<id>/resolved-requirements.lock.txt snapshotted at execution time. */
+  resolvedLockHash?: string;
+  /** Optional SHA-256 hash of checks/<id>/conda-environment.yml snapshotted at execution time. */
+  condaEnvHash?: string;
+  /** Optional compute device recorded by the check or runtime (e.g. "cpu", "mps", "cuda"). */
+  device?: string;
   exitCode: number;
   durationMs: number;
   ranAt: string;
@@ -225,6 +242,8 @@ export interface Check {
   outDir?: string;
   /** Optional structured experimental design metadata enabling automated break-it checks. */
   design?: CheckDesign;
+  /** Optional extra Python/conda environment requirements and verification tolerance for data checks. */
+  environment?: CheckEnvironmentSpec;
   result?: CheckResultPayload;
   passage?: PassageEvidence;
   lastRun?: CheckRunRecord;

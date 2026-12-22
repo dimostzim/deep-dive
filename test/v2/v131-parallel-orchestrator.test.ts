@@ -17,17 +17,23 @@ import { classifyDataRelation } from "../../src/v2/independence.ts";
 import {
   createDirectionPrompt,
   createIntakePrompt,
+  createWorkerTaskPrompt,
   scrubFocusNotesForWebSearch,
   scrubQuestionForWebSearch,
   scrubTextForWebSearch,
   type PdfPreviewSummary,
 } from "../../src/v2/agent-prompts.ts";
 import {
+  buildSandboxedInstallerCommand,
+  V2_CHECK_RUNS_TEMP_SUBDIR,
+} from "../../src/v2/python-env.ts";
+import {
   extractProjectPdfPreviews,
   includesWithNumericBoundaries,
   ingestAgentProposal,
   inspectSourcesQuick,
   isLikelyDirectFetchableUrl,
+  SharedCheckBudget,
   V2AgentRunner,
 } from "../../src/v2/agent-runner.ts";
 import { applyFullAutoPolicies } from "../../src/v2/autopilot.ts";
@@ -6318,6 +6324,472 @@ test("v1.4.3 Council R1 (Astra #2/#3/#4/#5, Fable #2/#3/#4, Opus H2/H3): corrupt
       typeof emptySynthOutcome.synthesisError === "string" && emptySynthOutcome.synthesisError.length > 0,
       "Empty synthesis object {} without valid answerSummary must surface synthesisError",
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v1.4.4 on-demand check environment: per-check resolvePythonEnv(envSpec), flag rejection, and isolated install failure", async () => {
+  const python3Bin = findSystemCommand("python3", []) ?? "python3";
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v144-envspec-"));
+  const cacheDir = path.join(root, "cache");
+  const projectDir = path.join(root, "proj-envspec");
+  await mkdir(cacheDir, { recursive: true });
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-envspec",
+      title: "On-demand environment test",
+      question: "Does treatment raise assay values?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+
+    // Verify initial intake vs follow-up Ask worker runtime guidance directly on createWorkerTaskPrompt:
+    const projectForPrompt = await readProject(projectDir);
+    const sampleWs = {
+      id: "ws-cnn",
+      title: "Train CNN follow-up",
+      kind: "data" as const,
+      goal: "Train a PyTorch CNN",
+      estimatedSpeed: "medium" as const,
+    };
+    const intakeWorkerPrompt = createWorkerTaskPrompt(projectForPrompt, sampleWs, [sampleWs], ["assay.csv"]);
+    assert.ok(
+      intakeWorkerPrompt.includes("do NOT train neural networks"),
+      "Initial intake worker prompt must stay fast and interpretable",
+    );
+    const followUpWorkerPrompt = createWorkerTaskPrompt(projectForPrompt, sampleWs, [sampleWs], ["assay.csv"], {
+      isFollowUp: true,
+    });
+    assert.ok(
+      followUpWorkerPrompt.includes("deeper follow-up models") && followUpWorkerPrompt.includes("300 s"),
+      "Follow-up Ask worker prompt (isFollowUp: true) must allow deeper models and on-demand packages within 300 s",
+    );
+    assert.equal(
+      followUpWorkerPrompt.includes("do NOT train neural networks"),
+      false,
+      "Follow-up Ask worker prompt must not carry first-pass neural-network prohibition",
+    );
+
+    // Verify SharedCheckBudget reserves up to capacity without over-reserving:
+    const unitBudget = new SharedCheckBudget(1);
+    assert.equal(unitBudget.tryReserve(), true);
+    assert.equal(unitBudget.getRemaining(), 0);
+    assert.equal(unitBudget.tryReserve(), false);
+
+    const seenEnvSpecs: Array<{ pipPackages?: string[]; condaPackages?: string[]; verifyTolerance?: number } | undefined> = [];
+    const capturedWorkerInstructions: string[] = [];
+    const { program } = makeScriptedAgentProgram("fake-v144-envspec", async (req, stagingDir) => {
+      if (stagingDir.includes("worker-ws-noop-")) {
+        capturedWorkerInstructions.push(req.instruction);
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({ checks: [], changes: [] }),
+          "utf8",
+        );
+        return;
+      }
+      if (!stagingDir.includes("worker-ws-torch-")) {
+        if (req.instruction.includes("workstreams")) {
+          await writeFile(
+            path.join(stagingDir, "proposal.json"),
+            JSON.stringify({
+              workstreams: [
+                {
+                  id: "ws-torch",
+                  title: "PyTorch follow-up check",
+                  kind: "data",
+                  goal: "Train a small PyTorch model on assay.csv",
+                  estimatedSpeed: "medium",
+                },
+                {
+                  id: "ws-noop",
+                  title: "Aux check",
+                  kind: "data",
+                  goal: "Optional auxiliary audit",
+                  estimatedSpeed: "fast",
+                },
+              ],
+            }),
+            "utf8",
+          );
+          return;
+        }
+        // Synthesis turn:
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({ checks: [], changes: [] }),
+          "utf8",
+        );
+        return;
+      }
+      capturedWorkerInstructions.push(req.instruction);
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      await writeFile(path.join(stagingDir, "scripts", "chk-missing-conda.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(path.join(stagingDir, "scripts", "chk-missing-conda-2.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(path.join(stagingDir, "scripts", "chk-bad-flag.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(path.join(stagingDir, "scripts", "chk-torch.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-missing-conda",
+              kind: "data",
+              title: "Missing conda package check 1",
+              role: "control",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-missing-conda.py",
+              params: { input_csv: "assay.csv" },
+              environment: { condaPackages: ["bioconda::nonexistent-tool-xyz"] },
+            },
+            {
+              id: "chk-missing-conda-2",
+              kind: "data",
+              title: "Missing conda package check 2 (same bad spec)",
+              role: "control",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-missing-conda-2.py",
+              params: { input_csv: "assay.csv" },
+              environment: { condaPackages: ["bioconda::nonexistent-tool-xyz"] },
+            },
+            {
+              id: "chk-bad-flag",
+              kind: "data",
+              title: "Unsafe flag check",
+              role: "control",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-bad-flag.py",
+              params: { input_csv: "assay.csv" },
+              environment: { pipPackages: ["--index-url=http://evil.invalid"] },
+            },
+            {
+              id: "chk-torch",
+              kind: "data",
+              title: "PyTorch follow-up check",
+              role: "primary",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-torch.py",
+              params: { input_csv: "assay.csv" },
+              environment: { pipPackages: ["torch"], verifyTolerance: 0.02 },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "clm-torch",
+              proposedText: "Treatment raises values with mean diff {{chk-torch:mean_diff}}.",
+              proposedEvidence: [{ checkId: "chk-torch", role: "primary" }],
+              reason: "Primary evidence",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const torchLockPath = path.join(cacheDir, "torch-resolved-requirements.lock.txt");
+    await writeFile(torchLockPath, "torch==2.10.0\n", "utf8");
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      resolvePythonEnv: async (_signal, envSpec) => {
+        seenEnvSpecs.push(envSpec);
+        if (envSpec?.condaPackages?.includes("bioconda::nonexistent-tool-xyz")) {
+          throw new Error("Simulated micromamba package not found");
+        }
+        return {
+          pythonPath: python3Bin,
+          envLockHash: envSpec?.pipPackages?.includes("torch") ? "customtorch12345" : "baseenv123456789",
+          ...(envSpec?.pipPackages?.includes("torch")
+            ? { resolvedPackages: ["torch==2.10.0"], resolvedLockPath: torchLockPath }
+            : {}),
+        };
+      },
+      sandboxMode: "workspace-only",
+    });
+
+    // maxCheckExecutions: 1 forces SharedCheckBudget(1): both failing missing-conda checks fail during
+    // resolveEnvForCheck BEFORE SharedCheckBudget.tryReserve() is called, leaving the single slot for chk-torch.
+    const launch = await runner.startOrchestratedAskRun("proj-envspec", projectDir, "Test with PyTorch CNN", {
+      maxCheckExecutions: 1,
+    });
+    const outcome = await launch.done;
+    await runner.close();
+
+    assert.equal(outcome.error, undefined);
+
+    // Worker prompt assertions: no placeholder package names in schemaExample, and follow-up runtime guidance active!
+    assert.ok(capturedWorkerInstructions.length >= 1, "Expected parallel Ask worker to receive an instruction");
+    const workerInstruction = capturedWorkerInstructions[0]!;
+    assert.equal(
+      workerInstruction.includes("optional-extra-pypi-package-when-needed"),
+      false,
+      "schemaExample must not include fake pip placeholder package name",
+    );
+    assert.equal(
+      workerInstruction.includes("optional-bioconda-or-conda-forge-package"),
+      false,
+      "schemaExample must not include fake conda placeholder package name",
+    );
+    assert.ok(
+      workerInstruction.includes("deeper follow-up models") && workerInstruction.includes("300 s"),
+      "startOrchestratedAskRun worker prompt must enable follow-up runtime guidance (isFollowUp: true)",
+    );
+    assert.equal(
+      workerInstruction.includes("do NOT train neural networks"),
+      false,
+      "startOrchestratedAskRun worker prompt must not block follow-up neural networks",
+    );
+
+    // Unsafe flag check rejected during validation, both missing-conda checks isolated, and chk-torch succeeded
+    // despite SharedCheckBudget(1) because budget is reserved only after env resolution succeeds!
+    assert.ok(
+      workerInstruction.includes("result.details.device"),
+      "Worker prompt must instruct GPU/accelerated checks to record result.details.device",
+    );
+    assert.ok(outcome.ingestion?.addedCheckIds.includes("chk-torch"));
+    assert.equal(outcome.ingestion?.addedCheckIds.includes("chk-bad-flag"), false);
+    assert.equal(outcome.ingestion?.addedCheckIds.includes("chk-missing-conda"), false);
+    assert.equal(outcome.ingestion?.addedCheckIds.includes("chk-missing-conda-2"), false);
+    assert.ok(
+      outcome.ingestion?.rejectedItems.some((r) => r.itemRef === "check:chk-bad-flag" && /clean PyPI/i.test(r.error)),
+      "Unsafe pip CLI flag must be rejected during validation",
+    );
+    assert.ok(
+      outcome.ingestion?.rejectedItems.some(
+        (r) => r.itemRef === "check:chk-missing-conda" && /Simulated micromamba/i.test(r.error),
+      ),
+      "Missing conda package install failure must isolate to chk-missing-conda",
+    );
+    assert.ok(
+      outcome.ingestion?.rejectedItems.some(
+        (r) => r.itemRef === "check:chk-missing-conda-2" && /Simulated micromamba/i.test(r.error),
+      ),
+      "Second check with same bad conda spec must fail fast with cached install error",
+    );
+
+    // In-ingestion failure cache: resolvePythonEnv must be called ONLY ONCE for the bad conda spec, not twice!
+    const badCondaCalls = seenEnvSpecs.filter((s) => s?.condaPackages?.includes("bioconda::nonexistent-tool-xyz"));
+    assert.equal(
+      badCondaCalls.length,
+      1,
+      `Expected resolvePythonEnv to be called once for bad conda spec (cached on second check), got ${badCondaCalls.length}`,
+    );
+    assert.ok(
+      seenEnvSpecs.some((s) => s?.pipPackages?.includes("torch") && s.verifyTolerance === 0.02),
+      "Expected resolvePythonEnv to receive normalized check.environment spec",
+    );
+
+    const saved = await readProject(projectDir);
+    const savedTorch = saved.checks["chk-torch"];
+    assert.deepEqual(savedTorch?.environment, { pipPackages: ["torch"], verifyTolerance: 0.02 });
+    assert.equal(savedTorch?.lastRun?.envLockHash, "customtorch12345");
+    assert.deepEqual(savedTorch?.lastRun?.resolvedPackages, ["torch==2.10.0"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("v1.4.4 Council R4 (Astra H1 & H2): fetched-source temp copy sits under installer-denied root and pre-existing check dirs/symlinks are never deleted", async () => {
+  const python3Bin = findSystemCommand("python3", ["/usr/bin/python3", "/opt/homebrew/bin/python3"]);
+  assert.ok(python3Bin, "python3 must be available on PATH");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v144-r4-"));
+  try {
+    const projectDir = path.join(root, "proj-r4");
+    await createProjectFolder(projectDir, {
+      id: "proj-r4",
+      title: "Round 4 Astra H1/H2 test",
+      question: "Does ingestion isolate fetched-source copies and protect pre-existing check paths?",
+    });
+    const secretMarker = "CONFIDENTIAL_PROJECT_CSV_MARKER_R4";
+    await writeFile(path.join(projectDir, "sources", "data.csv"), `x,y\n1,${secretMarker}\n`, "utf8");
+
+    // Stage a fetched source so ingestAgentProposal triggers buildImmutableSourcesRoot().
+    const stagedDir = path.join(root, "staged-fetch");
+    await mkdir(stagedDir, { recursive: true });
+    const fetchedCsvBytes = Buffer.from("a,b\n10,20\n", "utf8");
+    const fetchedStagedPath = path.join(stagedDir, "fetched.csv");
+    await writeFile(fetchedStagedPath, fetchedCsvBytes);
+    const fetchedSha = createHash("sha256").update(fetchedCsvBytes).digest("hex");
+    const stagedFetchedSources = new Map([
+      [
+        "fetched/fetched.csv",
+        {
+          stagedPath: fetchedStagedPath,
+          record: {
+            relPath: "fetched/fetched.csv",
+            title: "Fetched Table",
+            requestedUrl: "https://example.org/fetched.csv",
+            finalUrl: "https://example.org/fetched.csv",
+            host: "example.org",
+            retrievedAt: new Date().toISOString(),
+            sha256: fetchedSha,
+            sizeBytes: fetchedCsvBytes.length,
+            kind: "table" as const,
+            reason: "External table for Round 4 isolation test",
+          },
+        },
+      ],
+    ]);
+
+    // Pre-create (a) a leftover directory missing check.json and (b) a symlink pointing to an existing project dir.
+    await mkdir(path.join(projectDir, "checks", "chk-preexisting-dir"), { recursive: true });
+    const sentinelDirFile = path.join(projectDir, "checks", "chk-preexisting-dir", "sentinel.txt");
+    await writeFile(sentinelDirFile, "DO_NOT_DELETE_DIR_SENTINEL", "utf8");
+
+    const protectedTargetDir = path.join(projectDir, "protected-target");
+    await mkdir(protectedTargetDir, { recursive: true });
+    const protectedTargetFile = path.join(protectedTargetDir, "keep.txt");
+    await writeFile(protectedTargetFile, "DO_NOT_DELETE_SYMLINK_TARGET", "utf8");
+    await symlink(protectedTargetDir, path.join(projectDir, "checks", "chk-preexisting-link"));
+
+    // Prepare agent staging directory with 3 checks:
+    // 1. chk-fetched-env (custom pip env, triggers resolvePythonEnv while immutableSourcesRoot is alive)
+    // 2. chk-preexisting-dir (collides with pre-existing leftover dir missing check.json)
+    // 3. chk-preexisting-link (collides with pre-existing symlink inside checks/)
+    const stagingDir = path.join(root, "agent-staging");
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    const simpleScript = [
+      "import json, pathlib, sys",
+      "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])",
+      "out.mkdir(parents=True, exist_ok=True)",
+      "(out / 'result.json').write_text(json.dumps({'verdict': 'supports', 'summary': 'ok', 'metrics': {'n': 1}}))",
+    ].join("\n");
+    await Promise.all([
+      writeFile(path.join(stagingDir, "scripts", "chk-fetched-env.py"), simpleScript, "utf8"),
+      writeFile(path.join(stagingDir, "scripts", "chk-preexisting-dir.py"), simpleScript, "utf8"),
+      writeFile(path.join(stagingDir, "scripts", "chk-preexisting-link.py"), simpleScript, "utf8"),
+      writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-fetched-env",
+              kind: "data",
+              role: "primary",
+              title: "Custom env check during fetched-source ingestion",
+              scriptFile: "scripts/chk-fetched-env.py",
+              params: {},
+              declaredInputs: ["data.csv", "fetched/fetched.csv"],
+              environment: { pipPackages: ["seaborn"] },
+            },
+            {
+              id: "chk-preexisting-dir",
+              kind: "data",
+              role: "primary",
+              title: "Collides with leftover dir",
+              scriptFile: "scripts/chk-preexisting-dir.py",
+              params: {},
+              declaredInputs: ["data.csv"],
+            },
+            {
+              id: "chk-preexisting-link",
+              kind: "data",
+              role: "primary",
+              title: "Collides with symlink dir",
+              scriptFile: "scripts/chk-preexisting-link.py",
+              params: {},
+              declaredInputs: ["data.csv"],
+            },
+          ],
+          changes: [],
+        }),
+        "utf8",
+      ),
+    ]);
+
+    const lockPath = path.join(root, "resolved-requirements.lock.txt");
+    await writeFile(lockPath, "seaborn==0.13.2\n", "utf8");
+
+    const checkRunsRoot = path.join(tmpdir(), V2_CHECK_RUNS_TEMP_SUBDIR);
+    let sawVerifiedSourcesUnderDeniedRoot = false;
+    let sawVerifiedSourcesDirectlyInTmpdir = false;
+    let macosInstallerDeniedRead = false;
+
+    const result = await ingestAgentProposal(
+      projectDir,
+      "run-r4-test",
+      {
+        actor: "agent",
+        agentProgram: "test-agent",
+        model: "test-model",
+      },
+      {
+        stagingDir,
+      stagedFetchedSources,
+      sandboxMode: "workspace-only",
+      resolvePythonEnv: async () => {
+        const directEntries = await readdir(tmpdir());
+        if (directEntries.some((entry) => entry.startsWith("deep-dive-v2-verified-sources-"))) {
+          sawVerifiedSourcesDirectlyInTmpdir = true;
+        }
+        const deniedRootEntries = await readdir(checkRunsRoot).catch(() => []);
+        const verifiedDirs = deniedRootEntries.filter((entry) => entry.startsWith("deep-dive-v2-verified-sources-"));
+        if (verifiedDirs.length > 0) {
+          sawVerifiedSourcesUnderDeniedRoot = true;
+          if (process.platform === "darwin") {
+            const copiedCsvPath = path.join(checkRunsRoot, verifiedDirs[0]!, "sources", "data.csv");
+            const probeEnvDir = path.join(root, "probe-env");
+            const probeCacheDir = path.join(root, "probe-cache");
+            await Promise.all([
+              mkdir(probeEnvDir, { recursive: true }),
+              mkdir(probeCacheDir, { recursive: true }),
+            ]);
+            const { execFile } = await import("node:child_process");
+            const { promisify } = await import("node:util");
+            const execFileAsync = promisify(execFile);
+            const wrapped = buildSandboxedInstallerCommand({
+              sandboxMode: "os",
+              realEnvDir: probeEnvDir,
+              realInstallerCacheFolder: probeCacheDir,
+              realPythonsFolder: root,
+              uvPath: python3Bin,
+              boardsFolder: projectDir,
+              command: python3Bin,
+              args: ["-c", `open(${JSON.stringify(copiedCsvPath)}).read()`],
+            });
+            try {
+              await execFileAsync(wrapped.command, wrapped.args);
+            } catch {
+              macosInstallerDeniedRead = true;
+            }
+          }
+        }
+        return {
+          pythonPath: python3Bin,
+          envLockHash: "r4customenv12345",
+          resolvedPackages: ["seaborn==0.13.2"],
+          resolvedLockPath: lockPath,
+        };
+      },
+      },
+    );
+
+    assert.equal(sawVerifiedSourcesDirectlyInTmpdir, false, "Verified sources copy must NOT sit directly under tmpdir()");
+    assert.equal(sawVerifiedSourcesUnderDeniedRoot, true, "Verified sources copy must live under V2_CHECK_RUNS_TEMP_SUBDIR");
+    if (process.platform === "darwin") {
+      assert.equal(macosInstallerDeniedRead, true, "macOS custom installer sandbox must deny reading verified sources copy");
+    }
+
+    assert.ok(result.addedCheckIds.includes("chk-fetched-env"));
+    assert.equal(result.addedCheckIds.includes("chk-preexisting-dir"), false);
+    assert.equal(result.addedCheckIds.includes("chk-preexisting-link"), false);
+    assert.ok(
+      result.rejectedItems.some((r) => r.itemRef === "check:chk-preexisting-dir" && /already exists/i.test(r.error)),
+      "Pre-existing directory at checks/<id> must be rejected before writing",
+    );
+    assert.ok(
+      result.rejectedItems.some((r) => r.itemRef === "check:chk-preexisting-link" && /already exists/i.test(r.error)),
+      "Pre-existing symlink at checks/<id> must be rejected before writing",
+    );
+
+    // Crucial Astra H2 invariant: NEITHER pre-existing directory NOR symlink target was deleted or overwritten!
+    assert.equal(await readFile(sentinelDirFile, "utf8"), "DO_NOT_DELETE_DIR_SENTINEL");
+    assert.equal(await readFile(protectedTargetFile, "utf8"), "DO_NOT_DELETE_SYMLINK_TARGET");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

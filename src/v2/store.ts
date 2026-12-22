@@ -12,6 +12,7 @@ import {
 import type {
   ActorKind,
   Check,
+  CheckEnvironmentSpec,
   CheckKind,
   CheckOrigin,
   CheckResultPayload,
@@ -405,6 +406,125 @@ export async function resolveSafeProjectPath(projectDir: string, relPath: string
   }
 
   return current;
+}
+
+/**
+ * Resolves a relative file path inside projectDir while rejecting any symbolic link
+ * component (including links targeting another path inside projectDir) and rejecting
+ * non-directory parents or non-regular existing destinations (such as directories or FIFOs).
+ */
+export async function resolveSafeProjectFileNoSymlink(
+  projectDir: string,
+  relPath: string,
+  label = "path",
+): Promise<{ fullPath: string; exists: boolean }> {
+  const safeRel = assertSafeRelativePath(relPath, label);
+  const rootReal = await realpath(projectDir);
+  const segments = safeRel.split("/");
+  let current = rootReal;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
+    const next = path.resolve(current, segment);
+    if (!isWithinRoot(rootReal, next)) {
+      throw new Error(`Invalid ${label}: "${relPath}" escapes project root`);
+    }
+    try {
+      const info = await lstat(next);
+      if (info.isSymbolicLink()) {
+        throw new Error(
+          i < segments.length - 1
+            ? `Invalid ${label}: parent of "${relPath}" must not be a symbolic link`
+            : `Invalid ${label}: "${relPath}" must not be a symbolic link`,
+        );
+      }
+      if (i < segments.length - 1) {
+        if (!info.isDirectory()) {
+          throw new Error(`Invalid ${label}: parent of "${relPath}" is not a directory`);
+        }
+        current = next;
+      } else {
+        if (!info.isFile()) {
+          throw new Error(`Invalid ${label}: "${relPath}" must be a regular file, not a directory or special file`);
+        }
+        return { fullPath: next, exists: true };
+      }
+    } catch (err) {
+      if (isErrnoWithCode(err, "ENOENT")) {
+        const finalPath = path.resolve(current, ...segments.slice(i));
+        if (!isWithinRoot(rootReal, finalPath)) {
+          throw new Error(`Invalid ${label}: "${relPath}" escapes project root`);
+        }
+        return { fullPath: finalPath, exists: false };
+      }
+      throw err;
+    }
+  }
+
+  return { fullPath: current, exists: true };
+}
+
+/**
+ * Atomically writes a regular file inside projectDir via a sibling exclusive temp file + rename,
+ * rejecting any symlink component or non-regular file (e.g. directory) along the path or destination.
+ */
+export async function writeProjectFileNoSymlinkAtomic(
+  projectDir: string,
+  relPath: string,
+  content: Buffer | string,
+  label = "path",
+): Promise<string> {
+  const safeRel = assertSafeRelativePath(relPath, label);
+  const { fullPath } = await resolveSafeProjectFileNoSymlink(projectDir, safeRel, label);
+
+  const rootReal = await realpath(projectDir);
+  const segments = safeRel.split("/");
+  let current = rootReal;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const next = path.resolve(current, segments[i]!);
+    if (!isWithinRoot(rootReal, next)) {
+      throw new Error(`Invalid ${label}: "${relPath}" escapes project root`);
+    }
+    try {
+      await mkdir(next);
+    } catch (err) {
+      if (!isErrnoWithCode(err, "EEXIST")) {
+        throw err;
+      }
+    }
+    const dirInfo = await lstat(next);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+      throw new Error(`Invalid ${label}: parent of "${relPath}" must be a regular directory`);
+    }
+    current = next;
+  }
+
+  const tmpPath = path.join(current, `.${segments[segments.length - 1]!}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    if (typeof content === "string") {
+      await writeFile(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    } else {
+      await writeFile(tmpPath, content, { flag: "wx" });
+    }
+    try {
+      const destInfo = await lstat(fullPath);
+      if (destInfo.isSymbolicLink()) {
+        throw new Error(`Invalid ${label}: "${relPath}" must not be a symbolic link`);
+      }
+      if (!destInfo.isFile()) {
+        throw new Error(`Invalid ${label}: "${relPath}" must be a regular file, not a directory or special file`);
+      }
+    } catch (err) {
+      if (!isErrnoWithCode(err, "ENOENT")) {
+        throw err;
+      }
+    }
+    await rename(tmpPath, fullPath);
+    return fullPath;
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 interface Sha256FileCacheEntry {
@@ -1295,6 +1415,79 @@ function validatePassageEvidence(passage: unknown, label: string): void {
   }
 }
 
+const MAX_CHECK_EXTRA_PACKAGES = 20;
+const PIP_PACKAGE_SPEC_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:\[[A-Za-z0-9._,-]{1,64}\])?(?:(?:==|!=|>=|<=|>|<|~=)[A-Za-z0-9.*_+-]{1,32}(?:,(?:==|!=|>=|<=|>|<|~=)[A-Za-z0-9.*_+-]{1,32}){0,3})?$/;
+const CONDA_PACKAGE_SPEC_PATTERN =
+  /^(?:(?:conda-forge|bioconda)::)?[a-z0-9][a-z0-9._-]{0,63}(?:(?:==|=|!=|>=|<=|>|<)[A-Za-z0-9.*_+-]{1,32})?$/;
+
+export function validateCheckEnvironmentSpec(raw: unknown, label: string): CheckEnvironmentSpec {
+  if (!isPlainObject(raw)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const normalized: CheckEnvironmentSpec = {};
+  if (raw.pipPackages !== undefined) {
+    const list = assertStringArray(raw.pipPackages, `${label}.pipPackages`);
+    if (list.length > MAX_CHECK_EXTRA_PACKAGES) {
+      throw new Error(`${label}.pipPackages exceeds maximum of ${MAX_CHECK_EXTRA_PACKAGES} entries`);
+    }
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < list.length; i += 1) {
+      const spec = list[i]!.trim();
+      if (!PIP_PACKAGE_SPEC_PATTERN.test(spec)) {
+        throw new Error(
+          `Invalid ${label}.pipPackages[${i}]: "${spec}" must be a clean PyPI package spec (no URLs, paths, or flags)`,
+        );
+      }
+      const key = spec.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(spec);
+      }
+    }
+    if (cleaned.length > 0) {
+      normalized.pipPackages = cleaned;
+    }
+  }
+  if (raw.condaPackages !== undefined) {
+    const list = assertStringArray(raw.condaPackages, `${label}.condaPackages`);
+    if (list.length > MAX_CHECK_EXTRA_PACKAGES) {
+      throw new Error(`${label}.condaPackages exceeds maximum of ${MAX_CHECK_EXTRA_PACKAGES} entries`);
+    }
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < list.length; i += 1) {
+      const spec = list[i]!.trim();
+      if (!CONDA_PACKAGE_SPEC_PATTERN.test(spec)) {
+        throw new Error(
+          `Invalid ${label}.condaPackages[${i}]: "${spec}" must be a clean conda-forge/bioconda package spec`,
+        );
+      }
+      const key = spec.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(spec);
+      }
+    }
+    if (cleaned.length > 0) {
+      normalized.condaPackages = cleaned;
+    }
+  }
+  if (raw.verifyTolerance !== undefined) {
+    if (
+      typeof raw.verifyTolerance !== "number" ||
+      !Number.isFinite(raw.verifyTolerance) ||
+      raw.verifyTolerance <= 0 ||
+      raw.verifyTolerance > 0.1
+    ) {
+      throw new Error(`${label}.verifyTolerance must be a finite number in (0, 0.1]`);
+    }
+    normalized.verifyTolerance = raw.verifyTolerance;
+  }
+  return normalized;
+}
+
 function validateCheckRunRecord(lastRun: unknown, label: string): void {
   if (!isPlainObject(lastRun)) {
     throw new Error(`${label} must be an object`);
@@ -1309,6 +1502,18 @@ function validateCheckRunRecord(lastRun: unknown, label: string): void {
   }
   if (lastRun.envLockHash !== undefined) {
     assertNonEmptyString(lastRun.envLockHash, `${label}.envLockHash`);
+  }
+  if (lastRun.resolvedPackages !== undefined) {
+    assertStringArray(lastRun.resolvedPackages, `${label}.resolvedPackages`);
+  }
+  if (lastRun.resolvedLockHash !== undefined) {
+    assertNonEmptyString(lastRun.resolvedLockHash, `${label}.resolvedLockHash`);
+  }
+  if (lastRun.condaEnvHash !== undefined) {
+    assertNonEmptyString(lastRun.condaEnvHash, `${label}.condaEnvHash`);
+  }
+  if (lastRun.device !== undefined) {
+    assertNonEmptyString(lastRun.device, `${label}.device`);
   }
   if (!isPlainObject(lastRun.inputHashes)) {
     throw new Error(`${label}.inputHashes must be an object`);
@@ -1404,6 +1609,12 @@ export function validateCheck(check: Check): void {
         `check("${check.id}").design.input_csv ("${check.design.input_csv}") must appear in declaredInputs`,
       );
     }
+  }
+  if (check.environment !== undefined) {
+    if (check.kind !== "data") {
+      throw new Error(`check("${check.id}").environment is only allowed on data checks`);
+    }
+    validateCheckEnvironmentSpec(check.environment, `check("${check.id}").environment`);
   }
   if (check.result !== undefined) {
     validateCheckResultPayload(check.result, `check("${check.id}").result`);

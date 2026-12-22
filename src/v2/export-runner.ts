@@ -3,11 +3,16 @@
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { V2ExportReferenceSource } from "./api-types.ts";
-import { PLOT_STYLE_FILE, resolvePlotStylePath } from "./check-runner.ts";
+import {
+  CONDA_ENVIRONMENT_FILE,
+  PLOT_STYLE_FILE,
+  RESOLVED_REQUIREMENTS_LOCK_FILE,
+  resolvePlotStylePath,
+} from "./check-runner.ts";
 import { renderDraftHtml, renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
 import { parseValueRefs } from "./live-values.ts";
-import { REQUIREMENTS_LOCK_FILE, resolveRequirementsLockPath } from "./python-env.ts";
+import { hasExtraEnvPackages, REQUIREMENTS_LOCK_FILE, resolveRequirementsLockPath } from "./python-env.ts";
 import {
   assertSafeRelativePath,
   DEFAULT_QUESTION_ID,
@@ -15,12 +20,13 @@ import {
   getNormalizedProjectQuestions,
   readOnDiskCheckHashes,
   readProject,
+  resolveSafeProjectFileNoSymlink,
   resolveSafeProjectPath,
   sha256File,
   syncPrimaryQuestionMirrors,
   withProjectLock,
 } from "./store.ts";
-import type { Check, DraftProject, FetchedSourceRecord, OnDiskCheckHashes } from "./types.ts";
+import type { Check, CheckEnvironmentSpec, DraftProject, FetchedSourceRecord, OnDiskCheckHashes } from "./types.ts";
 
 const DEFAULT_TOLERANCE = 1e-6;
 const PROJECT_FILE = "project.json";
@@ -406,6 +412,10 @@ def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _serialize_scalar(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
@@ -608,7 +618,14 @@ def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
     return payload
 
 
-def _compare_scalar(actual: Any, expected: Any, tolerance: float, label: str) -> str | None:
+def _compare_scalar(
+    actual: Any,
+    expected: Any,
+    tolerance: float,
+    label: str,
+    exact_int: bool = True,
+    use_relative: bool = False,
+) -> str | None:
     if actual is None and expected is None:
         return None
     if isinstance(actual, bool) or isinstance(expected, bool):
@@ -616,13 +633,18 @@ def _compare_scalar(actual: Any, expected: Any, tolerance: float, label: str) ->
             return None
         return f"{label}: expected {expected!r}, got {actual!r}"
     if _is_number(actual) and _is_number(expected):
+        if exact_int and _is_exact_int(actual) and _is_exact_int(expected):
+            if actual == expected:
+                return None
+            return f"{label}: expected integer {expected!r}, got {actual!r} (exact integer match required)"
         a_f = float(actual)
         e_f = float(expected)
         if not (math.isfinite(a_f) and math.isfinite(e_f)):
             return f"{label}: non-finite number (expected {expected!r}, got {actual!r})"
-        if abs(a_f - e_f) <= tolerance:
+        effective_tol = tolerance + (1e-6 * abs(e_f) if use_relative else 0.0)
+        if abs(a_f - e_f) <= effective_tol:
             return None
-        return f"{label}: expected {e_f!r}, got {a_f!r} (diff {abs(a_f - e_f):.3e} > tol {tolerance:.3e})"
+        return f"{label}: expected {e_f!r}, got {a_f!r} (diff {abs(a_f - e_f):.3e} > tol {effective_tol:.3e})"
     if isinstance(actual, str) and isinstance(expected, str):
         if actual == expected:
             return None
@@ -630,7 +652,14 @@ def _compare_scalar(actual: Any, expected: Any, tolerance: float, label: str) ->
     return f"{label}: type/value mismatch (expected {expected!r}, got {actual!r})"
 
 
-def _compare_json_values(actual: Any, expected: Any, tolerance: float, label: str) -> list[str]:
+def _compare_json_values(
+    actual: Any,
+    expected: Any,
+    tolerance: float,
+    label: str,
+    exact_int: bool = True,
+    use_relative: bool = False,
+) -> list[str]:
     if isinstance(actual, dict) and isinstance(expected, dict):
         mismatches: list[str] = []
         a_keys = set(actual.keys())
@@ -640,20 +669,46 @@ def _compare_json_values(actual: Any, expected: Any, tolerance: float, label: st
             extra = sorted(a_keys - e_keys)
             mismatches.append(f"{label}: object keys differ (missing={missing}, extra={extra})")
         for key in sorted(a_keys & e_keys):
-            mismatches.extend(_compare_json_values(actual[key], expected[key], tolerance, f"{label}[{key!r}]"))
+            mismatches.extend(
+                _compare_json_values(
+                    actual[key],
+                    expected[key],
+                    tolerance,
+                    f"{label}[{key!r}]",
+                    exact_int=exact_int,
+                    use_relative=use_relative,
+                )
+            )
         return mismatches
     if isinstance(actual, list) and isinstance(expected, list):
         mismatches = []
         if len(actual) != len(expected):
             mismatches.append(f"{label}: list length mismatch (expected {len(expected)}, got {len(actual)})")
         for idx in range(min(len(actual), len(expected))):
-            mismatches.extend(_compare_json_values(actual[idx], expected[idx], tolerance, f"{label}[{idx}]"))
+            mismatches.extend(
+                _compare_json_values(
+                    actual[idx],
+                    expected[idx],
+                    tolerance,
+                    f"{label}[{idx}]",
+                    exact_int=exact_int,
+                    use_relative=use_relative,
+                )
+            )
         return mismatches
-    err = _compare_scalar(actual, expected, tolerance, label)
+    err = _compare_scalar(actual, expected, tolerance, label, exact_int=exact_int, use_relative=use_relative)
     return [err] if err else []
 
 
-def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, Any], tolerance: float) -> list[str]:
+def _compare_results(
+    check_id: str,
+    actual: dict[str, Any],
+    expected: dict[str, Any],
+    tolerance: float,
+    exact_int: bool = True,
+    ignore_device: bool = False,
+    use_relative: bool = False,
+) -> list[str]:
     mismatches: list[str] = []
     if actual.get("verdict") != expected.get("verdict"):
         mismatches.append(
@@ -669,7 +724,14 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
         extra = sorted(actual_keys - expected_keys)
         mismatches.append(f"{check_id}: metric keys differ (missing={missing}, extra={extra})")
     for key in sorted(actual_keys & expected_keys):
-        err = _compare_scalar(actual_metrics[key], expected_metrics[key], tolerance, f"{check_id}.metrics[{key!r}]")
+        err = _compare_scalar(
+            actual_metrics[key],
+            expected_metrics[key],
+            tolerance,
+            f"{check_id}.metrics[{key!r}]",
+            exact_int=exact_int,
+            use_relative=use_relative,
+        )
         if err:
             mismatches.append(err)
 
@@ -691,6 +753,8 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
                     expected_intervals[key].get(bound),
                     tolerance,
                     f"{check_id}.intervals[{key!r}].{bound}",
+                    exact_int=exact_int,
+                    use_relative=use_relative,
                 )
                 if err:
                     mismatches.append(err)
@@ -737,6 +801,8 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
                         e_row[field],
                         tolerance,
                         f"{check_id}.table[{row_key!r}].{field}",
+                        exact_int=exact_int,
+                        use_relative=use_relative,
                     )
                     if err:
                         mismatches.append(err)
@@ -753,7 +819,26 @@ def _compare_results(check_id: str, actual: dict[str, Any], expected: dict[str, 
     if (actual_details is None) != (expected_details is None):
         mismatches.append(f"{check_id}: details presence mismatch")
     elif actual_details is not None and expected_details is not None:
-        mismatches.extend(_compare_json_values(actual_details, expected_details, tolerance, f"{check_id}.details"))
+        if ignore_device and isinstance(actual_details, dict) and isinstance(expected_details, dict):
+            actual_details_cmp = {
+                k: v for k, v in actual_details.items() if not (k == "device" and isinstance(v, str))
+            }
+            expected_details_cmp = {
+                k: v for k, v in expected_details.items() if not (k == "device" and isinstance(v, str))
+            }
+        else:
+            actual_details_cmp = actual_details
+            expected_details_cmp = expected_details
+        mismatches.extend(
+            _compare_json_values(
+                actual_details_cmp,
+                expected_details_cmp,
+                tolerance,
+                f"{check_id}.details",
+                exact_int=exact_int,
+                use_relative=use_relative,
+            )
+        )
 
     return mismatches
 
@@ -955,11 +1040,220 @@ def _format_numeric_value(value: int | float, format_spec: dict[str, Any]) -> st
     raise ValueError(f"Unsupported format type: {fmt_type!r}")
 
 
+def _parse_formatted_numeric(
+    formatted: Any,
+    format_spec: dict[str, Any] | None,
+) -> tuple[float, float] | None:
+    if not isinstance(formatted, str) or len(formatted) == 0 or formatted != formatted.strip():
+        return None
+    fmt_type = format_spec["type"] if format_spec is not None else None
+    text = formatted.replace(",", "")
+    scale = 1.0
+    if fmt_type == "%":
+        if not text.endswith("%"):
+            return None
+        text = text[:-1]
+        scale = 0.01
+    try:
+        parsed = float(text) * scale
+    except ValueError:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    half_ulp = 0.0
+    if fmt_type == "f":
+        precision = 6 if format_spec is None or format_spec.get("precision") is None else int(format_spec["precision"])
+        half_ulp = 0.5 * (10.0 ** (-precision))
+    elif fmt_type == "%":
+        precision = 6 if format_spec is None or format_spec.get("precision") is None else int(format_spec["precision"])
+        half_ulp = 0.5 * (10.0 ** (-(precision + 2)))
+    elif fmt_type == "d":
+        half_ulp = 0.5
+    elif fmt_type == "g":
+        sig_figs = 6 if format_spec is None or format_spec.get("precision") is None else int(format_spec["precision"])
+        if parsed != 0.0:
+            half_ulp = 0.5 * (10.0 ** (math.floor(math.log10(abs(parsed))) - sig_figs + 1))
+    elif fmt_type == "e":
+        precision = 6 if format_spec is None or format_spec.get("precision") is None else int(format_spec["precision"])
+        if parsed != 0.0:
+            half_ulp = 0.5 * (10.0 ** (math.floor(math.log10(abs(parsed))) - precision))
+    return parsed, half_ulp
+
+
+def _lookup_binding_raw_value(
+    result: dict[str, Any] | None,
+    binding_meta: dict[str, Any],
+) -> tuple[bool, Any]:
+    if not isinstance(result, dict):
+        return False, None
+    if binding_meta["kind"] == "table":
+        table = result.get("table")
+        if not isinstance(table, dict):
+            return False, None
+        key_col = table.get("keyColumn")
+        cols = table.get("columns", [])
+        col = binding_meta["col"]
+        row_key = binding_meta["row_key"]
+        if key_col not in cols or col not in cols:
+            return False, None
+        matched_row = None
+        seen_keys: set[str] = set()
+        for row in table.get("rows", []):
+            k = row.get(key_col)
+            if k is None:
+                return False, None
+            k_str = _serialize_scalar(k)
+            if k_str in seen_keys:
+                return False, None
+            seen_keys.add(k_str)
+            if k_str == row_key:
+                matched_row = row
+        if matched_row is None or matched_row.get(col) is None:
+            return False, None
+        return True, matched_row[col]
+    metrics = result.get("metrics", {})
+    metric_key = binding_meta["metric_key"]
+    if not isinstance(metrics, dict) or metric_key not in metrics:
+        return False, None
+    return True, metrics[metric_key]
+
+
+def _collect_shared_competing_boundaries(
+    claim: dict[str, Any],
+    metric: str,
+    all_claims: list[dict[str, Any]],
+) -> set[float]:
+    shared: set[float] = set()
+    group_id = claim.get("competingGroupId")
+    if not isinstance(group_id, str) or not group_id.strip():
+        return shared
+    own_bounds: set[float] = set()
+    for link in claim.get("evidence", []):
+        if not isinstance(link, dict):
+            continue
+        pred = link.get("predicts")
+        if not isinstance(pred, dict) or pred.get("metric") != metric:
+            continue
+        low = pred.get("low")
+        high = pred.get("high")
+        if _is_number(low) and math.isfinite(float(low)):
+            own_bounds.add(float(low))
+        if _is_number(high) and math.isfinite(float(high)):
+            own_bounds.add(float(high))
+    if not own_bounds:
+        return shared
+    claim_id = claim.get("id")
+    for other in all_claims:
+        if not isinstance(other, dict):
+            continue
+        if other.get("id") == claim_id:
+            continue
+        if isinstance(other.get("retiredAt"), str) and other["retiredAt"].strip():
+            continue
+        if other.get("competingGroupId") != group_id:
+            continue
+        for other_link in other.get("evidence", []):
+            if not isinstance(other_link, dict):
+                continue
+            pred = other_link.get("predicts")
+            if not isinstance(pred, dict) or pred.get("metric") != metric:
+                continue
+            other_low = pred.get("low")
+            other_high = pred.get("high")
+            if _is_number(other_low) and math.isfinite(float(other_low)) and float(other_low) in own_bounds:
+                shared.add(float(other_low))
+            if _is_number(other_high) and math.isfinite(float(other_high)) and float(other_high) in own_bounds:
+                shared.add(float(other_high))
+    return shared
+
+
+def _grade_interval_prediction(
+    interval: dict[str, Any],
+    prediction: dict[str, Any],
+    shared_boundary_values: set[float] | None = None,
+) -> str:
+    iv_low = float(interval["low"])
+    iv_high = float(interval["high"])
+    raw_pred_low = prediction.get("low")
+    raw_pred_high = prediction.get("high")
+    pred_low = float(raw_pred_low) if _is_number(raw_pred_low) else -math.inf
+    pred_high = float(raw_pred_high) if _is_number(raw_pred_high) else math.inf
+    if iv_high < pred_low or iv_low > pred_high:
+        return "contradicts"
+    if (
+        shared_boundary_values
+        and iv_low == iv_high
+        and pred_low < pred_high
+        and (iv_low == pred_low or iv_high == pred_high)
+        and iv_low in shared_boundary_values
+    ):
+        return "inconclusive"
+    if iv_low >= pred_low and iv_high <= pred_high:
+        return "supports"
+    return "inconclusive"
+
+
+def _verify_prediction_graded_verdicts(
+    claims: list[dict[str, Any]],
+    reproduced_results: dict[str, dict[str, Any]],
+    expected_results: dict[str, dict[str, Any]],
+    skipped_failed_ids: set[str],
+) -> list[str]:
+    errors: list[str] = []
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        is_retired = isinstance(claim.get("retiredAt"), str) and len(claim["retiredAt"].strip()) > 0
+        if is_retired:
+            continue
+        claim_id = claim.get("id", "<unknown>")
+        for link in claim.get("evidence", []):
+            if not isinstance(link, dict):
+                continue
+            pred = link.get("predicts")
+            if not isinstance(pred, dict):
+                continue
+            cid = link.get("checkId")
+            if not isinstance(cid, str) or cid in skipped_failed_ids:
+                continue
+            actual_res = reproduced_results.get(cid)
+            expected_res = expected_results.get(cid)
+            if actual_res is None or expected_res is None:
+                continue
+            metric = pred.get("metric")
+            if not isinstance(metric, str) or not metric.strip():
+                errors.append(f"claim {claim_id}: evidence link for {cid!r} has invalid predicts.metric {metric!r}")
+                continue
+            shared_boundaries = _collect_shared_competing_boundaries(claim, metric, claims)
+
+            def _grade_payload(payload: dict[str, Any]) -> str:
+                verdict = payload.get("verdict")
+                if verdict in ("failed", "stale"):
+                    return str(verdict)
+                intervals = payload.get("intervals")
+                if not isinstance(intervals, dict) or metric not in intervals or not isinstance(intervals[metric], dict):
+                    return "inconclusive"
+                return _grade_interval_prediction(intervals[metric], pred, shared_boundaries)
+
+            expected_graded = _grade_payload(expected_res)
+            actual_graded = _grade_payload(actual_res)
+            if actual_graded != expected_graded:
+                errors.append(
+                    f"claim {claim_id}: prediction-graded verdict mismatch for check {cid!r} metric {metric!r} "
+                    f"(expected {expected_graded!r}, got {actual_graded!r})"
+                )
+    return errors
+
+
 def _verify_claim_live_values(
     claims: list[dict[str, Any]],
     reproduced_results: dict[str, dict[str, Any]],
+    expected_results: dict[str, dict[str, Any]],
     manifest_claims_by_id: dict[str, dict[str, Any]],
     skipped_failed_ids: set[str],
+    check_tolerances: dict[str, float],
+    checks_with_verify_tol: set[str],
+    default_tolerance: float,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     resolved: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -970,7 +1264,9 @@ def _verify_claim_live_values(
         is_retired = isinstance(claim.get("retiredAt"), str) and len(claim["retiredAt"].strip()) > 0
         linked_ids = {link.get("checkId") for link in claim.get("evidence", []) if isinstance(link, dict)}
         rendered_parts: list[str] = []
+        static_segments: list[str] = []
         claim_bindings: list[dict[str, str]] = []
+        binding_metas: list[dict[str, Any]] = []
         claim_had_error = False
         retired_skipped_ref = False
 
@@ -978,9 +1274,13 @@ def _verify_claim_live_values(
         while pos < len(text):
             open_idx = text.find("{{", pos)
             if open_idx == -1:
-                rendered_parts.append(text[pos:])
+                tail = text[pos:]
+                rendered_parts.append(tail)
+                static_segments.append(tail)
                 break
-            rendered_parts.append(text[pos:open_idx])
+            prefix_seg = text[pos:open_idx]
+            rendered_parts.append(prefix_seg)
+            static_segments.append(prefix_seg)
             close_idx = text.find("}}", open_idx + 2)
             next_open = text.find("{{", open_idx + 2)
             if close_idx == -1:
@@ -1030,6 +1330,7 @@ def _verify_claim_live_values(
             parsed_format_spec: dict[str, Any] | None = None
             raw_val: Any = None
             key_label = ""
+            lookup_meta: dict[str, Any] = {}
 
             if expr.startswith("table["):
                 match = TABLE_EXPR_RE.match(expr)
@@ -1080,6 +1381,7 @@ def _verify_claim_live_values(
                     continue
                 raw_val = matched_row[col]
                 key_label = f"table[{row_key}].{col}"
+                lookup_meta = {"kind": "table", "row_key": row_key, "col": col}
             else:
                 match = METRIC_EXPR_RE.match(expr)
                 if not match:
@@ -1100,6 +1402,7 @@ def _verify_claim_live_values(
                     continue
                 raw_val = metrics[metric_key]
                 key_label = metric_key
+                lookup_meta = {"kind": "metric", "metric_key": metric_key}
 
             if _is_number(raw_val):
                 if not math.isfinite(float(raw_val)):
@@ -1126,28 +1429,125 @@ def _verify_claim_live_values(
                 "formatted": formatted,
             }
             claim_bindings.append(binding_entry)
+            binding_metas.append(
+                {
+                    **lookup_meta,
+                    "raw_val": raw_val,
+                    "is_numeric": _is_number(raw_val),
+                    "format_spec": parsed_format_spec,
+                }
+            )
             resolved.append(
                 {
                     "claimId": claim_id,
                     **binding_entry,
                 }
             )
+        else:
+            static_segments.append("")
 
         expected_claim = manifest_claims_by_id.get(claim_id)
         if expected_claim is None:
             errors.append(f"claim {claim_id}: missing from expected/manifest.json")
         elif not claim_had_error and not retired_skipped_ref:
-            rendered_text = "".join(rendered_parts)
             expected_rendered = expected_claim.get("renderedText")
-            if rendered_text != expected_rendered:
-                errors.append(
-                    f"claim {claim_id}: rendered text mismatch (expected {expected_rendered!r}, got {rendered_text!r})"
-                )
             expected_bindings = expected_claim.get("bindings", [])
-            if claim_bindings != expected_bindings:
-                errors.append(
-                    f"claim {claim_id}: resolved bindings mismatch (expected {expected_bindings!r}, got {claim_bindings!r})"
-                )
+            claim_has_verify_tol = any(b["checkId"] in checks_with_verify_tol for b in claim_bindings)
+
+            if not claim_has_verify_tol:
+                rendered_text = "".join(rendered_parts)
+                if rendered_text != expected_rendered:
+                    errors.append(
+                        f"claim {claim_id}: rendered text mismatch (expected {expected_rendered!r}, got {rendered_text!r})"
+                    )
+                if claim_bindings != expected_bindings:
+                    errors.append(
+                        f"claim {claim_id}: resolved bindings mismatch (expected {expected_bindings!r}, got {claim_bindings!r})"
+                    )
+            else:
+                if not isinstance(expected_bindings, list) or len(claim_bindings) != len(expected_bindings):
+                    errors.append(
+                        f"claim {claim_id}: resolved bindings count mismatch (expected {expected_bindings!r}, got {claim_bindings!r})"
+                    )
+                    continue
+                if len(static_segments) != len(claim_bindings) + 1:
+                    errors.append(f"claim {claim_id}: internal static segment alignment error")
+                    continue
+
+                bindings_ok = True
+                for idx, (actual_b, meta, expected_b) in enumerate(zip(claim_bindings, binding_metas, expected_bindings)):
+                    if not isinstance(expected_b, dict):
+                        errors.append(f"claim {claim_id}: malformed expected binding at index {idx}: {expected_b!r}")
+                        bindings_ok = False
+                        continue
+                    if (
+                        actual_b["raw"] != expected_b.get("raw")
+                        or actual_b["checkId"] != expected_b.get("checkId")
+                        or actual_b["key"] != expected_b.get("key")
+                    ):
+                        errors.append(
+                            f"claim {claim_id}: binding metadata mismatch at index {idx} "
+                            f"(expected {expected_b!r}, got {actual_b!r})"
+                        )
+                        bindings_ok = False
+                        continue
+                    cid = actual_b["checkId"]
+                    if not meta["is_numeric"] or cid not in checks_with_verify_tol:
+                        if actual_b["formatted"] != expected_b.get("formatted"):
+                            errors.append(
+                                f"claim {claim_id}: binding {actual_b['raw']!r} mismatch "
+                                f"(expected {expected_b.get('formatted')!r}, got {actual_b['formatted']!r})"
+                            )
+                            bindings_ok = False
+                        continue
+
+                    actual_num = float(meta["raw_val"])
+                    eff_tol = check_tolerances.get(cid, default_tolerance)
+                    use_relative = cid in checks_with_verify_tol
+                    found_expected, expected_raw_val = _lookup_binding_raw_value(expected_results.get(cid), meta)
+                    if not found_expected or not _is_number(expected_raw_val) or not math.isfinite(float(expected_raw_val)):
+                        errors.append(
+                            f"claim {claim_id}: missing numeric expected result for binding {actual_b['raw']!r}"
+                        )
+                        bindings_ok = False
+                        continue
+                    expected_num = float(expected_raw_val)
+                    max_delta = eff_tol + (1e-6 * abs(expected_num) if use_relative else 0.0)
+                    if abs(actual_num - expected_num) > max_delta:
+                        errors.append(
+                            f"claim {claim_id}: numeric binding {actual_b['raw']!r} exceeded tolerance "
+                            f"(expected {expected_num!r}, got {actual_num!r}, diff {abs(actual_num - expected_num):.3e} > tol {max_delta:.3e})"
+                        )
+                        bindings_ok = False
+                        continue
+
+                    parsed_expected_fmt = _parse_formatted_numeric(expected_b.get("formatted"), meta["format_spec"])
+                    if parsed_expected_fmt is None:
+                        errors.append(
+                            f"claim {claim_id}: non-numeric expected formatted binding for {actual_b['raw']!r}: {expected_b.get('formatted')!r}"
+                        )
+                        bindings_ok = False
+                        continue
+                    expected_fmt_num, half_ulp = parsed_expected_fmt
+                    fmt_tol = eff_tol + (1e-6 * abs(expected_fmt_num) if use_relative else 0.0) + half_ulp
+                    if abs(actual_num - expected_fmt_num) > fmt_tol:
+                        errors.append(
+                            f"claim {claim_id}: formatted binding {actual_b['raw']!r} exceeded tolerance "
+                            f"(expected formatted {expected_b.get('formatted')!r}, got {actual_b['formatted']!r})"
+                        )
+                        bindings_ok = False
+
+                if bindings_ok:
+                    reconstructed_parts: list[str] = [static_segments[0]]
+                    for idx, expected_b in enumerate(expected_bindings):
+                        reconstructed_parts.append(str(expected_b.get("formatted", "")))
+                        reconstructed_parts.append(static_segments[idx + 1])
+                    reconstructed_expected = "".join(reconstructed_parts)
+                    if reconstructed_expected != expected_rendered:
+                        errors.append(
+                            f"claim {claim_id}: static claim text mismatch "
+                            f"(expected {expected_rendered!r}, reconstructed {reconstructed_expected!r})"
+                        )
 
     return resolved, errors
 
@@ -1173,10 +1573,37 @@ def main() -> int:
         default=DEFAULT_TOLERANCE,
         help="Absolute numeric tolerance for metric and table verification.",
     )
+    parser.add_argument(
+        "--env-python",
+        action="append",
+        default=[],
+        metavar="CHECK_ID=PATH",
+        help="Override the Python interpreter for a specific check (repeatable, e.g. --env-python chk-torch=/path/to/venv/bin/python).",
+    )
     args = parser.parse_args()
     if not math.isfinite(args.tolerance) or args.tolerance < 0:
         sys.stderr.write(f"ERROR: --tolerance must be a finite non-negative number (got {args.tolerance!r})\\n")
         return 1
+
+    env_python_overrides: dict[str, str] = {}
+    for entry in args.env_python:
+        if "=" not in entry:
+            sys.stderr.write(f"ERROR: --env-python must use CHECK_ID=PATH format (got {entry!r})\\n")
+            return 1
+        override_cid, override_py = entry.split("=", 1)
+        override_cid = override_cid.strip()
+        override_py = override_py.strip()
+        if not ID_RE.match(override_cid) or not override_py:
+            sys.stderr.write(f"ERROR: --env-python must specify a valid CHECK_ID=PATH (got {entry!r})\\n")
+            return 1
+        # Resolve relative paths against caller cwd without dereferencing venv bin/python symlinks.
+        if os.sep in override_py or (os.altsep is not None and os.altsep in override_py):
+            override_py = os.path.abspath(override_py)
+        else:
+            found_py = shutil.which(override_py)
+            if found_py is not None:
+                override_py = os.path.abspath(found_py)
+        env_python_overrides[override_cid] = override_py
 
     bundle_dir = Path(__file__).resolve().parent
     sources_dir = bundle_dir / "sources"
@@ -1187,6 +1614,7 @@ def main() -> int:
     verified_sources: dict[str, str] = {}
     verified_checks: list[dict[str, Any]] = []
     reproduced_results: dict[str, dict[str, Any]] = {}
+    expected_results: dict[str, dict[str, Any]] = {}
 
     try:
         json.loads((bundle_dir / "project.json").read_text(encoding="utf-8"))
@@ -1321,6 +1749,8 @@ def main() -> int:
 
     # Step 1b: Validate complete check and claim inventory against expected/manifest.json.
     manifest_checks_by_id: dict[str, dict[str, Any]] = {}
+    check_tolerances: dict[str, float] = {}
+    checks_with_verify_tol: set[str] = set()
     for entry in manifest_checks:
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
             errors.append(f"manifest: invalid check entry {entry!r}")
@@ -1340,6 +1770,18 @@ def main() -> int:
         if not isinstance(manifest_verdict, str) or manifest_verdict not in VALID_RESULT_VERDICTS:
             errors.append(f"manifest: invalid verdict {manifest_verdict!r} for {cid!r}")
             continue
+        check_tol = args.tolerance
+        check_env = entry.get("environment")
+        if isinstance(check_env, dict) and check_env.get("verifyTolerance") is not None:
+            verify_tol = check_env.get("verifyTolerance")
+            if not (_is_number(verify_tol) and math.isfinite(float(verify_tol)) and 0.0 < float(verify_tol) <= 0.1):
+                errors.append(
+                    f"manifest: {cid} environment.verifyTolerance must be a finite number in (0, 0.1] (got {verify_tol!r})"
+                )
+                continue
+            check_tol = max(args.tolerance, float(verify_tol))
+            checks_with_verify_tol.add(cid)
+        check_tolerances[cid] = check_tol
         manifest_checks_by_id[cid] = entry
 
     manifest_claims_by_id: dict[str, dict[str, Any]] = {}
@@ -1480,6 +1922,51 @@ def main() -> int:
                 errors.append(
                     f"{cid}: check.json verdict mismatch against manifest (expected {manifest_entry.get('verdict')!r}, got {check.get('verdict')!r})"
                 )
+            env_spec = check.get("environment") if isinstance(check.get("environment"), dict) else {}
+            has_extra_pip = isinstance(env_spec.get("pipPackages"), list) and len(env_spec.get("pipPackages")) > 0
+            has_extra_conda = isinstance(env_spec.get("condaPackages"), list) and len(env_spec.get("condaPackages")) > 0
+            has_extra_env = has_extra_pip or has_extra_conda
+            for env_field, hash_field, required_for_check in (
+                ("resolvedLockFile", "resolvedLockHash", has_extra_env),
+                ("condaEnvFile", "condaEnvHash", has_extra_conda),
+            ):
+                env_rel = manifest_entry.get(env_field)
+                expected_env_hash = manifest_entry.get(hash_field)
+                recorded_run_hash = last_run.get(hash_field)
+                if env_rel is None:
+                    if required_for_check:
+                        errors.append(f"{cid}: custom environment check missing required {env_field} in manifest")
+                    elif expected_env_hash is not None:
+                        errors.append(f"{cid}: manifest specifies {hash_field} without {env_field}")
+                    elif recorded_run_hash is not None:
+                        errors.append(f"{cid}: check.json lastRun.{hash_field} recorded without bundled {env_field}")
+                    continue
+                try:
+                    safe_env_rel = _assert_safe_rel_path(env_rel, f"{cid}.{env_field}")
+                    if not safe_env_rel.startswith(check_prefix):
+                        raise ValueError(f"{env_field} must reside under {check_prefix!r} (got {safe_env_rel!r})")
+                    env_src = _resolve_inside(bundle_dir, safe_env_rel, f"{cid}.{env_field}")
+                except Exception as exc:
+                    errors.append(f"{cid}: unsafe {env_field}: {exc}")
+                    continue
+                if not env_src.is_file():
+                    errors.append(f"{cid}: missing {env_field} {safe_env_rel}")
+                    continue
+                if not isinstance(expected_env_hash, str) or not expected_env_hash.strip():
+                    errors.append(f"{cid}: manifest missing valid {hash_field} for {safe_env_rel}")
+                    continue
+                if not isinstance(recorded_run_hash, str) or not recorded_run_hash.strip():
+                    errors.append(f"{cid}: check.json lastRun missing valid {hash_field} for {safe_env_rel}")
+                    continue
+                actual_env_hash = _sha256_file(env_src)
+                if actual_env_hash != expected_env_hash:
+                    errors.append(
+                        f"{cid}: SHA-256 mismatch for {safe_env_rel} (expected {expected_env_hash}, got {actual_env_hash})"
+                    )
+                elif recorded_run_hash != actual_env_hash:
+                    errors.append(
+                        f"{cid}: {safe_env_rel} hash does not match check.json lastRun.{hash_field}"
+                    )
             ordered_checks.append((cid, check, manifest_entry))
         elif kind == "passage":
             passage = check.get("passage")
@@ -1608,25 +2095,65 @@ def main() -> int:
                 "PYTHONNOUSERSITE": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONUNBUFFERED": "1",
+                "PYTHONHASHSEED": "0",
+                "OMP_NUM_THREADS": "2",
+                "OPENBLAS_NUM_THREADS": "2",
+                "MKL_NUM_THREADS": "2",
+                "VECLIB_MAXIMUM_THREADS": "2",
+                "NUMEXPR_NUM_THREADS": "2",
                 "LC_ALL": "C.UTF-8",
                 "LANG": "C.UTF-8",
             }
-            if "PATH" in os.environ:
-                minimal_env["PATH"] = os.environ["PATH"]
+            check_python = env_python_overrides.get(cid, sys.executable)
+            resolved_check_python = (
+                shutil.which(check_python)
+                if (os.sep not in check_python and (os.altsep is None or os.altsep not in check_python))
+                else check_python
+            )
+            check_python_bin_dir = os.path.dirname(os.path.abspath(resolved_check_python or check_python))
+            existing_path = os.environ.get("PATH", "")
+            minimal_env["PATH"] = (
+                f"{check_python_bin_dir}{os.pathsep}{existing_path}" if existing_path else check_python_bin_dir
+            )
             if "SYSTEMROOT" in os.environ:
                 minimal_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
-            proc = subprocess.run(
-                [sys.executable, "script.py", "--params", "params.json", "--out", "out"],
-                cwd=str(tmp_dir),
-                env=minimal_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [check_python, "script.py", "--params", "params.json", "--out", "out"],
+                    cwd=str(tmp_dir),
+                    env=minimal_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                errors.append(f"{cid}: failed to execute Python interpreter {check_python!r}: {exc}")
+                continue
             if proc.returncode != 0:
                 stderr_tail = proc.stderr.strip()[-1000:]
-                errors.append(f"{cid}: script exited with code {proc.returncode}: {stderr_tail}")
+                err_msg = f"{cid}: script exited with code {proc.returncode}: {stderr_tail}"
+                check_env_meta = manifest_entry.get("environment")
+                has_custom_env = isinstance(check_env_meta, dict) and (
+                    bool(check_env_meta.get("pipPackages")) or bool(check_env_meta.get("condaPackages"))
+                )
+                if has_custom_env and cid not in env_python_overrides:
+                    env_file_hints = [
+                        rel
+                        for rel in (manifest_entry.get("resolvedLockFile"), manifest_entry.get("condaEnvFile"))
+                        if isinstance(rel, str) and rel
+                    ]
+                    if env_file_hints:
+                        err_msg += (
+                            f" (Hint: {cid} declares custom packages; recreate its environment from "
+                            f"{', '.join(env_file_hints)} and re-run with --env-python {cid}=/path/to/env/bin/python)"
+                        )
+                    else:
+                        err_msg += (
+                            f" (Hint: {cid} declares custom packages; recreate its environment and re-run with "
+                            f"--env-python {cid}=/path/to/env/bin/python)"
+                        )
+                errors.append(err_msg)
                 continue
 
             result_path = tmp_out / "result.json"
@@ -1655,7 +2182,17 @@ def main() -> int:
                 if "details" in expected_payload and not isinstance(expected_payload["details"], dict):
                     expected_payload = dict(expected_payload)
                     expected_payload.pop("details", None)
-            mismatches = _compare_results(cid, actual_payload, expected_payload, args.tolerance)
+            check_tolerance = check_tolerances.get(cid, args.tolerance)
+            has_verify_tol = cid in checks_with_verify_tol
+            mismatches = _compare_results(
+                cid,
+                actual_payload,
+                expected_payload,
+                check_tolerance,
+                exact_int=not has_verify_tol,
+                ignore_device=has_verify_tol,
+                use_relative=has_verify_tol,
+            )
             if actual_payload.get("verdict") != manifest_entry.get("verdict"):
                 mismatches.append(
                     f"{cid}: manifest verdict mismatch (expected {manifest_entry.get('verdict')!r}, got {actual_payload.get('verdict')!r})"
@@ -1665,18 +2202,31 @@ def main() -> int:
                 continue
 
             reproduced_results[cid] = actual_payload
+            expected_results[cid] = expected_payload
             result_hash = _sha256_file(result_path)
             staged_to_publish.append((cid, out_dest, tmp_out, actual_payload, result_hash))
 
-        # Step 4: Re-resolve every {{checkId:...}} live value reference and verify exact renderedText parity.
+        # Step 4: Re-resolve every {{checkId:...}} live value reference and verify renderedText & prediction-graded verdicts.
         if not errors:
             resolved_live_values, live_errors = _verify_claim_live_values(
                 claims,
                 reproduced_results,
+                expected_results,
                 manifest_claims_by_id,
                 skipped_failed_ids,
+                check_tolerances,
+                checks_with_verify_tol,
+                args.tolerance,
             )
             errors.extend(live_errors)
+            errors.extend(
+                _verify_prediction_graded_verdicts(
+                    claims,
+                    reproduced_results,
+                    expected_results,
+                    skipped_failed_ids,
+                )
+            )
 
         # Step 4b: Confirm every exported check's replayed/verified verdict matches expected/manifest.json.
         if not errors:
@@ -1823,6 +2373,12 @@ export async function exportReproducibleBundle(
         outRel: string;
         resultFull: string;
         resultHash: string;
+        resolvedLockRel?: string;
+        resolvedLockFull?: string;
+        resolvedLockHash?: string;
+        condaEnvRel?: string;
+        condaEnvFull?: string;
+        condaEnvHash?: string;
       }> = [];
       const passageCheckCopySpecs: Array<{
         checkId: string;
@@ -1967,6 +2523,68 @@ export async function exportReproducibleBundle(
             throw new Error(`Cannot export bundle: check "${checkId}" script or params changed since lastRun`);
           }
 
+          const requirePipLock = hasExtraEnvPackages(check.environment);
+          const requireCondaEnv = (check.environment?.condaPackages?.length ?? 0) > 0;
+          if (
+            requirePipLock &&
+            (typeof check.lastRun.resolvedLockHash !== "string" || check.lastRun.resolvedLockHash.trim().length === 0)
+          ) {
+            throw new Error(
+              `Cannot export bundle: custom-environment check "${checkId}" is missing required lastRun.resolvedLockHash for ${RESOLVED_REQUIREMENTS_LOCK_FILE}`,
+            );
+          }
+          if (
+            requireCondaEnv &&
+            (typeof check.lastRun.condaEnvHash !== "string" || check.lastRun.condaEnvHash.trim().length === 0)
+          ) {
+            throw new Error(
+              `Cannot export bundle: conda-environment check "${checkId}" is missing required lastRun.condaEnvHash for ${CONDA_ENVIRONMENT_FILE}`,
+            );
+          }
+
+          const resolveRecordedCheckEnvFile = async (
+            fileName: string,
+            expectedRecordedHash?: string,
+          ): Promise<{ relPath: string; fullPath: string; hash: string } | undefined> => {
+            if (expectedRecordedHash === undefined) {
+              return undefined;
+            }
+            const trimmedExpected = expectedRecordedHash.trim();
+            if (trimmedExpected.length === 0) {
+              throw new Error(
+                `Cannot export bundle: check "${checkId}" has an empty recorded hash for ${fileName}`,
+              );
+            }
+            const relPath = `${CHECKS_DIR}/${checkId}/${fileName}`;
+            let resolved: { fullPath: string; exists: boolean };
+            try {
+              resolved = await resolveSafeProjectFileNoSymlink(
+                projectDir,
+                relPath,
+                `check("${checkId}").${fileName}`,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              throw new Error(`Cannot export bundle: check "${checkId}" ${fileName}: ${msg}`);
+            }
+            if (!resolved.exists) {
+              throw new Error(
+                `Cannot export bundle: check "${checkId}" is missing required ${fileName} recorded in lastRun`,
+              );
+            }
+            const hash = await sha256File(resolved.fullPath);
+            if (hash !== trimmedExpected) {
+              throw new Error(
+                `Cannot export bundle: check "${checkId}" ${fileName} SHA-256 mismatch (expected ${trimmedExpected}, got ${hash})`,
+              );
+            }
+            return { relPath, fullPath: resolved.fullPath, hash };
+          };
+          const [resolvedLockFile, condaEnvFile] = await Promise.all([
+            resolveRecordedCheckEnvFile(RESOLVED_REQUIREMENTS_LOCK_FILE, check.lastRun.resolvedLockHash),
+            resolveRecordedCheckEnvFile(CONDA_ENVIRONMENT_FILE, check.lastRun.condaEnvHash),
+          ]);
+
           dataCheckCopySpecs.push({
             checkId,
             scriptRel,
@@ -1978,6 +2596,20 @@ export async function exportReproducibleBundle(
             outRel,
             resultFull,
             resultHash,
+            ...(resolvedLockFile !== undefined
+              ? {
+                  resolvedLockRel: resolvedLockFile.relPath,
+                  resolvedLockFull: resolvedLockFile.fullPath,
+                  resolvedLockHash: resolvedLockFile.hash,
+                }
+              : {}),
+            ...(condaEnvFile !== undefined
+              ? {
+                  condaEnvRel: condaEnvFile.relPath,
+                  condaEnvFull: condaEnvFile.fullPath,
+                  condaEnvHash: condaEnvFile.hash,
+                }
+              : {}),
           });
         } else {
           if (!check.passage) {
@@ -2157,11 +2789,39 @@ export async function exportReproducibleBundle(
       }
       const exportEvaluated = evaluateProject(exportProject, exportOnDiskHashes);
 
+      const [plotStylePath, requirementsLockPath] = await Promise.all([
+        resolvePlotStylePath(),
+        resolveRequirementsLockPath(),
+      ]);
+      const requirementsLockHash =
+        requirementsLockPath !== undefined ? await sha256File(requirementsLockPath) : undefined;
+      const currentLockShortHash =
+        requirementsLockHash !== undefined ? requirementsLockHash.slice(0, 16) : undefined;
+
       const dataSpecsById = new Map(dataCheckCopySpecs.map((spec) => [spec.checkId, spec]));
       const manifestChecks: Array<
-        | { id: string; kind: "data"; verdict: string; scriptHash: string; paramsHash: string }
+        | {
+            id: string;
+            kind: "data";
+            verdict: string;
+            scriptHash: string;
+            paramsHash: string;
+            envLockHash?: string;
+            environment?: CheckEnvironmentSpec;
+            resolvedPackages?: string[];
+            device?: string;
+            resolvedLockFile?: string;
+            resolvedLockHash?: string;
+            condaEnvFile?: string;
+            condaEnvHash?: string;
+          }
         | { id: string; kind: "passage"; verdict: string }
       > = [];
+      const envLockMismatches: Array<{
+        checkId: string;
+        recordedEnvLockHash: string;
+        bundledEnvLockHash: string;
+      }> = [];
       for (const checkId of exportedChecks) {
         const check = exportProject.checks[checkId]!;
         if (check.kind === "data") {
@@ -2172,7 +2832,32 @@ export async function exportReproducibleBundle(
             verdict: check.verdict,
             scriptHash: spec.scriptHash,
             paramsHash: spec.paramsHash,
+            ...(check.lastRun?.envLockHash !== undefined ? { envLockHash: check.lastRun.envLockHash } : {}),
+            ...(check.environment !== undefined ? { environment: check.environment } : {}),
+            ...(check.lastRun?.resolvedPackages !== undefined && check.lastRun.resolvedPackages.length > 0
+              ? { resolvedPackages: check.lastRun.resolvedPackages }
+              : {}),
+            ...(check.lastRun?.device !== undefined ? { device: check.lastRun.device } : {}),
+            ...(spec.resolvedLockRel !== undefined ? { resolvedLockFile: spec.resolvedLockRel } : {}),
+            ...(spec.resolvedLockHash !== undefined ? { resolvedLockHash: spec.resolvedLockHash } : {}),
+            ...(spec.condaEnvRel !== undefined ? { condaEnvFile: spec.condaEnvRel } : {}),
+            ...(spec.condaEnvHash !== undefined ? { condaEnvHash: spec.condaEnvHash } : {}),
           });
+          const hasCustomEnvPackages =
+            (check.environment?.pipPackages?.length ?? 0) > 0 ||
+            (check.environment?.condaPackages?.length ?? 0) > 0;
+          if (
+            currentLockShortHash !== undefined &&
+            !hasCustomEnvPackages &&
+            check.lastRun?.envLockHash !== undefined &&
+            check.lastRun.envLockHash !== currentLockShortHash
+          ) {
+            envLockMismatches.push({
+              checkId,
+              recordedEnvLockHash: check.lastRun.envLockHash,
+              bundledEnvLockHash: currentLockShortHash,
+            });
+          }
         } else {
           manifestChecks.push({
             id: checkId,
@@ -2195,13 +2880,6 @@ export async function exportReproducibleBundle(
         })),
       }));
 
-      const [plotStylePath, requirementsLockPath] = await Promise.all([
-        resolvePlotStylePath(),
-        resolveRequirementsLockPath(),
-      ]);
-      const requirementsLockHash =
-        requirementsLockPath !== undefined ? await sha256File(requirementsLockPath) : undefined;
-
       const manifestPayload = {
         schemaVersion: exportProject.schemaVersion,
         exportedSources: exportedSourceHashes,
@@ -2211,6 +2889,7 @@ export async function exportReproducibleBundle(
           ? { skippedFailedChecks: manifestSkippedFailedChecks.map((s) => ({ id: s.checkId, reason: s.reason })) }
           : {}),
         ...(requirementsLockHash !== undefined ? { requirementsLockHash } : {}),
+        ...(envLockMismatches.length > 0 ? { envLockMismatches } : {}),
         claims: manifestClaims,
       };
 
@@ -2277,6 +2956,28 @@ export async function exportReproducibleBundle(
           spec.resultHash,
           `check "${spec.checkId}" result`,
         );
+        if (
+          spec.resolvedLockFull !== undefined &&
+          spec.resolvedLockRel !== undefined &&
+          spec.resolvedLockHash !== undefined
+        ) {
+          await copyFileIntoDestAndVerifyHash(
+            spec.resolvedLockFull,
+            stagingDir,
+            spec.resolvedLockRel,
+            spec.resolvedLockHash,
+            `check "${spec.checkId}" ${RESOLVED_REQUIREMENTS_LOCK_FILE}`,
+          );
+        }
+        if (spec.condaEnvFull !== undefined && spec.condaEnvRel !== undefined && spec.condaEnvHash !== undefined) {
+          await copyFileIntoDestAndVerifyHash(
+            spec.condaEnvFull,
+            stagingDir,
+            spec.condaEnvRel,
+            spec.condaEnvHash,
+            `check "${spec.checkId}" ${CONDA_ENVIRONMENT_FILE}`,
+          );
+        }
       }
 
       for (const spec of passageCheckCopySpecs) {

@@ -97,10 +97,12 @@ const LINUX_BROAD_CONTAINER_DIRS = new Set(["/", "/tmp", "/run", "/home", "/User
 /** Non-abortable signal used for lease cleanup so releasing an active guard always runs to completion. */
 const NEVER_ABORT_SIGNAL = new AbortController().signal;
 
-/** Lets a command write only into the board folder, the package cache folder and devices such as /dev/null; it does not stop other actions. */
+/** Lets a command write only inside the board folder, the package cache folder and devices such as /dev/null, without unlinking, replacing, or re-moding the board or cache root directories themselves (while keeping access(W_OK) working on them). */
 export const WRITE_SANDBOX_PROFILE = `(version 1)
 (allow default)
-(deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath (param "CACHE")) (subpath "/dev"))))`;
+(deny file-write* (require-not (require-any (subpath (param "BOARD")) (subpath (param "CACHE")) (subpath "/dev"))))
+(deny file-write-unlink file-write-create file-write-mode file-write-owner file-write-flags (literal (param "BOARD")))
+(deny file-write-unlink file-write-create file-write-mode file-write-owner file-write-flags (literal (param "CACHE")))`;
 
 /**
  * Hardened macOS Seatbelt profile applied to EVERY sandboxed command (both "write" and "analysis" kinds):

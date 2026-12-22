@@ -26,6 +26,13 @@ import { renderDraftMarkdown } from "./draft-renderer.ts";
 import { evaluateProject } from "./evaluator.ts";
 import { stringifyTableKey } from "./live-values.ts";
 import {
+  CONDA_ENVIRONMENT_FILE,
+  ensureV2CheckRunsRoot,
+  hasExtraEnvPackages,
+  RESOLVED_REQUIREMENTS_LOCK_FILE,
+  V2_CHECK_RUNS_TEMP_SUBDIR,
+} from "./python-env.ts";
+import {
   assertSafeRelativePath,
   assertValidId,
   extractMultiFileTabularDataUnit,
@@ -35,6 +42,7 @@ import {
   readCheckParams,
   readOnDiskCheckHashes,
   readProject,
+  resolveSafeProjectFileNoSymlink,
   resolveSafeProjectPath,
   sha256File,
   sha256Text,
@@ -43,6 +51,7 @@ import {
   withProjectLock,
   writeCheckParams,
   writeProject,
+  writeProjectFileNoSymlinkAtomic,
 } from "./store.ts";
 import { computeBriefingDiff } from "./tracked-changes.ts";
 import type {
@@ -60,7 +69,7 @@ import type {
 
 const DEFAULT_PYTHON_COMMAND = "python3";
 export const DEFAULT_AGENT_CHECK_TIMEOUT_MS = 300_000;
-export const DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS = 120_000;
+export const DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS = 300_000;
 const VERSION_TIMEOUT_MS = 10_000;
 const MAX_EXEC_BUFFER_BYTES = 10 * 1024 * 1024;
 const MAX_OUTPUT_TAIL_CHARS = 4_000;
@@ -73,6 +82,7 @@ const DEFAULT_PARAMS_FILE = "params.json";
 const DEFAULT_OUT_DIR = "out";
 const RESULT_FILE = "result.json";
 export const PLOT_STYLE_FILE = "deep_dive_plot_style.mplstyle";
+export { CONDA_ENVIRONMENT_FILE, RESOLVED_REQUIREMENTS_LOCK_FILE, V2_CHECK_RUNS_TEMP_SUBDIR };
 
 export async function resolvePlotStylePath(): Promise<string | undefined> {
   const candidates: string[] = [];
@@ -118,6 +128,22 @@ export class CheckAbortedError extends Error {
   }
 }
 
+export class CheckTimeoutError extends Error {
+  readonly checkId?: string;
+  readonly timeoutMs?: number;
+
+  constructor(message: string, details?: { checkId?: string; timeoutMs?: number }) {
+    super(message);
+    this.name = "CheckTimeoutError";
+    if (details?.checkId !== undefined) {
+      this.checkId = details.checkId;
+    }
+    if (details?.timeoutMs !== undefined) {
+      this.timeoutMs = details.timeoutMs;
+    }
+  }
+}
+
 export type CheckCommandWrapper = (
   cmd: string,
   args: string[],
@@ -131,6 +157,9 @@ export interface RunDataCheckOptions {
   signal?: AbortSignal;
   deadlineMs?: number;
   envLockHash?: string;
+  resolvedPackages?: string[];
+  resolvedLockPath?: string;
+  condaEnvPath?: string;
   mplCacheDir?: string;
   requireFigure?: boolean;
 }
@@ -140,6 +169,7 @@ export interface StagedDataCheckExecutionResult {
   scriptText: string;
   paramsText: string;
   outputFiles: Array<{ relPath: string; bytes: Buffer }>;
+  envFiles?: Array<{ relPath: string; bytes: Buffer }>;
 }
 
 export interface RunDataCheckResult {
@@ -193,6 +223,85 @@ async function writeTextAtomic(filePath: string, content: string): Promise<void>
   }
 }
 
+async function readEnvSnapshotFiles(
+  checkId: string,
+  environment: Check["environment"] | undefined,
+  options?: Pick<RunDataCheckOptions, "resolvedLockPath" | "condaEnvPath">,
+): Promise<Array<{ relPath: string; bytes: Buffer }>> {
+  const requirePipLock = hasExtraEnvPackages(environment);
+  const requireCondaEnv = (environment?.condaPackages?.length ?? 0) > 0;
+  const candidates: Array<{ relPath: string; filePath?: string; required: boolean }> = [
+    { relPath: RESOLVED_REQUIREMENTS_LOCK_FILE, filePath: options?.resolvedLockPath, required: requirePipLock },
+    { relPath: CONDA_ENVIRONMENT_FILE, filePath: options?.condaEnvPath, required: requireCondaEnv },
+  ];
+  const files: Array<{ relPath: string; bytes: Buffer }> = [];
+  const missingRequired: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate.filePath !== "string" || candidate.filePath.trim().length === 0) {
+      if (candidate.required) {
+        missingRequired.push(candidate.relPath);
+      }
+      continue;
+    }
+    try {
+      const info = await lstat(candidate.filePath);
+      if (info.isSymbolicLink()) {
+        throw new Error(`Environment snapshot file "${candidate.relPath}" must not be a symbolic link`);
+      }
+      if (!info.isFile()) {
+        if (candidate.required) {
+          throw new Error(
+            `Custom-environment check "${checkId}" requires regular environment snapshot file "${candidate.relPath}"`,
+          );
+        }
+        continue;
+      }
+      const bytes = await readFile(candidate.filePath);
+      if (candidate.required && bytes.toString("utf8").trim().length === 0) {
+        throw new Error(
+          `Custom-environment check "${checkId}" environment snapshot file "${candidate.relPath}" must not be empty`,
+        );
+      }
+      files.push({ relPath: candidate.relPath, bytes });
+    } catch (err) {
+      if (isErrnoWithCode(err, "ENOENT")) {
+        if (candidate.required) {
+          throw new Error(
+            `Custom-environment check "${checkId}" is missing required environment snapshot file "${candidate.relPath}"`,
+          );
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (missingRequired.length > 0) {
+    throw new Error(
+      `Custom-environment check "${checkId}" requires environment snapshot file "${missingRequired[0]}"`,
+    );
+  }
+  return files;
+}
+
+function computeEnvSnapshotHashes(
+  envFiles: ReadonlyArray<{ relPath: string; bytes: Buffer }>,
+): { resolvedLockHash?: string; condaEnvHash?: string } {
+  let resolvedLockHash: string | undefined;
+  let condaEnvHash: string | undefined;
+  for (const file of envFiles) {
+    const digest = createHash("sha256").update(file.bytes).digest("hex");
+    if (file.relPath === RESOLVED_REQUIREMENTS_LOCK_FILE) {
+      resolvedLockHash = digest;
+    } else if (file.relPath === CONDA_ENVIRONMENT_FILE) {
+      condaEnvHash = digest;
+    }
+  }
+  return {
+    ...(resolvedLockHash !== undefined ? { resolvedLockHash } : {}),
+    ...(condaEnvHash !== undefined ? { condaEnvHash } : {}),
+  };
+}
+
 function resolveCheckScopedRelPath(
   checkId: string,
   provided: string | undefined,
@@ -243,7 +352,36 @@ async function resolveSafeSourceFile(
 const MPL_CONFIG_DIR_NAME = ".mplconfig";
 const FIGURE_REQUIRED_ROLES: ReadonlySet<Check["role"]> = new Set(["primary", "replication", "break-it"]);
 
-function buildMinimalEnv(tempWorkspace: string): NodeJS.ProcessEnv {
+function normalizeResolvedPackages(raw?: readonly string[]): string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new Error("resolvedPackages must be an array of strings");
+  }
+  const normalized: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") {
+      throw new Error("resolvedPackages entries must be strings");
+    }
+    const trimmed = entry.trim();
+    if (trimmed.length > 0) {
+      normalized.push(trimmed);
+    }
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function extractResultDevice(payload: CheckResultPayload | undefined): string | undefined {
+  const raw = payload?.details?.device;
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function buildMinimalEnv(tempWorkspace: string, pythonCommand?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     HOME: tempWorkspace,
     TMPDIR: tempWorkspace,
@@ -254,11 +392,24 @@ function buildMinimalEnv(tempWorkspace: string): NodeJS.ProcessEnv {
     PYTHONNOUSERSITE: "1",
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONUNBUFFERED: "1",
+    PYTHONHASHSEED: "0",
+    OMP_NUM_THREADS: "2",
+    OPENBLAS_NUM_THREADS: "2",
+    MKL_NUM_THREADS: "2",
+    VECLIB_MAXIMUM_THREADS: "2",
+    NUMEXPR_NUM_THREADS: "2",
     LC_ALL: "C.UTF-8",
     LANG: "C.UTF-8",
   };
-  if (process.env.PATH !== undefined) {
-    env.PATH = process.env.PATH;
+  const existingPath = process.env.PATH;
+  if (pythonCommand !== undefined && path.isAbsolute(pythonCommand)) {
+    const binDir = path.dirname(pythonCommand);
+    env.PATH =
+      existingPath !== undefined && existingPath.length > 0
+        ? `${binDir}${path.delimiter}${existingPath}`
+        : binDir;
+  } else if (existingPath !== undefined) {
+    env.PATH = existingPath;
   }
   if (process.env.SYSTEMROOT !== undefined) {
     env.SYSTEMROOT = process.env.SYSTEMROOT;
@@ -430,9 +581,19 @@ async function detectPythonVersion(
   pythonCommand: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
+  cwd: string,
+  commandWrapper?: CheckCommandWrapper,
   signal?: AbortSignal,
 ): Promise<string> {
-  const result = await execProcess(pythonCommand, ["--version"], {
+  const versionArgs = ["--version"];
+  const wrapped = commandWrapper
+    ? commandWrapper(pythonCommand, [...versionArgs], cwd)
+    : { command: pythonCommand, args: versionArgs };
+  if (typeof wrapped.command !== "string" || wrapped.command.trim().length === 0 || !Array.isArray(wrapped.args)) {
+    throw new Error("commandWrapper must return { command: non-empty string, args: string[] }");
+  }
+  const result = await execProcess(wrapped.command, wrapped.args, {
+    cwd,
     timeoutMs: Math.min(timeoutMs, VERSION_TIMEOUT_MS),
     env,
     ...(signal !== undefined ? { signal } : {}),
@@ -448,6 +609,37 @@ async function detectPythonVersion(
     throw new Error(`"${pythonCommand} --version" produced empty output`);
   }
   return combined;
+}
+
+async function ensureCheckRunsRoot(): Promise<string> {
+  return ensureV2CheckRunsRoot();
+}
+
+/**
+ * Probes `pythonCommand --version` inside its own disposable workspace so a buggy or
+ * malicious interpreter can never plant files (e.g. out/result.json) into the check workspace.
+ */
+async function detectPythonVersionInIsolatedWorkspace(
+  checkRunsRoot: string,
+  pythonCommand: string,
+  timeoutMs: number,
+  commandWrapper?: CheckCommandWrapper,
+  signal?: AbortSignal,
+): Promise<string> {
+  const probeWorkspace = await mkdtemp(path.join(checkRunsRoot, "pyver-"));
+  try {
+    const probeEnv = buildMinimalEnv(probeWorkspace, pythonCommand);
+    return await detectPythonVersion(
+      pythonCommand,
+      probeEnv,
+      timeoutMs,
+      probeWorkspace,
+      commandWrapper,
+      signal,
+    );
+  } finally {
+    await rm(probeWorkspace, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -995,6 +1187,7 @@ export async function executeStagedDataCheck(
   if (envLockHash !== undefined && (typeof envLockHash !== "string" || envLockHash.trim().length === 0)) {
     throw new Error("envLockHash must be a non-empty string");
   }
+  const resolvedPackages = normalizeResolvedPackages(options?.resolvedPackages);
   if (!isPlainObject(files.params)) {
     throw new Error(`Check "${safeCheckId}" params must be a plain object`);
   }
@@ -1032,14 +1225,16 @@ export async function executeStagedDataCheck(
     sortedUniqueInputHashes,
   );
 
-  const tempWorkspace = await mkdtemp(path.join(tmpdir(), `deep-dive-check-${safeCheckId}-`));
+  const checkRunsRoot = await ensureCheckRunsRoot();
+  const tempWorkspace = await mkdtemp(path.join(checkRunsRoot, `deep-dive-check-${safeCheckId}-`));
   try {
     const { effectiveTimeoutMs: runTimeoutBeforeDetect } = resolveEffectiveTimeout(timeoutMs, options);
-    const minimalEnv = buildMinimalEnv(tempWorkspace);
-    const pythonVersion = await detectPythonVersion(
+    const minimalEnv = buildMinimalEnv(tempWorkspace, pythonCommand);
+    const pythonVersion = await detectPythonVersionInIsolatedWorkspace(
+      checkRunsRoot,
       pythonCommand,
-      minimalEnv,
       runTimeoutBeforeDetect,
+      options?.commandWrapper,
       options?.signal,
     );
 
@@ -1136,6 +1331,7 @@ export async function executeStagedDataCheck(
         inputHashes,
         resultHash: "",
         ...(envLockHash !== undefined ? { envLockHash } : {}),
+        ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
         exitCode: execResult.exitCode,
         durationMs,
         ranAt,
@@ -1179,6 +1375,9 @@ export async function executeStagedDataCheck(
         .join("\n"),
     );
     const stderrTail = trimTail(execResult.stderr);
+    const device = extractResultDevice(validatedResult.payload);
+    const envFiles = await readEnvSnapshotFiles(safeCheckId, check.environment, options);
+    const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
     const lastRun: CheckRunRecord = {
       command: wrapped.command,
       args: wrapped.args,
@@ -1188,6 +1387,10 @@ export async function executeStagedDataCheck(
       inputHashes,
       resultHash,
       ...(envLockHash !== undefined ? { envLockHash } : {}),
+      ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
+      ...(resolvedLockHash !== undefined ? { resolvedLockHash } : {}),
+      ...(condaEnvHash !== undefined ? { condaEnvHash } : {}),
+      ...(device !== undefined ? { device } : {}),
       exitCode: 0,
       durationMs,
       ranAt,
@@ -1212,6 +1415,7 @@ export async function executeStagedDataCheck(
       scriptText: files.script,
       paramsText,
       outputFiles,
+      ...(envFiles.length > 0 ? { envFiles } : {}),
     };
   } finally {
     await rm(tempWorkspace, { recursive: true, force: true });
@@ -1257,6 +1461,7 @@ async function runDataCheckInternal(
   if (envLockHash !== undefined && (typeof envLockHash !== "string" || envLockHash.trim().length === 0)) {
     throw new Error("envLockHash must be a non-empty string");
   }
+  const resolvedPackages = normalizeResolvedPackages(options?.resolvedPackages);
 
   resolveEffectiveTimeout(timeoutMs, options);
 
@@ -1308,11 +1513,18 @@ async function runDataCheckInternal(
     sortedUniqueInputHashes,
   );
 
-  const tempWorkspace = await mkdtemp(path.join(tmpdir(), `deep-dive-check-${safeCheckId}-`));
+  const checkRunsRoot = await ensureCheckRunsRoot();
+  const tempWorkspace = await mkdtemp(path.join(checkRunsRoot, `deep-dive-check-${safeCheckId}-`));
   try {
     const { effectiveTimeoutMs: detectTimeout } = resolveEffectiveTimeout(timeoutMs, options);
-    const minimalEnv = buildMinimalEnv(tempWorkspace);
-    const pythonVersion = await detectPythonVersion(pythonCommand, minimalEnv, detectTimeout, options?.signal);
+    const minimalEnv = buildMinimalEnv(tempWorkspace, pythonCommand);
+    const pythonVersion = await detectPythonVersionInIsolatedWorkspace(
+      checkRunsRoot,
+      pythonCommand,
+      detectTimeout,
+      options?.commandWrapper,
+      options?.signal,
+    );
 
     const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
     const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
@@ -1384,6 +1596,11 @@ async function runDataCheckInternal(
       }
     }
 
+    const envFiles =
+      failureReason === undefined && validatedResult !== undefined
+        ? await readEnvSnapshotFiles(safeCheckId, check.environment, options)
+        : [];
+
     return await withProjectLock(projectDir, async () => {
       if (options?.signal?.aborted) {
         throw new CheckAbortedError(`Check "${safeCheckId}" execution aborted before publication`);
@@ -1406,6 +1623,13 @@ async function runDataCheckInternal(
         throw new Error(`Check "${safeCheckId}" params.json changed during execution; aborting stale publication`);
       }
 
+      if (execResult.timedOut && latestCheck.verdict !== "failed" && latestCheck.result !== undefined) {
+        throw new CheckTimeoutError(
+          `Check "${safeCheckId}" timed out after ${Math.round(execTimeoutMs)} ms; previous verified results were preserved`,
+          { checkId: safeCheckId, timeoutMs: Math.round(execTimeoutMs) },
+        );
+      }
+
       let updatedCheck: Check;
       if (failureReason !== undefined || !validatedResult) {
         // Clear out/ so stale result.json from a previous run can never be mistaken for fresh output.
@@ -1417,6 +1641,10 @@ async function runDataCheckInternal(
         );
         const stderrTail = trimTail(stderrParts.join("\n"));
 
+        const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
+        const preservedResolvedLockHash = resolvedLockHash ?? latestCheck.lastRun?.resolvedLockHash;
+        const preservedCondaEnvHash = condaEnvHash ?? latestCheck.lastRun?.condaEnvHash;
+
         const lastRun: CheckRunRecord = {
           command: wrapped.command,
           args: wrapped.args,
@@ -1426,6 +1654,9 @@ async function runDataCheckInternal(
           inputHashes,
           resultHash: "",
           ...(envLockHash !== undefined ? { envLockHash } : {}),
+          ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
+          ...(preservedResolvedLockHash !== undefined ? { resolvedLockHash: preservedResolvedLockHash } : {}),
+          ...(preservedCondaEnvHash !== undefined ? { condaEnvHash: preservedCondaEnvHash } : {}),
           exitCode: execResult.exitCode,
           durationMs,
           ranAt,
@@ -1455,9 +1686,66 @@ async function runDataCheckInternal(
           });
         }
 
-        await replaceOutDirAtomically(outFull, filesToPublish, () => {
-          hooks?.onOutPublished?.();
-        });
+        // Validate every snapshot destination (no symlinks, no directories) and back up any prior
+        // contents BEFORE modifying out/ or any snapshot file so failure leaves out/ untouched
+        // and lets updateCheckParamsAndRerun cleanly roll back params.json.
+        const validatedEnvDests: Array<{
+          relPath: string;
+          projectRelPath: string;
+          fullPath: string;
+          previousBytes?: Buffer;
+          bytes: Buffer;
+        }> = [];
+        for (const envFile of envFiles) {
+          const projectRelPath = `${CHECKS_DIR}/${safeCheckId}/${envFile.relPath}`;
+          const resolved = await resolveSafeProjectFileNoSymlink(
+            projectDir,
+            projectRelPath,
+            `check("${safeCheckId}").${envFile.relPath}`,
+          );
+          const previousBytes = resolved.exists ? await readFile(resolved.fullPath) : undefined;
+          validatedEnvDests.push({
+            relPath: envFile.relPath,
+            projectRelPath,
+            fullPath: resolved.fullPath,
+            previousBytes,
+            bytes: envFile.bytes,
+          });
+        }
+
+        const writtenEnvDests: typeof validatedEnvDests = [];
+        let outPublishedLocal = false;
+        try {
+          for (const entry of validatedEnvDests) {
+            await writeProjectFileNoSymlinkAtomic(
+              projectDir,
+              entry.projectRelPath,
+              entry.bytes,
+              `check("${safeCheckId}").${entry.relPath}`,
+            );
+            writtenEnvDests.push(entry);
+          }
+          await replaceOutDirAtomically(outFull, filesToPublish, () => {
+            outPublishedLocal = true;
+            hooks?.onOutPublished?.();
+          });
+        } catch (publishErr) {
+          if (!outPublishedLocal) {
+            for (const entry of writtenEnvDests) {
+              if (entry.previousBytes !== undefined) {
+                await writeProjectFileNoSymlinkAtomic(
+                  projectDir,
+                  entry.projectRelPath,
+                  entry.previousBytes,
+                  `check("${safeCheckId}").${entry.relPath}`,
+                ).catch(() => {});
+              } else {
+                await rm(entry.fullPath, { force: true }).catch(() => {});
+              }
+            }
+          }
+          throw publishErr;
+        }
         const publishedResultPath = path.join(outFull, RESULT_FILE);
         const resultHash = await sha256File(publishedResultPath);
         const finalStdoutTail = trimTail(
@@ -1469,6 +1757,8 @@ async function runDataCheckInternal(
             .join("\n"),
         );
         const stderrTail = trimTail(execResult.stderr);
+        const device = extractResultDevice(validatedResult.payload);
+        const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
 
         const lastRun: CheckRunRecord = {
           command: wrapped.command,
@@ -1479,6 +1769,10 @@ async function runDataCheckInternal(
           inputHashes,
           resultHash,
           ...(envLockHash !== undefined ? { envLockHash } : {}),
+          ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
+          ...(resolvedLockHash !== undefined ? { resolvedLockHash } : {}),
+          ...(condaEnvHash !== undefined ? { condaEnvHash } : {}),
+          ...(device !== undefined ? { device } : {}),
           exitCode: 0,
           durationMs,
           ranAt,

@@ -29,12 +29,29 @@ export { SandboxUnavailableError };
 
 export type V2SandboxMode = "os" | "workspace-only";
 
+const LINUX_NVIDIA_DEVICE_PATHS = [
+  "/dev/nvidiactl",
+  "/dev/nvidia-uvm",
+  "/dev/nvidia-uvm-tools",
+  "/dev/nvidia-modeset",
+  "/dev/nvidia0",
+  "/dev/nvidia1",
+  "/dev/nvidia2",
+  "/dev/nvidia3",
+  "/dev/nvidia4",
+  "/dev/nvidia5",
+  "/dev/nvidia6",
+  "/dev/nvidia7",
+  "/dev/nvidia-caps",
+] as const;
+
 export interface OsSandboxWrapperOptions {
   pythonsFolder?: string;
   uvPath?: string;
   platform?: NodeJS.Platform;
   bwrapPath?: string | null;
   homeDir?: string;
+  gpuDevicePaths?: readonly string[];
 }
 
 export interface RunSandboxedDataCheckOptions extends Omit<RunDataCheckOptions, "commandWrapper"> {
@@ -44,6 +61,7 @@ export interface RunSandboxedDataCheckOptions extends Omit<RunDataCheckOptions, 
   platform?: NodeJS.Platform;
   bwrapPath?: string | null;
   homeDir?: string;
+  gpuDevicePaths?: readonly string[];
   commandWrapper?: CheckCommandWrapper;
 }
 
@@ -96,6 +114,15 @@ function inferPythonPrefixesUnderHome(resolvedCommand: string, homeDir: string):
 function hasRoBind(args: readonly string[], target: string): boolean {
   for (let i = 0; i + 2 < args.length; i += 1) {
     if (args[i] === "--ro-bind" && args[i + 1] === target && args[i + 2] === target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDevBind(args: readonly string[], target: string): boolean {
+  for (let i = 0; i + 2 < args.length; i += 1) {
+    if (args[i] === "--dev-bind" && args[i + 1] === target && args[i + 2] === target) {
       return true;
     }
   }
@@ -158,6 +185,33 @@ export function createOsSandboxedCommandWrapper(options: OsSandboxWrapperOptions
           }
         }
       }
+      // Expose Linux NVIDIA GPU device nodes inside bwrap when present while keeping --unshare-net intact.
+      const gpuDevices: string[] =
+        options.gpuDevicePaths !== undefined
+          ? [...new Set(options.gpuDevicePaths.map((dev) => dev.trim()).filter((dev) => dev.length > 0))]
+          : targetPlatform === process.platform
+            ? LINUX_NVIDIA_DEVICE_PATHS.filter((dev) => existsSync(dev))
+            : [];
+      const extraDevBindArgs: string[] = [];
+      for (const devPath of gpuDevices) {
+        if (!hasDevBind(hardenedArgs, devPath)) {
+          extraDevBindArgs.push("--dev-bind", devPath, devPath);
+        }
+      }
+      if (extraDevBindArgs.length > 0) {
+        let devIdx = -1;
+        for (let i = 0; i + 1 < hardenedArgs.length; i += 1) {
+          if (hardenedArgs[i] === "--dev" && hardenedArgs[i + 1] === "/dev") {
+            devIdx = i;
+            break;
+          }
+        }
+        if (devIdx !== -1) {
+          hardenedArgs.splice(devIdx + 2, 0, ...extraDevBindArgs);
+        } else {
+          hardenedArgs.unshift(...extraDevBindArgs);
+        }
+      }
       // Data checks are offline deterministic analyses: isolate network namespace completely on Linux.
       if (!hardenedArgs.includes("--unshare-net")) {
         const pidIdx = hardenedArgs.indexOf("--unshare-pid");
@@ -218,6 +272,7 @@ function resolveSandboxedCheckOptions(options: RunSandboxedDataCheckOptions = {}
           ...(options.platform !== undefined ? { platform: options.platform } : {}),
           ...(options.bwrapPath !== undefined ? { bwrapPath: options.bwrapPath } : {}),
           ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+          ...(options.gpuDevicePaths !== undefined ? { gpuDevicePaths: options.gpuDevicePaths } : {}),
         })
       : options.commandWrapper;
 
@@ -228,6 +283,9 @@ function resolveSandboxedCheckOptions(options: RunSandboxedDataCheckOptions = {}
     ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
     ...(options.envLockHash !== undefined ? { envLockHash: options.envLockHash } : {}),
     ...(options.mplCacheDir !== undefined ? { mplCacheDir: options.mplCacheDir } : {}),
+    ...(options.resolvedPackages !== undefined ? { resolvedPackages: options.resolvedPackages } : {}),
+    ...(options.resolvedLockPath !== undefined ? { resolvedLockPath: options.resolvedLockPath } : {}),
+    ...(options.condaEnvPath !== undefined ? { condaEnvPath: options.condaEnvPath } : {}),
     ...(options.requireFigure !== undefined ? { requireFigure: options.requireFigure } : {}),
     ...(commandWrapper !== undefined ? { commandWrapper } : {}),
   };
