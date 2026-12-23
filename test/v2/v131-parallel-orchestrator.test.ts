@@ -6550,6 +6550,11 @@ test("v1.4.4 on-demand check environment: per-check resolvePythonEnv(envSpec), f
       workerInstruction.includes("result.details.device"),
       "Worker prompt must instruct GPU/accelerated checks to record result.details.device",
     );
+    assert.ok(
+      workerInstruction.includes("VERDICT & PREDICTION ALIGNMENT") &&
+        workerInstruction.includes("result.intervals[metric]"),
+      "Worker prompt must enforce verdict-to-claim alignment and mandatory result.intervals[metric] for predicts",
+    );
     assert.ok(outcome.ingestion?.addedCheckIds.includes("chk-torch"));
     assert.equal(outcome.ingestion?.addedCheckIds.includes("chk-bad-flag"), false);
     assert.equal(outcome.ingestion?.addedCheckIds.includes("chk-missing-conda"), false);

@@ -1317,5 +1317,14 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
     const evSupPassage = evaluated.claims.find((c) => c.claim.id === "clm-sup-passage")!;
     assert.deepEqual(evSupPassage.executedCheckIds, ["chk-pass-sup"]);
     assert.equal(isHypothesisClaim(evSupPassage, proj.checks, evaluated.checkFreshness), false);
+
+    // Context-passage Reported claims in briefing.json must say "Reported in linked papers",
+    // NOT "Completed checks did not establish a clear direction".
+    const diff = computeBriefingDiff(evaluated, evaluated);
+    const briefing = buildPersistedBriefing(evaluated, evaluated, diff, { mode: "single-run" });
+    const supPassageBriefing = briefing.whatCannotBeDecided.find((item) => item.claimId === "clm-sup-passage");
+    assert.ok(supPassageBriefing, "Expected context-only Reported claim in whatCannotBeDecided");
+    assert.match(supPassageBriefing.summary, /Reported in linked papers; not yet tested against raw data/);
+    assert.equal(supPassageBriefing.summary.includes("did not establish a clear direction"), false);
   });
 });

@@ -2419,7 +2419,6 @@ function buildStagingProtocolInstructions(
           {
             checkId: "example-check-1",
             role: "primary",
-            predicts: { metric: "effect_diff", low: 0, high: null },
           },
         ],
         proposedCompetingGroupId: "optional-group-id",
@@ -2465,7 +2464,8 @@ function buildStagingProtocolInstructions(
     "- `result.details` MUST be a JSON object (`{ ... }`) or omitted — never a list, string, or null. When a check uses GPU/hardware acceleration (e.g. PyTorch `mps` or `cuda`), report the actual selected device string in `result.details.device` (e.g. `\"mps\"`, `\"cuda\"`, or `\"cpu\"`).",
     figureRuleLine,
     "- Whenever a primary data check runs a `two-group` (`{ kind: \"two-group\", condition_column, group_a, group_b, control_label? }`) or `threshold` (`{ kind: \"threshold\", threshold_column, cutoff }`) comparison on a CSV or TSV, declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, optional `group_columns` max 3) matching exact table column names and values so deterministic Break-It checks can run automatically.",
-    "- When a check tests a quantitative hypothesis (especially discriminating between rivals), report confidence intervals in `result.intervals` (`{ \"<metric>\": { \"low\": <num>, \"high\": <num> } }`) and declare non-overlapping `predicts: { metric, low, high }` bounds on each claim's `targetLinks` or `proposedEvidence` entry so the app grades the verdict mechanically (inside → supports, outside → contradicts, straddling → inconclusive).",
+    "- VERDICT & PREDICTION ALIGNMENT (strictly enforced): `result.verdict` (`\"supports\" | \"contradicts\" | \"inconclusive\"`) and `predicts` are graded against the **linked claim's own text**, NOT against the overarching research question. For a brand-new `add-claim` in this proposal: (a) **preferred for observed or null findings** — state what the data actually showed (e.g. \"Summary target conservation adds no signal beyond sequence pairing (`-0.0012` AUROC)\") and set `result.verdict = \"supports\"` (omit `predicts` on descriptive audits, or set `predicts` bounds matching the claim's stated direction); (b) only use `verdict: \"contradicts\"` (or an unmet `predicts` range) when the claim's own prose states the positive hypothesis being refuted (e.g. \"Summary target conservation improves binding prediction over sequence alone\" → Rejected). NEVER pair `verdict: \"contradicts\"` or an unmet `predicts` with claim text that already states the null/negative result.",
+    "- When a check tests a quantitative hypothesis (especially discriminating between rivals) and you declare `predicts: { metric, low, high }` on a link, your Python script MUST report a matching interval in `result.intervals[metric]` (`{ \"low\": <num>, \"high\": <num> }`; for exact zero-variance metrics use `{ \"low\": val, \"high\": val }`), or the evaluator will grade that link as `inconclusive` (inside → supports, outside → contradicts, straddling → inconclusive).",
     "- Python check scripts may implement standard robustness checks: leave-one-group-out, cutoff sweep, duplicate rows, permutation, negative control, and subgroup reversal.",
     '- For a discriminating check between competing claims, use `targetLinks` instead of `targetClaimIds` to specify per-claim `predicts` ranges (preferred) or `direction` (`same` | `opposite`) and optional per-link `role`. Predicted ranges across rival claims on the same metric must not overlap (including against existing claims in the same competing group). Do not set both `targetClaimIds` and `targetLinks` on the same check.',
     "- For causal rival explanations (`proposedExplainsClaimId`), set a shared `proposedCompetingGroupId` (rival set size >= 2) and specify EITHER a distinct `proposedMechanismColumn` (existing CSV/TSV column not in the explained claim's check `design`, paired with a `primary` signature `data` check with `predicts` whose `params` include that column name) OR `proposedNeedsData` (10–300 chars, with no `primary` or `replication` links).",
@@ -2947,25 +2947,86 @@ function resolvePdfToolBinary(tool: "pdfinfo" | "pdftotext", pdfToolsFolder?: st
   return tool;
 }
 
-function parsePdftotextTsvLines(tsvOutput: string): string {
-  const lines: string[] = [];
-  let currentLineWords: string[] = [];
+interface TsvWordToken {
+  text: string;
+  left: number;
+  width: number;
+  height: number;
+}
+
+export function parsePdftotextTsvVariants(tsvOutput: string): { spaceJoined: string; touchingGlued: string } {
+  const spaceLines: string[] = [];
+  const gluedLines: string[] = [];
+  let currentLineTokens: TsvWordToken[] = [];
+
+  const flushLine = () => {
+    if (currentLineTokens.length === 0) return;
+    spaceLines.push(currentLineTokens.map((t) => t.text).join(" "));
+    let glued = currentLineTokens[0]!.text;
+    for (let i = 1; i < currentLineTokens.length; i += 1) {
+      const prev = currentLineTokens[i - 1]!;
+      const cur = currentLineTokens[i]!;
+      const hasValidBoxes =
+        Number.isFinite(prev.left) &&
+        Number.isFinite(prev.width) &&
+        Number.isFinite(prev.height) &&
+        Number.isFinite(cur.left) &&
+        Number.isFinite(cur.width) &&
+        Number.isFinite(cur.height) &&
+        prev.width > 0 &&
+        cur.width > 0 &&
+        prev.height > 0 &&
+        cur.height > 0;
+      if (hasValidBoxes) {
+        const gap = cur.left - (prev.left + prev.width);
+        const minHeight = Math.min(prev.height, cur.height);
+        const minWidth = Math.min(prev.width, cur.width);
+        // Touching glyphs on the same line (e.g. superscript "R" + "2" -> "R2") have ~0 horizontal gap,
+        // whereas real word spaces are typically ~0.25-0.45x font height.
+        if (gap >= -minWidth * 0.5 && gap <= minHeight * 0.12) {
+          glued += cur.text;
+          continue;
+        }
+      }
+      glued += ` ${cur.text}`;
+    }
+    gluedLines.push(glued);
+    currentLineTokens = [];
+  };
+
   for (const rawLine of tsvOutput.split(/\r?\n/)) {
     if (rawLine.length === 0) continue;
     const cols = rawLine.split("\t");
     if (cols[0] === "4") {
-      if (currentLineWords.length > 0) {
-        lines.push(currentLineWords.join(" "));
-        currentLineWords = [];
-      }
+      flushLine();
     } else if (cols[0] === "5" && cols.length >= 12) {
-      currentLineWords.push(cols.slice(11).join("\t"));
+      currentLineTokens.push({
+        text: cols.slice(11).join("\t"),
+        left: Number(cols[6]),
+        width: Number(cols[8]),
+        height: Number(cols[9]),
+      });
     }
   }
-  if (currentLineWords.length > 0) {
-    lines.push(currentLineWords.join(" "));
+  flushLine();
+  return {
+    spaceJoined: spaceLines.join("\n"),
+    touchingGlued: gluedLines.join("\n"),
+  };
+}
+
+function matchesNormalizedPassage(pageText: string, quote: string): boolean {
+  const normPage = normalizePassageText(pageText);
+  const normQuote = normalizePassageText(quote);
+  if (normQuote.length === 0) {
+    return false;
   }
-  return lines.join("\n");
+  if (includesWithNumericBoundaries(normPage, normQuote)) {
+    return true;
+  }
+  const wordPage = normalizePassageWords(pageText);
+  const wordQuote = normalizePassageWords(quote);
+  return wordQuote.length >= 8 && includesWithNumericBoundaries(wordPage, wordQuote);
 }
 
 async function verifyPdfPassage(
@@ -3005,7 +3066,7 @@ async function verifyPdfPassage(
     return { verified: false, reason: `cited page ${page} exceeds PDF page count (${pageCount})` };
   }
 
-  let pageText: string;
+  let candidatePageTexts: string[];
   const pdftotextBin = resolvePdfToolBinary("pdftotext", options?.pdfToolsFolder);
   try {
     // Use -tsv to preserve visual reading order without Poppler's default end-of-line hyphen deletion
@@ -3015,7 +3076,11 @@ async function verifyPdfPassage(
       ["-tsv", "-f", String(page), "-l", String(page), pdfFullPath, "-"],
       execOpts,
     );
-    pageText = parsePdftotextTsvLines(stdout);
+    const parsed = parsePdftotextTsvVariants(stdout);
+    candidatePageTexts =
+      parsed.touchingGlued !== parsed.spaceJoined
+        ? [parsed.spaceJoined, parsed.touchingGlued]
+        : [parsed.spaceJoined];
   } catch (tsvErr) {
     if (options?.signal?.aborted) {
       throw new CheckAbortedError("PDF passage verification aborted");
@@ -3026,7 +3091,7 @@ async function verifyPdfPassage(
         ["-raw", "-f", String(page), "-l", String(page), pdfFullPath, "-"],
         execOpts,
       );
-      pageText = stdout;
+      candidatePageTexts = [stdout];
     } catch (err) {
       if (options?.signal?.aborted) {
         throw new CheckAbortedError("PDF passage verification aborted");
@@ -3039,19 +3104,13 @@ async function verifyPdfPassage(
     }
   }
 
-  const normPage = normalizePassageText(pageText);
-  const normQuote = normalizePassageText(quote);
-  if (normQuote.length === 0) {
+  if (normalizePassageText(quote).length === 0) {
     return { verified: false, reason: "passage quote is empty after normalization" };
   }
-  if (includesWithNumericBoundaries(normPage, normQuote)) {
-    return { verified: true };
-  }
-
-  const wordPage = normalizePassageWords(pageText);
-  const wordQuote = normalizePassageWords(quote);
-  if (wordQuote.length >= 8 && includesWithNumericBoundaries(wordPage, wordQuote)) {
-    return { verified: true };
+  for (const pageText of candidatePageTexts) {
+    if (matchesNormalizedPassage(pageText, quote)) {
+      return { verified: true };
+    }
   }
 
   return { verified: false, reason: `quote not found on page ${page}` };

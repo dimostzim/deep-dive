@@ -8,6 +8,7 @@ import {
   formatStopReasonPlain,
   getEffectiveNeedsData,
   hasOpenDirectionBrief,
+  hasSupportingPassageEvidence,
   isHypothesisClaim,
   stripClaimProsePrefix,
 } from "./draft-renderer.ts";
@@ -632,6 +633,8 @@ export function buildPersistedBriefing(
         detail = "Needs a fresh rerun because inputs or settings changed";
       } else if (needsData !== undefined) {
         detail = `Needs additional data: ${clipText(needsData, 140)}`;
+      } else if (hasSupportingPassageEvidence(claim, project.checks, after.checkFreshness)) {
+        detail = "Reported in linked papers; not yet tested against raw data";
       } else if (!isHypothesisClaim(claim, project.checks, after.checkFreshness)) {
         detail = claim.predicates.F
           ? "Fragile under robustness checks"

@@ -849,7 +849,7 @@ function hasOverridingPrimaryOrReplicationDataVerdict(
   return false;
 }
 
-function hasSupportingPassageEvidence(
+export function hasSupportingPassageEvidence(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
   checkFreshness?: Readonly<Record<string, CheckFreshness>>,

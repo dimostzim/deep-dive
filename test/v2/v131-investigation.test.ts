@@ -18,6 +18,7 @@ import {
   inspectSourcesQuick,
   normalizePassageText,
   normalizePassageWords,
+  parsePdftotextTsvVariants,
   V2AgentRunner,
   type V2SearchSessionBudget,
 } from "../../src/v2/agent-runner.ts";
@@ -207,6 +208,41 @@ test("normalizePassageText rejoins soft-hyphen and ASCII-hyphen line wraps and n
   assert.equal(
     normalizePassageText("Soft\u00adhyphen mid-word."),
     "softhyphen mid-word.",
+  );
+});
+
+test("parsePdftotextTsvVariants glues touching superscript tokens (e.g. R2) while preserving word spaces and wrapped minus signs", () => {
+  const sampleTsv = [
+    "5\t7\t17\t0\t27\t0\t48.19\t502.92\t41.57\t9.00\t100\t(Spearman",
+    "5\t7\t17\t0\t27\t1\t93.03\t502.92\t15.66\t9.00\t100\t0.19",
+    "5\t7\t17\t0\t27\t2\t112.02\t502.92\t24.66\t9.00\t100\tVersus",
+    "5\t7\t17\t0\t27\t3\t139.97\t502.92\t17.90\t9.00\t100\t0.15;",
+    "5\t7\t17\t0\t27\t4\t161.12\t502.92\t5.00\t9.00\t100\tR",
+    "5\t7\t17\t0\t27\t5\t166.11\t501.14\t3.35\t6.00\t100\t2",
+    "5\t7\t17\t0\t27\t6\t172.86\t502.92\t15.66\t9.00\t100\t0.07",
+    "5\t7\t17\t0\t27\t7\t191.85\t502.92\t24.66\t9.00\t100\tVersus",
+    "5\t7\t17\t0\t27\t8\t219.80\t502.92\t20.63\t9.00\t100\t0.04).",
+    "4\t7\t17\t0\t28\t0\t48.19\t514.65\t243.75\t9.00\t-1\t###LINE###",
+    "5\t7\t17\t0\t28\t0\t48.19\t514.65\t20.00\t9.00\t100\tdelta",
+    "5\t7\t17\t0\t28\t1\t71.50\t514.65\t4.00\t9.00\t100\t-",
+    "4\t7\t17\t0\t29\t0\t48.19\t526.00\t20.00\t9.00\t-1\t###LINE###",
+    "5\t7\t17\t0\t29\t0\t48.19\t526.00\t10.00\t9.00\t100\t5",
+  ].join("\n");
+
+  const { spaceJoined, touchingGlued } = parsePdftotextTsvVariants(sampleTsv);
+  assert.ok(spaceJoined.includes("R 2 0.07"), `Expected spaceJoined to retain space: ${spaceJoined}`);
+  assert.ok(touchingGlued.includes("R2 0.07"), `Expected touchingGlued to join touching superscript R2: ${touchingGlued}`);
+  assert.ok(touchingGlued.includes("0.19 Versus 0.15; R2 0.07 Versus 0.04)."));
+  // Line-wrapped minus sign before "5" must stay separated by newline so "- 5" is never dropped!
+  assert.ok(touchingGlued.includes("delta -\n5"));
+  assert.equal(
+    includesWithNumericBoundaries(normalizePassageText(touchingGlued), normalizePassageText("R2 0.07 Versus 0.04")),
+    true,
+  );
+  assert.equal(
+    includesWithNumericBoundaries(normalizePassageText(touchingGlued), normalizePassageText("5")),
+    false,
+    "Wrapped negative number '- 5' must never match positive '5'",
   );
 });
 
