@@ -1,99 +1,93 @@
-# Deep Dive
+# Deep Dive Glossary
 
-A prototype tool for one scientist. The user uploads sources, and the tool shows what it finds in them as cards on a visual board.
+Deep Dive is a desktop research tool for one scientist. You add papers and data files to a project, ask one or more questions, and inspect a living results document backed by runnable Python checks and verified paper excerpts.
 
-## Language
+## Core concepts
+
+**Project**:
+One investigation folder inside `~/Deep Dive`, holding its `sources/`, `checks/`, `claims.json`, `project.json` and generated `DRAFT.md`.
+_Avoid_: Board, dashboard, feed
 
 **Source**:
-Anything the user uploads, such as a paper or a data file.
-_Avoid_: Input, document, data, file, thing
+Any paper (PDF) or data table (CSV or TSV) added to a project, either uploaded locally or added from online recommendations.
+_Avoid_: Input, artifact, asset
 
-**Card**:
-One item on the board.
-_Avoid_: Tile, pin, widget, result
+**Source overview**:
+The plain-language summary generated when a project opens, describing the local data, papers and possible research angles.
 
-**Board**:
-A set of cards.
-_Avoid_: View, dashboard, feed
+**Question**:
+A research question tracked inside a project. A project can hold multiple interconnected questions that share sources and link findings across questions.
 
-**Interest profile**:
-A short statement of where the research on one board should go and what the user is looking to find, kept by the tool and editable by the user. It never holds results.
-_Avoid_: Memory, preferences, user model
+**Answer**:
+The concise plain-language answer synthesized from the verified findings for the active question, including its main caveat.
 
-**Findings note**:
-A short statement of what one board has established, each finding naming the cards behind it, kept by the tool and editable by the user.
-_Avoid_: Summary, results, memory
-
-**Findings archive**:
-The findings that runs dropped from the findings note of one board, and the earlier wording of findings that runs reworded, each with the date, kept by the tool and only added to.
-_Avoid_: History, old findings, trash
+**Direction brief**:
+Short clarifying questions shown before a first investigation starts when scope choices would materially change the analysis.
 
 **Finding**:
-One line of the findings note: a result, a negative result or a dead end.
-_Avoid_: Insight, conclusion
+A tested claim backed by one or more completed checks (data analyses or verified paper passages), with headline numbers bound to check outputs via live values.
+
+**Hypothesis**:
+An untested scientific explanation or follow-up question in the **Hypotheses** tab. A hypothesis can belong to the question as a whole or link to one or more findings, and can carry an editable list of **Planned tests**.
+
+**Planned test**:
+One concrete analysis step attached to a hypothesis, tagged with its evidence role (`primary`, `control` or `break-it`). You can edit, add, remove or run planned tests before or during execution.
+
+**Check**:
+One reproducible verification unit linked to a finding or hypothesis:
+- **Data check**: a Python script (`script.py`), parameter file (`params.json`), declared input files and output (`out/result.json` plus optional figure and keyed table), run offline in an OS sandbox.
+- **Passage check**: a verbatim quote and page number verified against a source PDF.
+
+**Stress-test**:
+An adversarial check (or parallel set of robustness checks) aimed at breaking a finding via confounders, subgroup reversals, cutoff sweeps, leave-one-group-out tests, permutations or negative controls.
+
+**Evidence drawer (detail view)**:
+The detail view opened from a finding or hypothesis, showing its linked checks, figures, tables, runnable Python code, editable parameters for zero-AI reruns, provenance hashes, installed packages and compute device.
+
+**Online recommendation**:
+A paper or public dataset suggested from web search with a reason, shown for review before anything is downloaded or added to `sources/`.
 
 **Run**:
-One pass in which the tool updates the interest profile, the findings note, the card order and the cards of a board.
-_Avoid_: Refresh, update, pass, iteration
+One investigation pass (an initial investigation, a follow-up question, a hypothesis test, a stress-test or a **Full Auto** session). Parallel runs split work across up to 8 concurrent workers and finish with a synthesis pass.
 
-**Card record**:
-What is kept about where a card came from and how it was made.
-_Avoid_: Provenance, metadata, trace, details
+**Undo**:
+One-click rollback of the last run's snapshot, restoring claims, checks and answers if no later edits were made.
 
-**Job**:
-One item of the Jobs list of a board: a run, an export, or an analysis plan.
-_Avoid_: Task, queue item
-
-**Analysis plan**:
-A short plain-language plan for a long analysis, written by a run for an agent to carry out and readable by the user, that waits in the Jobs queue until the user runs or dismisses it. The code and the board folder call it `spec`.
-_Avoid_: Spec (in texts the user reads), analysis suggestion, plan, proposal
+**Export bundle**:
+A standalone folder created from a project containing `sources/`, `checks/`, lockfiles, `DRAFT.md` and `run_all.py`, which re-executes every data check and verifies all outputs, live values and prediction boundaries.
 
 **Agent program**:
-A program installed on the user's machine that, given an instruction, reads files, runs code and writes files by itself.
-_Avoid_: Provider, LLM, model, AI, engine
+A local CLI agent installed on your machine (Claude Code, Codex or Antigravity) that reads workspace files, writes analysis scripts and proposes findings inside a sandbox.
+_Avoid_: Provider, LLM, AI
 
-## Card kinds
+## Finding and hypothesis states
 
-**Extracted card**:
-A card lifted from a source, such as a figure, a table or a piece of code.
-_Avoid_: Figure card, quote card
+**Replicated**:
+Supported across at least two independent datasets and passed robustness checks.
 
-**Computed card**:
-A card showing a new result calculated from the user's data files.
-_Avoid_: Analysis card, result card
+**Supported**:
+Supported by completed data checks in the current data (not yet repeated in an independent dataset).
 
-**Insight card**:
-A card stating what the model concludes from connecting sources or cards, including that no connection exists.
-_Avoid_: Association, link card
+**Reported**:
+Supported only by verified excerpts from linked papers, not yet tested against raw data.
 
-**Direction card**:
-A text card stating where the work stands: the conclusion that at least two independent results support, its strongest limitation or a competing explanation, and the next test that would tell the two apart, citing the cards it rests on. The card shows the record's "conclusion" under the label "What the results show", followed by "Based on:" and the title of the "supports" card; "limitation" under "What could change this", followed by "See:" and the title of the "against" card; and "nextTest" under "What to do next", followed by the analysis plan's actions or state.
-_Avoid_: Summary card, conclusion, roadmap
+**Fragile**:
+Supported by a primary check, but weakened or reversed under a robustness or control check.
 
-**Question card**:
-A text card that asks the user one question at a fork in the work that only the user can decide: the question in one line of at most 12 words, "Why?", which shows in one sentence of at most 30 words what the choice changes, options to pick, each a label of at most 8 words with the cards that support it, one of them recommended, and a field to type an answer; the answer goes into the interest profile. The start-up questions of a new board have the same form, and the app refuses a question with a longer text. At most two question cards are open at a time, and apart from them at most two start-up question cards, made from the start-up questions the user did not answer; when a run ends, the app takes off a question card beyond its two, and one that asks again a question that was asked.
-_Avoid_: Prompt card, poll, survey
+**Rejected**:
+Contradicted by a completed primary check or failed prediction bound.
 
-**Suggestion card**:
-A card proposing a paper or online resource not yet on the board to add as a source, with the reason.
-_Avoid_: Recommendation, idea card
+**Inconclusive**:
+Completed checks did not establish a clear direction.
 
-## Card states
+**Untested**:
+A proposed hypothesis with no decisive completed checks yet.
+
+**Needs data**:
+Cannot be decided with the current project files; states the missing measurement or dataset required.
+
+**Stale**:
+An input file, script or parameter changed since the check last ran, or a check file is unreadable and needs recovery.
 
 **Pinned**:
-A card the user fixed at the top of the board.
-
-**New**:
-A card created, or brought back, in the last run.
-
-**Prominent**:
-A new extracted, computed or insight card that the run seeing the whole board, or the prompt run that made it, chose to show on the board; at most three per run, or one per part of a prompt that asks for several things.
-_Avoid_: Top card, featured, highlighted
-
-**More results**:
-The place after the cards of the board, closed until the user opens it, that holds the new extracted, computed and insight cards that a run did not choose as prominent; "Show on board" moves one onto the board.
-_Avoid_: Hidden cards, other results, archive
-
-**Set aside**:
-The place after More results, closed until the user opens it, that holds the cards the user set aside from the card's feedback, without removing them; "Bring back", a pin or a thumbs up moves one back onto the board.
-_Avoid_: Send to end, demoted, sent to the end
+A finding or hypothesis locked by the scientist so automatic synthesis passes do not reword or drop it.

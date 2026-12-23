@@ -1,22 +1,31 @@
 # Technical notes
 
-These notes hold the details that the [README](../README.md) leaves out: what the app installs by itself, where it keeps its settings, and how to develop and package it.
+These notes hold the details that the [README](../README.md) leaves out: what the app installs by itself, how Python environments and sandboxes work, where settings live, and how to develop and package the app.
 
 ## What the app installs by itself
 
-The PDF tools that Deep Dive uses to read papers (poppler's `pdftoppm`, `pdfinfo` and `pdftotext`) come inside the app on macOS, and `apt` installs them with the package on Linux. On macOS the app copies them at its first start into `~/Library/Application Support/deep-dive/pdf-tools/`, where they take about 70 MB, and runs them from there. Deep Dive reads and writes board folders through Python 3: `/usr/bin/python3` when it works (on macOS it comes with the Command Line Tools), otherwise its own copy, which it installs with uv on first start. Until that copy is installed, which takes about a minute, boards do not open. Deep Dive also downloads uv if it does not find one, and uses it to keep a Python environment inside each board folder.
+The PDF tools that Deep Dive uses to read and verify papers (poppler's `pdftoppm`, `pdfinfo` and `pdftotext`) come inside the app on macOS, and `apt` installs them with the package on Linux. On macOS the app copies them on first start into `~/Library/Application Support/deep-dive/pdf-tools/`, where they take about 70 MB, and runs them from there.
+
+Deep Dive manages its own Python 3.12 runtime under `~/Library/Application Support/deep-dive/python/` on macOS and `~/.config/deep-dive/python/` on Linux. It downloads a pinned `uv` binary if none is available and builds one shared, SHA-256 hash-pinned base environment containing `numpy`, `pandas`, `scipy`, `matplotlib`, `scikit-learn`, `statsmodels` and `biopython` (defined in `assets/v2/requirements.lock.txt`).
+
+When a follow-up check declares extra Python (`pipPackages`) or bioinformatics/system (`condaPackages`) dependencies, Deep Dive builds a cached custom environment automatically:
+
+- PyPI packages are installed via `uv` (`--only-binary :all:`) and conda packages via a SHA-256-verified `micromamba 2.10.0` binary restricted to `conda-forge` and `bioconda` (`--always-copy`).
+- Custom package installation runs inside an OS sandbox with separate `trusted-uv` and `custom` installer caches, host-owned `.env-meta/` metadata and read denial on project sources and concurrent check workspaces.
+- Every data check runs offline inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux). Apple Silicon `mps` and Linux NVIDIA `/dev/nvidia*` GPU devices are available to accelerated checks while network access remains blocked.
+- Resolved `resolved-requirements.lock.txt` and `conda-environment.yml` snapshots and their SHA-256 hashes are saved alongside each custom check and verified during reruns and standalone exports (`python3 run_all.py`).
 
 ## Settings and sign-ins
 
-Boards are kept in `~/Deep Dive`. App settings are in `settings.json` in `~/Library/Application Support/deep-dive/` on macOS and `~/.config/deep-dive/` on Linux. An agent program installed in an unusual place can be named there by absolute path, for example `{"agentProgramCommands": {"Antigravity": "/Users/me/bin/agy"}}`.
+Projects are kept in `~/Deep Dive`. App settings are in `settings.json` in `~/Library/Application Support/deep-dive/` on macOS and `~/.config/deep-dive/` on Linux. An agent program installed in an unusual place can be named there by absolute path, for example `{"agentProgramCommands": {"Antigravity": "/Users/me/bin/agy"}}`.
 
-Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive’s `settings.json`. Boards share this sign-in across restarts. If a step needs your approval, which a run cannot give, Antigravity refuses that step, tells the run where it may write, and lets the run go on. After three such replies, the run ends at the next refused step, and Deep Dive says what starts it again: **Update board** for a board run, **Remake** on the card for a remake.
+Deep Dive uses your existing Claude Code and Codex sign-ins. For Antigravity, select **Sign in** in Deep Dive even if you already use Antigravity in a terminal. Antigravity keeps its sign-in and conversation files in the `antigravity` folder beside Deep Dive's `settings.json`. Projects share this sign-in across restarts.
 
 ## Ubuntu 24.04 and the sandbox
 
-Deep Dive lets an agent program work only inside a sandbox, which limits the files the agent program can change, and it never does the work without the sandbox. Ubuntu 24.04 and later let a program build a sandbox only when an AppArmor profile allows it.
+Deep Dive lets an agent program work only inside a sandbox, which limits the files the agent program can change, and it never runs checks or agents without the sandbox. Ubuntu 24.04 and later let a program build a sandbox only when an AppArmor profile allows it.
 
-The installed app needs no step. The `.deb` installs an AppArmor profile for the app, `/etc/apparmor.d/deep-dive`, and the programs that the app starts work under it: the sandbox tool `bwrap` and the agent programs. This was checked with the arm64 package on clean virtual machines with Ubuntu 24.04.5 and Ubuntu 26.04.1: `scripts/check-linux-install.sh` passed, and a board with the fake agent program made its Python environment and its cards.
+The installed app needs no step. The `.deb` installs an AppArmor profile for the app, `/etc/apparmor.d/deep-dive`, and the programs that the app starts work under it: the sandbox tool `bwrap` and the agent programs. This was checked on clean virtual machines with Ubuntu 24.04.5 and Ubuntu 26.04.1 using `scripts/check-linux-install.sh`.
 
 When the app runs from the source code (`npm start`), no profile applies, and Ubuntu 24.04 refuses `bwrap` with "setting up uid map: Permission denied". Allow the system `bwrap` once, with an administrator password:
 
@@ -33,16 +42,14 @@ Needs Node.js 24 or later and poppler. On Linux, also `bubblewrap`, `socat` and 
 
 ```
 npm install
-npm test
 npm run typecheck
+npm run build
+npm run verify:bundle
+npm test
 npm start
 ```
 
-`npm start -- --boards-folder=/path/to/folder` uses another boards folder. `npm start -- --fake-agent-program` runs a fake agent program that writes a fixed set of cards, for working on the app without an agent program.
-
-`npm run real-run-test -- --runs-folder=/path/to/folder` makes a board from a small invented paper and table and lets a real agent program fill it (`--agent-program=codex` or `--agent-program=antigravity` for the others). It uses the agent program's subscription, takes a few minutes and is not part of `npm test`.
-
-The development scripts `scripts/start-server.ts`, `npm run real-run-test`, `npm run real-spec-run-test` and `npm run reference-board-replay` take `--antigravity-profile=/path/to/folder` to use another Antigravity profile folder, with its own sign-in. Without it, `scripts/start-server.ts` uses the folder `antigravity` of its own data folder, `npm run reference-board-replay` uses one in a throwaway data folder, which is never signed in, and the two real-run tests use the app's folder `antigravity` beside `settings.json`.
+`npm start -- --boards-folder=/path/to/folder` uses another projects folder. `npm start -- --fake-agent-program` runs a fake agent program for working on the app without a live agent subscription.
 
 ## Packaging
 
