@@ -1,6 +1,6 @@
 # Deep Dive Glossary
 
-Deep Dive is a desktop research tool for one scientist. You add papers and data files to a project, ask one or more questions, and inspect a living results document backed by runnable Python checks and verified paper excerpts.
+Deep Dive is a desktop research tool. You can start with a question, papers or data files of any type, and investigate findings backed by runnable Python checks and verified paper excerpts.
 
 ## Core concepts
 
@@ -9,7 +9,7 @@ One investigation folder inside `~/Deep Dive`, holding its `sources/`, `checks/`
 _Avoid_: Board, dashboard, feed
 
 **Source**:
-Any paper (PDF) or data table (CSV or TSV) added to a project, either uploaded locally or added from online recommendations.
+Any paper or data file of any type added to a project, either uploaded locally or added from online recommendations.
 _Avoid_: Input, artifact, asset
 
 **Source overview**:
@@ -54,7 +54,7 @@ One investigation pass (an initial investigation, a follow-up question, a hypoth
 One-click rollback of the last run's snapshot, restoring claims, checks and answers if no later edits were made.
 
 **Export bundle**:
-A standalone folder created from a project containing `sources/`, `checks/`, lockfiles, `DRAFT.md` and `run_all.py`, which re-executes every data check and verifies all outputs, live values and prediction boundaries.
+A standalone folder created from a project containing a paper-style report (`DRAFT.html` and `DRAFT.md`), `sources/`, `checks/`, lockfiles and `run_all.py`, which re-executes every data check and verifies all outputs, live values and prediction boundaries.
 
 **Agent program**:
 A local CLI agent installed on your machine (Claude Code, Codex or Antigravity) that reads workspace files, writes analysis scripts and proposes findings inside a sandbox.

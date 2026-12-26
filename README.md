@@ -1,35 +1,30 @@
 # Deep Dive
 
-Give Deep Dive your papers, your data and your question. It reads the papers, runs reproducible Python analyses on your data in parallel, and builds a living results document where every number is tied to its code or source excerpt.
+Deep Dive helps you investigate research questions using papers and data. Start with a question, papers or data files of any type.
 
-It runs on macOS and Linux, through an agent program on your machine (Claude Code, Codex or Antigravity) and the subscription you already have.
+It reads papers, runs Python analyses in parallel, and can search the web for relevant papers and public datasets.
 
-## What you get
+The **Answer** summarises what the evidence shows. Each entry in **Findings** comes from a data analysis (with runnable Python code and figures) or from a paper (with verified quotes and page numbers). In **Hypotheses**, you can propose explanations, edit follow-up tests and run them.
 
-- **A structured overview and direct answer** for one or more interconnected **Questions** in a project, with **Findings** and **Hypotheses** in separate tabs.
-- **Reproducible data analyses**, each backed by a runnable Python script, parameters, publication-style figures and live values bound directly to check outputs.
-- **Verified paper excerpts**, checked verbatim against the cited PDF page.
-- **Editable hypothesis test plans** that you can adjust, link to one or more findings, and run individually or together.
-- **Stress-tests, zero-AI parameter reruns and one-click Undo**, plus **Pin**, **Edit** and **Dismiss** controls on every finding and hypothesis.
-- **Privacy-safe online recommendations** for papers and public datasets, proposed with a reason, without sending unpublished local findings or recommending papers already in your sources.
-- **Standalone reproducible exports**, writing a self-contained folder with code, data, lockfiles, figures and a `python3 run_all.py` verification script.
+You can stress-test findings, change parameters and rerun analyses without using AI, or undo the last run in one click. Export produces a standalone paper-style report (`DRAFT.html` and `DRAFT.md`) alongside the code, figures, data and a `python3 run_all.py` script that reproduces and verifies every result.
 
-Data checks run offline inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux) against a hash-pinned Python 3.12 stack (`numpy`, `pandas`, `scipy`, `matplotlib`, `scikit-learn`, `statsmodels` and `biopython`). When a follow-up analysis needs extra packages, such as `torch` (with Apple Silicon `mps` or Linux NVIDIA GPU acceleration) or tools from `conda-forge` and `bioconda`, Deep Dive installs them automatically into an isolated cached environment with `uv` and `micromamba`.
+## How it runs
+
+Deep Dive is a desktop app for macOS and Linux. It uses Claude Code, Codex or Antigravity installed on your computer with your existing subscription.
+
+Python analyses run offline inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` on Linux), with a locked set of scientific packages for Python 3.12. Deep Dive automatically installs additional packages as needed from PyPI using `uv` or from `conda-forge` and `bioconda` using `micromamba`.
 
 ## Install
 
-1. Download the `.dmg` (macOS 13 or later, Apple Silicon) or the `.deb` (Ubuntu or Debian, amd64) from [Releases](https://github.com/dimostzim/deep-dive/releases).
-2. Install it:
-   - **macOS:** drag **Deep Dive** into **Applications**. The first launch is refused, because the app is not notarized by Apple: open **System Settings**, **Privacy & Security**, and click **Open Anyway** (on macOS 13 and 14, Control-click the app and choose **Open**). Alternatively, run `xattr -cr "/Applications/Deep Dive.app"` after copying the app to Applications.
-   - **Linux:** `sudo apt install ./deep-dive_1.4.0_amd64.deb`
-3. Install one agent program and sign in. The model picker in the app has an **Install** or **Sign in** button for each one that is not ready.
+- **macOS 13 or later (Apple Silicon)** · Download [Deep-Dive-1.4.0-arm64.dmg](https://github.com/dimostzim/deep-dive/releases/download/v1.4.0/Deep-Dive-1.4.0-arm64.dmg) and drag Deep Dive into Applications. Apple has not notarized the app. After the first launch attempt, open **System Settings → Privacy & Security → Open Anyway**.
+- **Linux (x64, Ubuntu or Debian)** · Download [deep-dive_1.4.0_amd64.deb](https://github.com/dimostzim/deep-dive/releases/download/v1.4.0/deep-dive_1.4.0_amd64.deb) and run `sudo apt install ./deep-dive_1.4.0_amd64.deb` in the download directory.
 
-### Ubuntu 24.04
+Open Deep Dive and use the model picker to install an agent program and sign in.
 
-The installed app needs no extra step on Ubuntu 24.04 or 26.04. If the app says that its sandbox could not start, see the section "Ubuntu 24.04 and the sandbox" of [docs/technical-notes.md](docs/technical-notes.md).
+Ubuntu 24.04 needs no extra setup with the installed package. If the sandbox fails to start, see the [Ubuntu sandbox notes](docs/technical-notes.md#ubuntu-2404-and-the-sandbox).
 
 ## More
 
-The terms used in the app are defined in [GLOSSARY.md](GLOSSARY.md). Managed Python environments, settings, development and packaging are described in [docs/technical-notes.md](docs/technical-notes.md).
+[Glossary](GLOSSARY.md) · [Technical notes](docs/technical-notes.md) · [Releases](https://github.com/dimostzim/deep-dive/releases)
 
-Deep Dive is under the MIT licence ([LICENSE](LICENSE)). The macOS app carries the PDF tools of poppler, which are under the GNU General Public License.
+Deep Dive is licensed under the [MIT licence](LICENSE). The macOS app includes Poppler's PDF tools, licensed under the GNU General Public License.
