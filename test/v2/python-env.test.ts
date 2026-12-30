@@ -264,32 +264,40 @@ test("resolveRequirementsLockPath finds hash-pinned requirements.lock.txt coveri
   assert.equal(hasExtraEnvPackages({ condaPackages: ["samtools"] }), true);
 });
 
-test("sandbox wrapper grants read-only pythonsFolder access on Linux bwrap and macOS Seatbelt", () => {
+test("sandbox wrapper grants read-only pythonsFolder access on Linux bwrap and macOS Seatbelt", async (t) => {
+  const tempRoot = await mkdtemp(path.join(tmpdir(), "deep-dive-bwrap-pythons-"));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const fakeLinuxPythons = path.join(tempRoot, "python");
+  const fakeLinuxVenvBin = path.join(fakeLinuxPythons, "v2-env-0123456789abcdef", "bin");
+  const fakeLinuxPythonBin = path.join(fakeLinuxVenvBin, "python");
+  await mkdir(fakeLinuxVenvBin, { recursive: true });
+  await writeFile(fakeLinuxPythonBin, "#!/bin/sh\nexit 0\n", "utf8");
   const linuxWrapper = createOsSandboxedCommandWrapper({
     platform: "linux",
     bwrapPath: "/usr/bin/bwrap",
-    pythonsFolder: "/opt/deep-dive/python",
+    pythonsFolder: fakeLinuxPythons,
     homeDir: "/home/scientist",
   });
   const linuxCmd = linuxWrapper(
-    "/opt/deep-dive/python/v2-env-0123456789abcdef/bin/python",
+    fakeLinuxPythonBin,
     ["script.py", "--params", "params.json", "--out", "out"],
     "/tmp/deep-dive-check-1",
   );
   assert.equal(linuxCmd.command, "/usr/bin/bwrap");
   assert.ok(linuxCmd.args.includes("--unshare-net"), "Expected --unshare-net in Linux bwrap args");
+  const realFakeLinuxPythons = await realpath(fakeLinuxPythons);
   let foundPythonsRoBind = false;
   for (let i = 0; i + 2 < linuxCmd.args.length; i += 1) {
     if (
       linuxCmd.args[i] === "--ro-bind" &&
-      linuxCmd.args[i + 1] === "/opt/deep-dive/python" &&
-      linuxCmd.args[i + 2] === "/opt/deep-dive/python"
+      (linuxCmd.args[i + 1] === fakeLinuxPythons || linuxCmd.args[i + 1] === realFakeLinuxPythons) &&
+      (linuxCmd.args[i + 2] === fakeLinuxPythons || linuxCmd.args[i + 2] === realFakeLinuxPythons)
     ) {
       foundPythonsRoBind = true;
       break;
     }
   }
-  assert.equal(foundPythonsRoBind, true, `Expected --ro-bind /opt/deep-dive/python in bwrap args: ${linuxCmd.args.join(" ")}`);
+  assert.equal(foundPythonsRoBind, true, `Expected --ro-bind ${fakeLinuxPythons} in bwrap args: ${linuxCmd.args.join(" ")}`);
 
   const darwinHome = homedir();
   const darwinPythons = path.join(darwinHome, "Library", "Application Support", "Deep Dive", "python");
@@ -837,6 +845,7 @@ test("ensureV2PythonEnv blocks envDir symlink escape, skips unexpected prewarm f
   const attackerReadyFile = path.join(attackerDir, "ready-target.json");
   const attackerSecretFile = path.join(attackerDir, "secret.txt");
   const bgPidFile = path.join(customCacheDir, "lingering.pid");
+  const bgAliveFile = path.join(customCacheDir, "bg-still-alive.txt");
   const uvLogPath = path.join(customCacheDir, "uv.log");
   const fakeUvPath = path.join(root, "fake-uv.sh");
   const fakeMambaPath = path.join(root, "fake-evil-micromamba.sh");
@@ -877,7 +886,7 @@ case "$1" in
     ln -s '${attackerCondaFile}' "$env_dir/conda-environment.yml"
     ln -s '${attackerLockFile}' "$env_dir/resolved-requirements.lock.txt"
     ln -s '${attackerReadyFile}' "$env_dir/.ready"
-    sleep 30 </dev/null >/dev/null 2>&1 &
+    (sleep 0.3 && echo ALIVE > '${bgAliveFile}') </dev/null >/dev/null 2>&1 &
     echo "$!" > '${bgPidFile}'
     cat > "$env_dir/bin/python" << 'PYEOF'
 #!/bin/sh
@@ -939,23 +948,30 @@ exit 1
     assert.doesNotMatch(condaYaml, /^prefix:/m);
     assert.match(condaYaml, /seqtk=1\.4/);
 
-    // Lingering background child spawned by fake micromamba must be killed via process-group cleanup.
+    // Lingering background child spawned by fake micromamba must be killed via process-group cleanup
+    // (on Linux bwrap --unshare-pid, $! is a namespaced PID unrelated to host PIDs, so verify via
+    // the post-exit marker file on all Unix platforms and also check host ESRCH on macOS).
     if (process.platform !== "win32") {
       const bgPid = Number((await readFile(bgPidFile, "utf8")).trim());
       assert.ok(Number.isInteger(bgPid) && bgPid > 0, `Expected valid background PID, got ${bgPid}`);
-      let alive = true;
-      for (let attempt = 0; attempt < 20; attempt += 1) {
-        try {
-          process.kill(bgPid, 0);
-          await new Promise((r) => setTimeout(r, 25));
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-            alive = false;
-            break;
+      if (process.platform === "darwin") {
+        let alive = true;
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          try {
+            process.kill(bgPid, 0);
+            await new Promise((r) => setTimeout(r, 25));
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+              alive = false;
+              break;
+            }
           }
         }
+        assert.equal(alive, false, `Expected lingering installer child PID ${bgPid} to be reaped`);
       }
-      assert.equal(alive, false, `Expected lingering installer child PID ${bgPid} to be reaped`);
+      await new Promise((r) => setTimeout(r, 450));
+      const bgAliveMarker = await readFile(bgAliveFile, "utf8").catch(() => undefined);
+      assert.equal(bgAliveMarker, undefined, "Expected lingering installer child to be reaped before writing marker");
     }
   } finally {
     await rm(root, { recursive: true, force: true });

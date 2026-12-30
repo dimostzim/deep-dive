@@ -2506,12 +2506,23 @@ out_dir.mkdir(parents=True, exist_ok=True)
     assert.match(addOversize.body.error, /500 MiB/);
 
     // 4. Linux bwrap tightens root mounts (no --ro-bind / / and never mounts $HOME).
-    const linuxCmd = buildSandboxedCommand("/tmp/board-1", "/tmp/cache-1", "/opt/venv/bin/python3", ["script.py"], {
+    const bwrapTestRoot = path.join(root, "bwrap-mounts");
+    const sciHome = path.join(bwrapTestRoot, "scientist");
+    const sciPythons = path.join(sciHome, ".local", "share", "deep-dive", "python");
+    const sciUv = path.join(sciHome, ".local", "bin", "uv");
+    const optVenvDir = path.join(bwrapTestRoot, "opt-venv");
+    const optVenvPy = path.join(optVenvDir, "bin", "python3");
+    await mkdir(sciPythons, { recursive: true });
+    await mkdir(path.dirname(sciUv), { recursive: true });
+    await mkdir(path.dirname(optVenvPy), { recursive: true });
+    await writeFile(sciUv, "#!/bin/sh\nexit 0\n", "utf8");
+    await writeFile(optVenvPy, "#!/bin/sh\nexit 0\n", "utf8");
+    const linuxCmd = buildSandboxedCommand("/tmp/board-1", "/tmp/cache-1", optVenvPy, ["script.py"], {
       platform: "linux",
       bwrapPath: "/usr/bin/bwrap",
-      homeDir: "/home/scientist",
-      pythonsFolder: "/home/scientist/.local/share/deep-dive/python",
-      uvPath: "/home/scientist/.local/bin/uv",
+      homeDir: sciHome,
+      pythonsFolder: sciPythons,
+      uvPath: sciUv,
     });
     assert.equal(linuxCmd.isBubblewrap, true);
     const hasRootRoBind = linuxCmd.args.some(
@@ -2519,18 +2530,17 @@ out_dir.mkdir(parents=True, exist_ok=True)
     );
     assert.equal(hasRootRoBind, false, "Linux bwrap must never pass --ro-bind / /");
     const bindsHome = linuxCmd.args.some(
-      (arg, idx) => (arg === "--ro-bind" || arg === "--bind") && linuxCmd.args[idx + 1] === "/home/scientist",
+      (arg, idx) => (arg === "--ro-bind" || arg === "--bind") && linuxCmd.args[idx + 1] === sciHome,
     );
     assert.equal(bindsHome, false, "Linux bwrap must never mount $HOME");
     assert.ok(
       linuxCmd.args.some(
-        (arg, idx) =>
-          arg === "--ro-bind" && linuxCmd.args[idx + 1] === "/home/scientist/.local/share/deep-dive/python",
+        (arg, idx) => arg === "--ro-bind" && linuxCmd.args[idx + 1] === sciPythons,
       ),
       "Linux bwrap must allowlist pythonsFolder read-only",
     );
     assert.ok(
-      linuxCmd.args.some((arg, idx) => arg === "--ro-bind" && linuxCmd.args[idx + 1] === "/opt/venv"),
+      linuxCmd.args.some((arg, idx) => arg === "--ro-bind" && linuxCmd.args[idx + 1] === optVenvDir),
       "Linux bwrap must allowlist Python venv prefix read-only",
     );
     assert.ok(
@@ -2540,12 +2550,21 @@ out_dir.mkdir(parents=True, exist_ok=True)
 
     // 4b. Fable #5 + Astra #23: uvPath under ~/.cargo/bin/uv or ~/.local/bin/uv binds ONLY the uv executable
     //     file itself and NEVER mounts ~/.cargo, ~/.cargo/bin, ~/.local, or ~/.local/bin.
-    const cargoUvCmd = buildSandboxedCommand("/tmp/board-2", "/tmp/cache-2", "/home/alice/.local/bin/python3", ["script.py"], {
+    const aliceHome = path.join(bwrapTestRoot, "alice");
+    const alicePythons = path.join(aliceHome, ".local", "share", "deep-dive", "python");
+    const aliceLocalPy = path.join(aliceHome, ".local", "bin", "python3");
+    const aliceCargoUv = path.join(aliceHome, ".cargo", "bin", "uv");
+    await mkdir(alicePythons, { recursive: true });
+    await mkdir(path.dirname(aliceLocalPy), { recursive: true });
+    await mkdir(path.dirname(aliceCargoUv), { recursive: true });
+    await writeFile(aliceLocalPy, "#!/bin/sh\nexit 0\n", "utf8");
+    await writeFile(aliceCargoUv, "#!/bin/sh\nexit 0\n", "utf8");
+    const cargoUvCmd = buildSandboxedCommand("/tmp/board-2", "/tmp/cache-2", aliceLocalPy, ["script.py"], {
       platform: "linux",
       bwrapPath: "/usr/bin/bwrap",
-      homeDir: "/home/alice",
-      pythonsFolder: "/home/alice/.local/share/deep-dive/python",
-      uvPath: "/home/alice/.cargo/bin/uv",
+      homeDir: aliceHome,
+      pythonsFolder: alicePythons,
+      uvPath: aliceCargoUv,
     });
     const roTargets: string[] = [];
     for (let i = 0; i < cargoUvCmd.args.length; i += 1) {
@@ -2553,14 +2572,14 @@ out_dir.mkdir(parents=True, exist_ok=True)
         roTargets.push(cargoUvCmd.args[i + 1]!);
       }
     }
-    assert.ok(roTargets.includes("/home/alice/.cargo/bin/uv"), "Expected exact uv executable file ro-bind");
-    assert.ok(roTargets.includes("/home/alice/.local/bin/python3"), "Expected exact python executable file ro-bind");
+    assert.ok(roTargets.includes(aliceCargoUv), "Expected exact uv executable file ro-bind");
+    assert.ok(roTargets.includes(aliceLocalPy), "Expected exact python executable file ro-bind");
     for (const forbidden of [
-      "/home/alice",
-      "/home/alice/.cargo",
-      "/home/alice/.cargo/bin",
-      "/home/alice/.local",
-      "/home/alice/.local/bin",
+      aliceHome,
+      path.join(aliceHome, ".cargo"),
+      path.join(aliceHome, ".cargo", "bin"),
+      path.join(aliceHome, ".local"),
+      path.join(aliceHome, ".local", "bin"),
     ]) {
       assert.equal(roTargets.includes(forbidden), false, `Linux bwrap must never ro-bind ${forbidden}`);
     }
@@ -3462,29 +3481,29 @@ out_dir.mkdir(parents=True, exist_ok=True)
       "Must NEVER mount ~/.cargo or ~/.cargo/bin directory for uv command",
     );
 
-    // Also test virtual /opt/custom-cargo/bin/uv path directly as command === uvPath.
-    const linuxVirtualUvCmd = buildSandboxedCommand(
-      "/tmp/board",
-      "/tmp/cache",
-      "/opt/custom-cargo/bin/uv",
+    // Also test direct non-symlink custom-cargo/bin/uv path as command === uvPath.
+    const linuxDirectUvCmd = buildSandboxedCommand(
+      path.join(uvSandboxRoot, "board"),
+      path.join(uvSandboxRoot, "cache"),
+      fakeOptUv,
       ["--version"],
       {
         platform: "linux",
         bwrapPath: "/usr/bin/bwrap",
-        homeDir: "/home/scientist",
-        pythonsFolder: "/home/scientist/.local/share/deep-dive/python",
-        uvPath: "/opt/custom-cargo/bin/uv",
+        homeDir: fakeHome,
+        pythonsFolder: path.join(uvSandboxRoot, "pythons"),
+        uvPath: fakeOptUv,
       },
     );
-    const virtualRoBinds: string[] = [];
-    for (let i = 0; i < linuxVirtualUvCmd.args.length; i += 1) {
-      if (linuxVirtualUvCmd.args[i] === "--ro-bind" && i + 1 < linuxVirtualUvCmd.args.length) {
-        virtualRoBinds.push(linuxVirtualUvCmd.args[i + 1]!);
+    const directRoBinds: string[] = [];
+    for (let i = 0; i < linuxDirectUvCmd.args.length; i += 1) {
+      if (linuxDirectUvCmd.args[i] === "--ro-bind" && i + 1 < linuxDirectUvCmd.args.length) {
+        directRoBinds.push(linuxDirectUvCmd.args[i + 1]!);
       }
     }
-    assert.ok(virtualRoBinds.includes("/opt/custom-cargo/bin/uv"));
-    assert.equal(virtualRoBinds.includes("/opt/custom-cargo"), false);
-    assert.equal(virtualRoBinds.includes("/opt/custom-cargo/bin"), false);
+    assert.ok(directRoBinds.includes(fakeOptUv));
+    assert.equal(directRoBinds.includes(fakeOptCargoDir), false);
+    assert.equal(directRoBinds.includes(fakeOptCargoBin), false);
 
     // 6. Astra #2: Composer search (POST /ask with allowWebSearch: true) MUST NOT launch startSearchRun
     //    when persisted allowWebSearch is false, and MUST pass requirePersistedWebSearch: true when enabled.

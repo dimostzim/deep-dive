@@ -28,9 +28,9 @@ async function writeStandInTools(folder: string, tools: readonly string[], faili
   }
 }
 
-async function withPath<T>(folders: string[], body: () => Promise<T>): Promise<T> {
+async function withPath<T>(folders: string[], body: () => Promise<T>, includeSystemDirs = true): Promise<T> {
   const previousPath = process.env.PATH;
-  process.env.PATH = [...folders, "/usr/bin", "/bin"].join(path.delimiter);
+  process.env.PATH = (includeSystemDirs ? [...folders, "/usr/bin", "/bin"] : folders).join(path.delimiter);
   try {
     return await body();
   } finally {
@@ -42,8 +42,11 @@ test("checkPdfToolsInstalled names pdftotext, which the start-up instruction use
   const root = await mkdtemp(path.join(tmpdir(), "deep-dive-pdf-tools-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeStandInTools(root, ["pdftoppm", "pdfinfo"]);
-  await withPath([root], () =>
-    assert.rejects(checkPdfToolsInstalled(), (error: unknown) => error instanceof PdfToolsUnavailable && error.message === `pdftotext was not found. ${popplerInstallHint()}`),
+  await withPath(
+    [root],
+    () =>
+      assert.rejects(checkPdfToolsInstalled(), (error: unknown) => error instanceof PdfToolsUnavailable && error.message === `pdftotext was not found. ${popplerInstallHint()}`),
+    false,
   );
 });
 
