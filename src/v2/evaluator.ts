@@ -1,6 +1,16 @@
-// Deterministic six-predicate evaluator, freshness checker, and status lattice for Deep Dive v2.
+// Deterministic six-predicate evaluator, freshness checker, dynamic superseding,
+// and status lattice for Deep Dive v2.
 
-import { collectSharedCompetingBoundaries, gradeIntervalPredictionBrowser } from "./draft-renderer.ts";
+import { isEligibleMeasuredDataCheck, WORDING_EDIT_STALE_REASON } from "./claim-buckets.ts";
+import {
+  checksShareVerifiedMeasuredFile,
+  collectSharedCompetingBoundaries,
+  collectSupportingMeasuredFileHashMap,
+  computeClaimSupersededCheckIds,
+  computeClaimWordingBasis,
+  gradeIntervalPredictionBrowser,
+  untargetedBreakItSharesVerifiedMeasuredFile,
+} from "./draft-renderer.ts";
 import { classifyDataRelation, computeMaxDisjointClique, extractCheckRelationMeta } from "./independence.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
 import { isCorruptCheckPlaceholder } from "./store.ts";
@@ -18,7 +28,10 @@ import type {
   MetricInterval,
   MetricPrediction,
   OnDiskCheckHashes,
+  SourceSamplingRecord,
 } from "./types.ts";
+
+export { isEligibleMeasuredDataCheck, WORDING_EDIT_STALE_REASON };
 
 function toTrimmedSet(values: readonly string[]): Set<string> {
   const out = new Set<string>();
@@ -37,6 +50,28 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
+/**
+ * Computes a stable fingerprint of a target check's last executed state so dependent stress-tests
+ * detect when the target check's script, parameters, result, or input file hashes changed.
+ */
+export function computeTargetCheckRunHash(check: Check | undefined): string | undefined {
+  if (!check?.lastRun) return undefined;
+  const runInputEntries = Object.entries(check.lastRun.inputHashes)
+    .map(([k, v]) => [k.trim(), v.trim()] as const)
+    .filter(([k, v]) => k.length > 0 && v.length > 0)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`);
+  const inputFingerprint =
+    runInputEntries.length > 0
+      ? runInputEntries.join(",")
+      : [...check.dataUnit.inputHashes]
+          .map((h) => h.trim())
+          .filter((h) => h.length > 0)
+          .sort()
+          .join(",");
+  return `${check.lastRun.scriptHash}:${check.lastRun.paramsHash}:${check.lastRun.resultHash}:${inputFingerprint}`;
+}
+
 export function evaluateCheckFreshness(check: Check, onDisk?: OnDiskCheckHashes): CheckFreshness {
   const reasons: string[] = [];
 
@@ -51,6 +86,10 @@ export function evaluateCheckFreshness(check: Check, onDisk?: OnDiskCheckHashes)
       isCorrupt: true,
       reasons: ["Check file is unreadable (corrupt check.json)"],
     };
+  }
+
+  if (check.sourceRemovedFiles !== undefined && check.sourceRemovedFiles.length > 0) {
+    reasons.push(`Source removed: ${check.sourceRemovedFiles.join(", ")}`);
   }
 
   if (check.kind === "data") {
@@ -203,10 +242,10 @@ export function effectiveVerdict(
   link: ClaimEvidenceLink,
   sharedBoundaryValues?: ReadonlySet<number>,
 ): CheckVerdict {
+  if (check.verdict === "failed" || check.verdict === "stale") {
+    return check.verdict;
+  }
   if (check.kind === "data" && link.predicts !== undefined) {
-    if (check.verdict === "failed" || check.verdict === "stale") {
-      return check.verdict;
-    }
     const intervals = check.result?.intervals;
     const interval =
       intervals !== undefined && Object.hasOwn(intervals, link.predicts.metric)
@@ -222,6 +261,37 @@ export function effectiveVerdict(
     if (check.verdict === "contradicts") return "supports";
   }
   return check.verdict;
+}
+
+/**
+ * Dynamically derives the set of superseded check IDs for a single claim from live checks'
+ * `supersedesCheckId` pointers (including transitive retry chains). Never mutates older checks
+ * (keeping Undo lossless) and ONLY honors superseding when the referenced older check was
+ * `failed`, `stale`, or source-removed for the same `(claimId, role, kind, targetCheckId)`.
+ */
+export function computeSupersededCheckIdsForClaim(
+  claim: Claim,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+): Set<string> {
+  return computeClaimSupersededCheckIds(claim, checks, checkFreshness, isCorruptCheckPlaceholder);
+}
+
+/**
+ * Dynamically computes the union of superseded check IDs across all active (non-retired) claims.
+ */
+export function computeSupersededCheckIds(
+  project: DraftProject,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+): Set<string> {
+  const out = new Set<string>();
+  for (const claim of project.claims) {
+    if (claim.retiredAt !== undefined) continue;
+    for (const id of computeSupersededCheckIdsForClaim(claim, project.checks, checkFreshness)) {
+      out.add(id);
+    }
+  }
+  return out;
 }
 
 function collectRefinedAncestorEvidenceIds(claim: Claim, project: DraftProject): string[] {
@@ -257,9 +327,17 @@ function isDisjointFromAllAncestors(
   candidate: Check,
   ancestorCheckIds: readonly string[],
   checks: Readonly<Record<string, Check>>,
+  ancestryChecks: Readonly<Record<string, Check>> | undefined,
+  allChecksForLineage: Readonly<Record<string, Check>>,
+  sourceSamplingRecords?: Readonly<Record<string, SourceSamplingRecord>>,
 ): boolean {
+  const candidateIsEligibleData = isEligibleMeasuredDataCheck(candidate);
   for (const parentCheckId of ancestorCheckIds) {
-    const parentCheck = Object.hasOwn(checks, parentCheckId) ? checks[parentCheckId] : undefined;
+    const parentCheck =
+      (Object.hasOwn(checks, parentCheckId) ? checks[parentCheckId] : undefined) ??
+      (ancestryChecks !== undefined && Object.hasOwn(ancestryChecks, parentCheckId)
+        ? ancestryChecks[parentCheckId]
+        : undefined);
     if (!parentCheck) {
       // Missing parent check cannot be proven disjoint; conservatively block HARKed support.
       return false;
@@ -269,7 +347,16 @@ function isDisjointFromAllAncestors(
       parentCheck.dataUnit,
       extractCheckRelationMeta(candidate),
       extractCheckRelationMeta(parentCheck),
+      { sourceSamplingRecords, allChecks: allChecksForLineage },
     );
+    // A hypothesis refined from a passage-only ancestor may be tested by an eligible measured
+    // data check (as long as the passage is not derived from that same dataset).
+    if (parentCheck.kind === "passage" && candidateIsEligibleData) {
+      if (rel.relation === "identical" || rel.relation === "overlapping") {
+        return false;
+      }
+      continue;
+    }
     if (rel.relation !== "disjoint") {
       return false;
     }
@@ -304,11 +391,15 @@ function hasCrossSourcePassageDisagreement(
   return false;
 }
 
-export function computePrimaryStatus(predicates: ClaimPredicates): ClaimPrimaryStatus {
+export function computePrimaryStatus(
+  predicates: ClaimPredicates,
+  measuredDataK?: number,
+): ClaimPrimaryStatus {
   if (predicates.D) return "contradicted";
   if (predicates.T) return "stale";
   if (predicates.S && predicates.F) return "fragile";
-  if (predicates.S && predicates.K >= 2 && predicates.R) return "replicated";
+  const effectiveMeasuredK = measuredDataK ?? predicates.K;
+  if (predicates.S && effectiveMeasuredK >= 2 && predicates.R) return "replicated";
   if (predicates.S) return "observed";
   return "untested";
 }
@@ -322,12 +413,14 @@ function evaluateSingleClaim(
   const { renderedText, bindings, brokenRefs } = resolveClaimText(claim, project.checks, staleCheckIds);
   const parsedRefs = parseValueRefs(claim.text);
   const referencedCheckIds = new Set(parsedRefs.refs.map((ref) => ref.checkId));
+  const supersededSet = computeSupersededCheckIdsForClaim(claim, project.checks, checkFreshness);
 
   const supportingChecks: Check[] = [];
-  const fallbackSupportingDataChecks: Check[] = [];
+  const supportingMeasuredDataChecks: Check[] = [];
   const executedCheckIds: string[] = [];
   const seenExecutedCheckIds = new Set<string>();
   const contradictingCheckIds: string[] = [];
+  const passageContradictingCoreIds: string[] = [];
   const supportingPassageCheckIds: string[] = [];
   const contradictingPassageCheckIds: string[] = [];
   const supportingPassageSources: PassageSourceIdentity[] = [];
@@ -335,35 +428,52 @@ function evaluateSingleClaim(
   const refinedSupportBlockedCheckIds: string[] = [];
   const breakItSummaries: string[] = [];
   const staleReasons: string[] = [];
+  const allChecksForLineage: Record<string, Check> =
+    project.ancestryChecks !== undefined && Object.keys(project.ancestryChecks).length > 0
+      ? { ...project.ancestryChecks, ...project.checks }
+      : project.checks;
   const refinedAncestorCheckIds = collectRefinedAncestorEvidenceIds(claim, project);
 
   for (const broken of brokenRefs) {
     staleReasons.push(`Broken live value reference: ${broken}`);
   }
 
-  let hasDirectContradiction = false;
+  let hasDataOrRefutingContradiction = false;
+  let hasPassageContradiction = false;
   let hasFragility = false;
   let hasInconclusiveData = false;
   let hasRelevantStaleOrFailedRef = brokenRefs.length > 0;
-  const hasPrimaryOrReplicationLink = claim.evidence.some(
-    (e) => e.role === "primary" || e.role === "replication",
-  );
 
   let anyValidControlPassed = false;
   let anyValidControlFailed = false;
 
   let allBreakItsHealthy = true;
   let anyValidBreakItSupports = false;
+  const supportingMeasuredBreakItChecks: Check[] = [];
+
+  // Active (non-superseded) primary/replication checks on this claim, used to ensure
+  // every targeted stress-test check audits an active core check on THIS finding.
+  const activeCoreCheckIdsOnClaim = new Set<string>();
+  for (const l of claim.evidence) {
+    if (supersededSet.has(l.checkId)) continue;
+    if (l.role !== "primary" && l.role !== "replication") continue;
+    const coreChk = Object.hasOwn(project.checks, l.checkId) ? project.checks[l.checkId] : undefined;
+    if (coreChk && !isCorruptCheckPlaceholder(coreChk)) {
+      activeCoreCheckIdsOnClaim.add(l.checkId);
+    }
+  }
 
   for (const link of claim.evidence) {
+    if (supersededSet.has(link.checkId)) {
+      continue;
+    }
+
     const check = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
     const isCoreRole = link.role === "primary" || link.role === "replication" || link.role === "control";
 
     if (!check) {
-      if (isCoreRole) {
-        hasRelevantStaleOrFailedRef = true;
-        staleReasons.push(`Linked ${link.role} check "${link.checkId}" does not exist`);
-      }
+      hasRelevantStaleOrFailedRef = true;
+      staleReasons.push(`Linked ${link.role} check "${link.checkId}" does not exist`);
       if (link.role === "break-it") {
         allBreakItsHealthy = false;
       }
@@ -391,11 +501,24 @@ function evaluateSingleClaim(
       seenExecutedCheckIds.add(check.id);
       executedCheckIds.push(check.id);
     }
+
     const sharedBoundaries =
       link.predicts !== undefined
         ? collectSharedCompetingBoundaries(claim, link.predicts.metric, project.claims)
         : undefined;
     const verdict = effectiveVerdict(check, link, sharedBoundaries);
+
+    const targetNotActiveOnClaim =
+      (link.role === "control" || link.role === "break-it") &&
+      check.targetCheckId !== undefined &&
+      !activeCoreCheckIdsOnClaim.has(check.targetCheckId);
+
+    // Raw check.verdict === "fragile" on any active non-superseded linked check sets F = true
+    // separately from prediction grading (so fragility never erases a prediction contradiction),
+    // except when a control/break-it targets a primary that is no longer active on this claim.
+    if (isValid && !targetNotActiveOnClaim && check.verdict === "fragile") {
+      hasFragility = true;
+    }
 
     if (isCoreRole && isStale) {
       hasRelevantStaleOrFailedRef = true;
@@ -409,48 +532,77 @@ function evaluateSingleClaim(
       staleReasons.push(`${check.id}: Referenced ${link.role} check failed`);
     }
 
-    if (check.kind === "passage" && isValid) {
-      const passageSource = normalizePassageSourceIdentity(check);
-      if (verdict === "supports") {
-        supportingPassageCheckIds.push(check.id);
-        if (passageSource) supportingPassageSources.push(passageSource);
-      } else if (verdict === "contradicts") {
-        contradictingPassageCheckIds.push(check.id);
-        if (passageSource) contradictingPassageSources.push(passageSource);
-      }
-    }
-
-    if (isValid && check.kind === "data" && verdict === "inconclusive") {
-      hasInconclusiveData = true;
-    }
+    const isMeasuredData = isEligibleMeasuredDataCheck(check);
+    const isScientistAuthorizedRefutation =
+      check.refutesClaimOnFailure === true && check.authoredBy.actor === "scientist";
 
     if (link.role === "primary" || link.role === "replication") {
-      if (isValid && verdict === "supports") {
-        if (
-          refinedAncestorCheckIds.length > 0 &&
-          !isDisjointFromAllAncestors(check, refinedAncestorCheckIds, project.checks)
-        ) {
-          refinedSupportBlockedCheckIds.push(check.id);
-        } else {
-          supportingChecks.push(check);
+      if (check.kind === "data") {
+        if (isValid && isMeasuredData) {
+          if (verdict === "inconclusive") {
+            hasInconclusiveData = true;
+          } else if (verdict === "supports") {
+            if (
+              refinedAncestorCheckIds.length > 0 &&
+              !isDisjointFromAllAncestors(
+                check,
+                refinedAncestorCheckIds,
+                project.checks,
+                project.ancestryChecks,
+                allChecksForLineage,
+                project.sourceSamplingRecords,
+              )
+            ) {
+              refinedSupportBlockedCheckIds.push(check.id);
+            } else {
+              supportingChecks.push(check);
+              supportingMeasuredDataChecks.push(check);
+            }
+          } else if (verdict === "contradicts") {
+            hasDataOrRefutingContradiction = true;
+            contradictingCheckIds.push(check.id);
+          }
         }
-      } else if (isValid && verdict === "contradicts") {
-        hasDirectContradiction = true;
-        contradictingCheckIds.push(check.id);
-      }
-    } else if (link.role === "context" && check.kind === "data" && isValid) {
-      if (!hasPrimaryOrReplicationLink && verdict === "contradicts") {
-        hasDirectContradiction = true;
-        contradictingCheckIds.push(check.id);
+      } else if (check.kind === "passage" && isValid) {
+        const passageSource = normalizePassageSourceIdentity(check);
+        if (verdict === "supports") {
+          if (
+            refinedAncestorCheckIds.length > 0 &&
+            !isDisjointFromAllAncestors(
+              check,
+              refinedAncestorCheckIds,
+              project.checks,
+              project.ancestryChecks,
+              allChecksForLineage,
+              project.sourceSamplingRecords,
+            )
+          ) {
+            refinedSupportBlockedCheckIds.push(check.id);
+          } else {
+            supportingChecks.push(check);
+            supportingPassageCheckIds.push(check.id);
+            if (passageSource) supportingPassageSources.push(passageSource);
+          }
+        } else if (verdict === "contradicts") {
+          hasPassageContradiction = true;
+          passageContradictingCoreIds.push(check.id);
+          contradictingPassageCheckIds.push(check.id);
+          if (passageSource) contradictingPassageSources.push(passageSource);
+        }
       }
     } else if (link.role === "control") {
-      if (isValid && verdict === "supports") {
+      if (targetNotActiveOnClaim) {
+        hasRelevantStaleOrFailedRef = true;
+        staleReasons.push(
+          `${check.id}: Audited primary check is not active on this finding (replaced, removed, or belongs to another finding)`,
+        );
+      } else if (isValid && verdict === "supports") {
         anyValidControlPassed = true;
-      } else if (isValid && verdict === "contradicts") {
+      } else if (isValid && (verdict === "fragile" || verdict === "contradicts")) {
         anyValidControlFailed = true;
         hasFragility = true;
-        if (check.refutesClaimOnFailure === true) {
-          hasDirectContradiction = true;
+        if (verdict === "contradicts" && isScientistAuthorizedRefutation) {
+          hasDataOrRefutingContradiction = true;
           contradictingCheckIds.push(check.id);
         }
       }
@@ -459,51 +611,107 @@ function evaluateSingleClaim(
       if (summary.trim().length > 0) {
         breakItSummaries.push(summary);
       }
-      if (isStale || isFailed) {
+      if (targetNotActiveOnClaim) {
+        allBreakItsHealthy = false;
+        staleReasons.push(
+          `${check.id}: Audited primary check is not active on this finding (replaced, removed, or belongs to another finding)`,
+        );
+      } else if (isStale || isFailed) {
         allBreakItsHealthy = false;
       } else {
         if (verdict === "supports") {
-          anyValidBreakItSupports = true;
+          if (isMeasuredData) {
+            supportingMeasuredBreakItChecks.push(check);
+          }
         } else if (verdict === "fragile") {
           hasFragility = true;
         } else if (verdict === "contradicts") {
-          hasDirectContradiction = true;
-          contradictingCheckIds.push(check.id);
+          // By default, contradicting break-it checks mark the finding Fragile (F = true).
+          // Direct refutation (D = true) requires explicit scientist-authorized refutesClaimOnFailure.
+          hasFragility = true;
+          if (isScientistAuthorizedRefutation) {
+            hasDataOrRefutingContradiction = true;
+            contradictingCheckIds.push(check.id);
+          }
         }
       }
     }
+    // Auxiliary role "context" (and non-primary "control"/"break-it") NEVER confer primary support.
+  }
 
-    // When a claim has no primary/replication link, any valid non-stale supporting data check
-    // (context, control, or break-it) counts as single-dataset measured support without inflating K.
-    if (
-      !hasPrimaryOrReplicationLink &&
-      link.role !== "primary" &&
-      link.role !== "replication" &&
-      check.kind === "data" &&
-      isValid &&
-      verdict === "supports"
-    ) {
-      if (
-        refinedAncestorCheckIds.length > 0 &&
-        !isDisjointFromAllAncestors(check, refinedAncestorCheckIds, project.checks)
-      ) {
-        refinedSupportBlockedCheckIds.push(check.id);
-      } else {
-        fallbackSupportingDataChecks.push(check);
+  // Targeted break-its must target an active supporting measured primary/replication check on this claim
+  // AND share at least one verified measured data file (matching normalized path AND SHA-256 hash) with
+  // that specific target check; untargeted break-its only confer R when they share at least one verified
+  // measured data file with an active supporting measured primary/replication check.
+  if (supportingMeasuredBreakItChecks.length > 0) {
+    const supportingMeasuredById = new Map(supportingMeasuredDataChecks.map((c) => [c.id, c]));
+    const supportingMeasuredByPath = collectSupportingMeasuredFileHashMap(supportingMeasuredDataChecks);
+    for (const biCheck of supportingMeasuredBreakItChecks) {
+      const trimmedTargetId = biCheck.targetCheckId?.trim();
+      if (trimmedTargetId !== undefined && trimmedTargetId.length > 0) {
+        const targetCheck = supportingMeasuredById.get(trimmedTargetId);
+        if (targetCheck !== undefined && checksShareVerifiedMeasuredFile(biCheck, targetCheck)) {
+          anyValidBreakItSupports = true;
+          break;
+        }
+        continue;
+      }
+      if (untargetedBreakItSharesVerifiedMeasuredFile(biCheck, supportingMeasuredByPath)) {
+        anyValidBreakItSupports = true;
+        break;
       }
     }
   }
 
-  if (supportingChecks.length === 0 && fallbackSupportingDataChecks.length > 0) {
-    supportingChecks.push(fallbackSupportingDataChecks[0]!);
+  const hasPassageDisagreement =
+    supportingPassageCheckIds.length > 0 &&
+    contradictingPassageCheckIds.length > 0 &&
+    hasCrossSourcePassageDisagreement(supportingPassageSources, contradictingPassageSources);
+
+  // Priority 1 vs Priority 2:
+  // Cross-paper disagreement takes precedence over paper-only contradiction when no eligible measured data settles it.
+  const hasOverridingMeasuredData = supportingMeasuredDataChecks.length > 0 || hasDataOrRefutingContradiction;
+  const hasPapersDisagree = hasPassageDisagreement && !hasOverridingMeasuredData;
+
+  let hasDirectContradiction = hasDataOrRefutingContradiction;
+  if (!hasPassageDisagreement && hasPassageContradiction) {
+    hasDirectContradiction = true;
+    for (const id of passageContradictingCoreIds) {
+      if (!contradictingCheckIds.includes(id)) {
+        contradictingCheckIds.push(id);
+      }
+    }
   }
 
-  const clique = computeMaxDisjointClique(supportingChecks);
-  const supportingDataChecks = supportingChecks.filter((c) => c.kind === "data");
-  const measuredDataK =
-    supportingDataChecks.length === supportingChecks.length
-      ? clique.K
-      : computeMaxDisjointClique(supportingDataChecks).K;
+  const cliqueOpts = {
+    sourceSamplingRecords: project.sourceSamplingRecords,
+    allChecks: allChecksForLineage,
+  };
+  const clique = computeMaxDisjointClique(supportingChecks, cliqueOpts);
+  const measuredClique =
+    supportingMeasuredDataChecks.length === supportingChecks.length
+      ? clique
+      : computeMaxDisjointClique(supportingMeasuredDataChecks, cliqueOpts);
+  const measuredDataK = measuredClique.K;
+
+  let replicationBlockedReason: string | undefined;
+  if (supportingMeasuredDataChecks.length >= 2 && measuredDataK < 2) {
+    const firstNonDisjoint = measuredClique.pairwise.find((pair) => pair.relation.relation !== "disjoint");
+    if (firstNonDisjoint) {
+      replicationBlockedReason = firstNonDisjoint.relation.reason;
+    }
+  }
+
+  const wordingConfirmBasis = computeClaimWordingBasis(claim, project.checks, supersededSet);
+  const needsWordingConfirmation =
+    claim.textEditedAfterEvidenceAt !== undefined &&
+    claim.textEditedAfterEvidenceAt.trim().length > 0 &&
+    claim.wordingConfirmedBasis !== wordingConfirmBasis;
+  if (needsWordingConfirmation) {
+    hasRelevantStaleOrFailedRef = true;
+    staleReasons.push(WORDING_EDIT_STALE_REASON);
+  }
+
   const controlPassed: boolean | null = anyValidControlFailed ? false : anyValidControlPassed ? true : null;
 
   const predicates: ClaimPredicates = {
@@ -515,25 +723,36 @@ function evaluateSingleClaim(
     R: allBreakItsHealthy && (!project.requireBreakItForReplication || anyValidBreakItSupports),
   };
 
-  const hasPassageDisagreement =
-    supportingPassageCheckIds.length > 0 &&
-    contradictingPassageCheckIds.length > 0 &&
-    hasCrossSourcePassageDisagreement(supportingPassageSources, contradictingPassageSources);
+  const primaryStatus: ClaimPrimaryStatus = hasPapersDisagree
+    ? "untested"
+    : computePrimaryStatus(predicates, measuredDataK);
+
+  const supportMode: "measured" | "reported" | undefined =
+    supportingChecks.length > 0 ? (measuredDataK >= 1 ? "measured" : "reported") : undefined;
+  const rejectedOnEarlierWording = primaryStatus === "contradicted" && needsWordingConfirmation;
+  const supersededCheckIds = Array.from(supersededSet);
 
   return {
     claim,
     renderedText,
     bindings,
     brokenValueRefs: brokenRefs,
-    primaryStatus: computePrimaryStatus(predicates),
+    primaryStatus,
     predicates,
     controlPassed,
     hasUnknownIndependence: clique.hasUnknownPair,
     isCompeting: false,
     supportingCheckIds: supportingChecks.map((c) => c.id),
     measuredDataK,
+    ...(supportMode !== undefined ? { supportMode } : {}),
     contradictingCheckIds,
     hasPassageDisagreement,
+    ...(hasPapersDisagree ? { hasPapersDisagree: true } : {}),
+    ...(needsWordingConfirmation ? { needsWordingConfirmation: true } : {}),
+    wordingConfirmBasis,
+    ...(rejectedOnEarlierWording ? { rejectedOnEarlierWording: true } : {}),
+    ...(supersededCheckIds.length > 0 ? { supersededCheckIds } : {}),
+    ...(replicationBlockedReason !== undefined ? { replicationBlockedReason } : {}),
     ...(supportingPassageCheckIds.length > 0 ? { supportingPassageCheckIds } : {}),
     ...(contradictingPassageCheckIds.length > 0 ? { contradictingPassageCheckIds } : {}),
     ...(hasInconclusiveData ? { hasInconclusiveData: true } : {}),
@@ -553,16 +772,67 @@ export function evaluateProject(
   const checkFreshness: Record<string, CheckFreshness> = {};
   const staleCheckIds = new Set<string>();
 
-  for (const check of Object.values(project.checks)) {
+  const allChecks = Object.values(project.checks);
+  for (const check of allChecks) {
     const onDisk =
       onDiskHashes === undefined
         ? undefined
         : Object.hasOwn(onDiskHashes, check.id)
           ? onDiskHashes[check.id]
           : { sourceHashes: {} };
-    const freshness = evaluateCheckFreshness(check, onDisk);
-    checkFreshness[check.id] = freshness;
-    if (freshness.isStale) {
+    checkFreshness[check.id] = evaluateCheckFreshness(check, onDisk);
+  }
+
+  // Second pass: mark dependent checks stale when their targetCheckId is missing, has a different
+  // executed run hash, or is itself stale on disk (propagating in fixed-point order).
+  for (const check of allChecks) {
+    if (check.targetCheckId === undefined) continue;
+    const freshness = checkFreshness[check.id]!;
+    const target = Object.hasOwn(project.checks, check.targetCheckId)
+      ? project.checks[check.targetCheckId]
+      : undefined;
+    if (target === undefined) {
+      freshness.isStale = true;
+      freshness.reasons.push(
+        `Target check "${check.targetCheckId}" does not exist`,
+      );
+    } else if (check.targetCheckRunHash !== undefined) {
+      const currentTargetHash = computeTargetCheckRunHash(target);
+      if (currentTargetHash !== check.targetCheckRunHash) {
+        freshness.isStale = true;
+        freshness.reasons.push(
+          `Target check "${check.targetCheckId}" changed since this dependent check ran`,
+        );
+      }
+    }
+  }
+
+  let propagatedTargetStale = true;
+  while (propagatedTargetStale) {
+    propagatedTargetStale = false;
+    for (const check of allChecks) {
+      if (check.targetCheckId === undefined) continue;
+      const targetFreshness = Object.hasOwn(checkFreshness, check.targetCheckId)
+        ? checkFreshness[check.targetCheckId]
+        : undefined;
+      if (targetFreshness?.isStale === true) {
+        const freshness = checkFreshness[check.id]!;
+        const reason = "Audited primary check is stale on disk";
+        if (!freshness.isStale || !freshness.reasons.includes(reason)) {
+          if (!freshness.isStale) {
+            propagatedTargetStale = true;
+          }
+          freshness.isStale = true;
+          if (!freshness.reasons.includes(reason)) {
+            freshness.reasons.push(reason);
+          }
+        }
+      }
+    }
+  }
+
+  for (const check of allChecks) {
+    if (checkFreshness[check.id]?.isStale) {
       staleCheckIds.add(check.id);
     }
   }

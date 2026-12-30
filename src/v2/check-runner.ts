@@ -6,6 +6,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -21,9 +22,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isTabularSourceFile } from "./csv-profile.ts";
-import { renderDraftMarkdown } from "./draft-renderer.ts";
-import { evaluateProject } from "./evaluator.ts";
+import { extractVerifiedMeasuredFileHashes, renderDraftMarkdown } from "./draft-renderer.ts";
+import { computeTargetCheckRunHash, evaluateProject } from "./evaluator.ts";
 import { stringifyTableKey } from "./live-values.ts";
 import {
   CONDA_ENVIRONMENT_FILE,
@@ -49,22 +49,25 @@ import {
   validateMetricIntervals,
   withCheckLock,
   withProjectLock,
-  writeCheckParams,
   writeProject,
   writeProjectFileNoSymlinkAtomic,
 } from "./store.ts";
+import { classifyInputFileFromPath } from "./tabular-format.ts";
 import { computeBriefingDiff } from "./tracked-changes.ts";
 import type {
   BriefingDiff,
   Check,
+  CheckDesign,
   CheckResultPayload,
   CheckRunRecord,
   CheckVerdict,
   DataUnit,
   DraftProject,
   EvaluatedProject,
+  InputFileKind,
   KeyedTable,
   MetricInterval,
+  SourceSamplingRecord,
 } from "./types.ts";
 
 const DEFAULT_PYTHON_COMMAND = "python3";
@@ -104,12 +107,11 @@ export async function resolvePlotStylePath(): Promise<string | undefined> {
   return undefined;
 }
 
-const VALID_RESULT_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale">>([
+const VALID_RESULT_VERDICTS: ReadonlySet<string> = new Set<Exclude<CheckVerdict, "stale" | "failed">>([
   "supports",
   "contradicts",
   "fragile",
   "inconclusive",
-  "failed",
 ]);
 
 export class CheckAbortedError extends Error {
@@ -144,6 +146,33 @@ export class CheckTimeoutError extends Error {
   }
 }
 
+export class CheckRerunFailedError extends Error {
+  readonly checkId: string;
+  readonly reason: string;
+  readonly exitCode?: number;
+  readonly stderrTail?: string;
+  readonly stdoutTail?: string;
+
+  constructor(
+    message: string,
+    details: { checkId: string; reason: string; exitCode?: number; stderrTail?: string; stdoutTail?: string },
+  ) {
+    super(message);
+    this.name = "CheckRerunFailedError";
+    this.checkId = details.checkId;
+    this.reason = details.reason;
+    if (details.exitCode !== undefined) {
+      this.exitCode = details.exitCode;
+    }
+    if (details.stderrTail !== undefined && details.stderrTail.length > 0) {
+      this.stderrTail = details.stderrTail;
+    }
+    if (details.stdoutTail !== undefined && details.stdoutTail.length > 0) {
+      this.stdoutTail = details.stdoutTail;
+    }
+  }
+}
+
 export type CheckCommandWrapper = (
   cmd: string,
   args: string[],
@@ -162,6 +191,10 @@ export interface RunDataCheckOptions {
   condaEnvPath?: string;
   mplCacheDir?: string;
   requireFigure?: boolean;
+  /** Scientist-confirmed source sampling records used to refresh tabular sampleIdColumn on check execution/rerun. */
+  sourceSamplingRecords?: Readonly<Record<string, SourceSamplingRecord>>;
+  /** Optional persistence override used by tests to simulate metadata-write failures cleanly. */
+  writeProjectFn?: typeof writeProject;
 }
 
 export interface StagedDataCheckExecutionResult {
@@ -208,6 +241,40 @@ function trimTail(text: string): string {
     return trimmed;
   }
   return trimmed.slice(trimmed.length - MAX_OUTPUT_TAIL_CHARS);
+}
+
+async function copyFileCow(src: string, dest: string): Promise<void> {
+  try {
+    await copyFile(src, dest, fsConstants.COPYFILE_FICLONE);
+  } catch {
+    await copyFile(src, dest);
+  }
+}
+
+async function resolveDeclaredInputs(
+  projectDir: string,
+  safeCheckId: string,
+  declaredInputs: readonly string[],
+): Promise<Map<string, string>> {
+  const uniqueSafeInputs: string[] = [];
+  const seen = new Set<string>();
+  for (const inputRel of declaredInputs) {
+    const safeInput = assertSafeRelativePath(inputRel, `check("${safeCheckId}").declaredInputs entry`);
+    if (seen.has(safeInput)) continue;
+    seen.add(safeInput);
+    uniqueSafeInputs.push(safeInput);
+  }
+  const resolved = await Promise.all(
+    uniqueSafeInputs.map(async (safeInput): Promise<[string, string]> => [
+      safeInput,
+      await resolveSafeSourceFile(
+        projectDir,
+        safeInput,
+        `check("${safeCheckId}").declaredInput("${safeInput}")`,
+      ),
+    ]),
+  );
+  return new Map<string, string>(resolved);
 }
 
 async function writeTextAtomic(filePath: string, content: string): Promise<void> {
@@ -431,7 +498,7 @@ async function prepareMplConfigDir(tempWorkspace: string, mplCacheDir?: string):
     entries
       .filter((entry) => entry.isFile() && /^fontlist.*\.json$/i.test(entry.name))
       .map((entry) =>
-        copyFile(path.join(mplCacheDir, entry.name), path.join(mplConfigDir, entry.name)).catch(() => {}),
+        copyFileCow(path.join(mplCacheDir, entry.name), path.join(mplConfigDir, entry.name)).catch(() => {}),
       ),
   );
 }
@@ -492,6 +559,7 @@ function execProcess(
       if (options.signal) {
         options.signal.removeEventListener("abort", onAbort);
       }
+      killTree();
     };
 
     const onAbort = () => {
@@ -546,6 +614,10 @@ function execProcess(
         timedOut,
         aborted,
       });
+    });
+
+    child.on("exit", () => {
+      killTree();
     });
 
     child.on("close", (code, sig) => {
@@ -883,6 +955,13 @@ async function validateFreshResultFile(
   if (!isPlainObject(normalizedRaw)) {
     return { ok: false, reason: "out/result.json must contain a JSON object" };
   }
+  if (normalizedRaw.verdict === "failed") {
+    return {
+      ok: false,
+      reason:
+        'Invalid result.verdict "failed": exit-0 scripts cannot report verdict "failed" (exit non-zero for execution failures or report "inconclusive"/"contradicts")',
+    };
+  }
   if (typeof normalizedRaw.verdict !== "string" || !VALID_RESULT_VERDICTS.has(normalizedRaw.verdict)) {
     return { ok: false, reason: `Invalid result.verdict "${String(normalizedRaw.verdict)}"` };
   }
@@ -931,6 +1010,10 @@ async function validateFreshResultFile(
     try {
       figurePath = assertSafeRelativePath(normalizedRaw.figurePath, "result.figurePath");
       figureFullPath = await resolveNonSymlinkFileInside(tempOutDir, figurePath, "result.figurePath");
+      const figureInfo = await lstat(figureFullPath);
+      if (figureInfo.size === 0) {
+        return { ok: false, reason: `result.figurePath "${figurePath}" must not be empty (0 bytes)` };
+      }
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
@@ -970,15 +1053,21 @@ async function validateFreshResultFile(
   };
 }
 
+interface StagedOutDirSwap {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
+}
+
 /**
- * Replaces outFull with a freshly populated staging directory via sibling rename swap so
- * partial writes or stale files from prior runs can never remain visible.
+ * Replaces outFull with a freshly populated staging directory via sibling rename swap,
+ * retaining the previous out/ backup until commit() or rollback() is called so a metadata
+ * commit failure after out/ staging restores the prior out/ cleanly.
  */
-async function replaceOutDirAtomically(
+async function replaceOutDirWithRollback(
   outFull: string,
   filesToCopy: ReadonlyArray<{ relPath: string; sourcePath: string }>,
   onPublished?: () => void,
-): Promise<void> {
+): Promise<StagedOutDirSwap> {
   const parentDir = path.dirname(outFull);
   await mkdir(parentDir, { recursive: true });
 
@@ -990,11 +1079,13 @@ async function replaceOutDirAtomically(
   let movedExisting = false;
   let published = false;
   try {
-    for (const file of filesToCopy) {
-      const destPath = path.join(stagingDir, ...file.relPath.split("/"));
-      await mkdir(path.dirname(destPath), { recursive: true });
-      await copyFile(file.sourcePath, destPath);
-    }
+    await Promise.all(
+      filesToCopy.map(async (file) => {
+        const destPath = path.join(stagingDir, ...file.relPath.split("/"));
+        await mkdir(path.dirname(destPath), { recursive: true });
+        await copyFileCow(file.sourcePath, destPath);
+      }),
+    );
 
     try {
       await rename(outFull, backupDir);
@@ -1009,18 +1100,934 @@ async function replaceOutDirAtomically(
     published = true;
     onPublished?.();
   } catch (err) {
+    const restoreErrors: string[] = [];
     if (movedExisting && !published) {
-      await rename(backupDir, outFull).catch(() => {});
+      try {
+        await rename(backupDir, outFull);
+      } catch (restoreErr) {
+        restoreErrors.push(
+          `restore previous out/ from "${backupDir}": ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+        );
+      }
     }
     if (!published) {
       await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
+    if (restoreErrors.length > 0) {
+      const origMsg = err instanceof Error ? err.message : String(err);
+      throw new Error(`${origMsg}; additionally, rollback failed: ${restoreErrors.join("; ")}`, {
+        cause: err,
+      });
+    }
     throw err;
   }
 
-  if (movedExisting) {
-    await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+  let finalized = false;
+  return {
+    async commit(): Promise<void> {
+      if (finalized) return;
+      finalized = true;
+      if (movedExisting) {
+        await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+    async rollback(): Promise<void> {
+      if (finalized) return;
+      finalized = true;
+      const discardDir = path.join(parentDir, `.out.discard.${suffix}`);
+      let movedNewOut = false;
+      try {
+        await rename(outFull, discardDir);
+        movedNewOut = true;
+      } catch (err) {
+        if (!isErrnoWithCode(err, "ENOENT")) {
+          await rm(outFull, { recursive: true, force: true });
+        }
+      }
+      if (movedExisting) {
+        await rename(backupDir, outFull);
+      }
+      if (movedNewOut) {
+        await rm(discardDir, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+  };
+}
+
+async function classifyStagedInputFiles(
+  verifiedInputs: ReadonlyMap<string, string>,
+): Promise<Record<string, InputFileKind>> {
+  const entries = Array.from(verifiedInputs.entries());
+  const classified = await Promise.all(
+    entries.map(async ([safeInput, sourceFull]): Promise<[string, InputFileKind]> => {
+      return [safeInput, await classifyInputFileFromPath(sourceFull, safeInput)];
+    }),
+  );
+  return Object.fromEntries(classified);
+}
+
+function isCutoffSweepCheck(check: Check): boolean {
+  if (check.result?.details?.break_it_kind === "cutoff-sweep") return true;
+  if (check.supersedesMeta?.kind === "cutoff-sweep") return true;
+  return check.id.includes("cutoff-sweep");
+}
+
+function isBuiltInNegativeControlCheck(check: Check): boolean {
+  if (check.builtInBreakItKind === "negative-control") {
+    return true;
   }
+  return (
+    check.builtInBreakItKind === undefined &&
+    (check.role === "control" || check.role === "break-it") &&
+    check.id.startsWith("breakit-negative-control-") &&
+    check.authoredBy.actor === "scientist"
+  );
+}
+
+function readTrimmedStringParam(params: Readonly<Record<string, unknown>> | undefined, key: string): string | undefined {
+  if (params === undefined || !Object.hasOwn(params, key)) return undefined;
+  const val = params[key];
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readFiniteNumberParam(params: Readonly<Record<string, unknown>> | undefined, key: string): number | undefined {
+  if (params === undefined || !Object.hasOwn(params, key)) return undefined;
+  const val = params[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function numbersNearlyEqual(a: number, b: number): boolean {
+  return Math.abs(a - b) <= 1e-12;
+}
+
+function normalizeSourceRelPath(raw: string): string {
+  const normalized = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  return normalized.startsWith(`${SOURCES_DIR}/`) ? normalized.slice(SOURCES_DIR.length + 1) : normalized;
+}
+
+function findCoLinkedThresholdTarget(project: DraftProject, checkId: string): Check | undefined {
+  for (const claim of project.claims) {
+    if (!claim.evidence.some((link) => link.checkId === checkId)) continue;
+    for (const link of claim.evidence) {
+      if (link.checkId === checkId) continue;
+      if (link.role !== "primary" && link.role !== "replication") continue;
+      const candidate = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+      if (candidate?.design?.comparison.kind === "threshold") {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+function readFirstTrimmedStringParam(
+  params: Readonly<Record<string, unknown>> | undefined,
+  keys: readonly string[],
+): { key: string; value: string } | undefined {
+  for (const key of keys) {
+    const value = readTrimmedStringParam(params, key);
+    if (value !== undefined) {
+      return { key, value };
+    }
+  }
+  return undefined;
+}
+
+const NON_CUTOFF_MIN_MAX_KEYS: ReadonlySet<string> = new Set([
+  "min_survival_fraction",
+  "min_opposing_fraction",
+  "min_practical_floor",
+  "min_active_abs_effect",
+  "max_control_ratio",
+  "max_control_abs",
+  "max_control_abs_effect",
+  "max_duplicate_fraction",
+  "max_iter",
+  "max_iters",
+  "max_steps",
+  "min_n",
+  "min_samples",
+  "min_count",
+  "min_rows",
+  "min_group_size",
+]);
+
+function isStrictCutoffParamKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  return (
+    lower === "cutoff" ||
+    lower === "baseline_cutoff" ||
+    lower === "threshold" ||
+    lower.endsWith("_cutoff") ||
+    lower.endsWith("_threshold")
+  );
+}
+
+function isBroadCutoffParamKey(key: string): boolean {
+  const lower = key.toLowerCase();
+  if (NON_CUTOFF_MIN_MAX_KEYS.has(lower)) return false;
+  return lower.startsWith("min_") || lower.startsWith("max_");
+}
+
+// Strict allowlist of non-structural parameters whose modification preserves a cached CheckDesign.
+const NON_STRUCTURAL_DESIGN_PRESERVING_KEYS: ReadonlySet<string> = new Set([
+  "alpha",
+  "seed",
+  "n_permutations",
+  "bootstrap_iters",
+  "n_bootstrap",
+  "max_control_ratio",
+  "max_control_abs_effect",
+  "min_survival_fraction",
+  "min_opposing_fraction",
+  "max_duplicate_fraction",
+  "ci_method",
+  "expected_sign",
+  "reversal_verdict",
+  "scale",
+  "min_rise_pct",
+  "delimiter",
+]);
+
+const CHECK_ACTIVE_LABEL_KEYS = ["active_label", "group_a", "treated_label", "treated", "treatment"] as const;
+const TARGET_ACTIVE_LABEL_KEYS = ["group_a", "active_label", "treatment", "treated", "treated_label"] as const;
+const CHECK_BASELINE_LABEL_KEYS = ["baseline_label", "group_b", "baseline", "placebo"] as const;
+const TARGET_EXPLICIT_BASELINE_KEYS = ["group_b", "baseline_label", "placebo", "baseline"] as const;
+const TARGET_BASELINE_LABEL_KEYS = ["group_b", "baseline_label", "placebo", "baseline", "control"] as const;
+const TARGET_EXPLICIT_CONTROL_LABEL_KEYS = ["control_label", "sham_label"] as const;
+const TARGET_CONTROL_LABEL_KEYS_WITH_CONTROL = ["control_label", "sham_label", "control"] as const;
+
+const KNOWN_TARGET_PARAM_KEYS: ReadonlySet<string> = new Set([
+  ...NON_STRUCTURAL_DESIGN_PRESERVING_KEYS,
+  "input_csv",
+  "input_file",
+  "value_column",
+  "outcome_column",
+  "unit_column",
+  "id_column",
+  "condition_column",
+  "threshold_column",
+  "low_operator",
+  "group_column",
+  "stratum_column",
+  "subgroup_column",
+  "omit_group_column",
+  "visit_column",
+  "block_column",
+  "pair_column",
+  "estimand",
+  "claim_assertion",
+  "claimAssertion",
+  "group_a",
+  "active_label",
+  "treatment",
+  "treated",
+  "treated_label",
+  "group_b",
+  "baseline_label",
+  "control",
+  "placebo",
+  "baseline",
+  "control_label",
+  "sham_label",
+  "cutoff",
+  "baseline_cutoff",
+  "threshold",
+]);
+
+function readAllTrimmedStringParams(
+  params: Readonly<Record<string, unknown>> | undefined,
+  keys: readonly string[],
+): Array<{ key: string; value: string }> {
+  const entries: Array<{ key: string; value: string }> = [];
+  for (const key of keys) {
+    const value = readTrimmedStringParam(params, key);
+    if (value !== undefined) {
+      entries.push({ key, value });
+    }
+  }
+  return entries;
+}
+
+export function deriveRequiredFactorColumnsFromDesign(design: CheckDesign): string[] {
+  const excluded = new Set<string>([design.value_column]);
+  if (design.unit_column !== undefined && design.unit_column.trim().length > 0) {
+    excluded.add(design.unit_column.trim());
+  }
+  const required: string[] = [];
+  const addCol = (col: string | undefined): void => {
+    const trimmed = col?.trim();
+    if (trimmed && !excluded.has(trimmed)) {
+      excluded.add(trimmed);
+      required.push(trimmed);
+    }
+  };
+  for (const groupCol of design.group_columns ?? []) {
+    addCol(groupCol);
+  }
+  if (design.comparison.kind === "two-group") {
+    addCol(design.comparison.condition_column);
+  }
+  addCol(design.visit_column);
+  addCol(design.block_column);
+  return required;
+}
+
+export interface FindTargetDesignMismatchesOptions {
+  isCutoffSweep?: boolean;
+  targetHasRepeatedUnits?: boolean;
+  previousCheckParams?: Readonly<Record<string, unknown>>;
+  builtInBreakItKind?: string;
+  /** Verified measured input files (normalized path -> lowercase sha256) of the stress-test check. */
+  checkMeasuredFileHashes?: ReadonlyMap<string, string>;
+}
+
+/**
+ * Returns true when `checkMeasuredFileHashes` shares at least one verified measured data file
+ * (same normalized path AND matching lowercase SHA-256 fingerprint) with `targetCheck`.
+ */
+export function sharesVerifiedMeasuredFileWithTarget(
+  checkMeasuredFileHashes: ReadonlyMap<string, string>,
+  targetCheck: Check,
+): boolean {
+  const targetMeasuredHashes = extractVerifiedMeasuredFileHashes(targetCheck);
+  for (const [normPath, hash] of checkMeasuredFileHashes) {
+    if (targetMeasuredHashes.get(normPath) === hash) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function targetHasRepeatedDesignUnits(targetCheck: Check): boolean {
+  const designUnitCol = targetCheck.design?.unit_column;
+  if (designUnitCol === undefined) {
+    return false;
+  }
+  if (targetCheck.design?.visit_column !== undefined) {
+    return true;
+  }
+  const unitColMatches =
+    targetCheck.dataUnit.unitColumn === undefined || targetCheck.dataUnit.unitColumn === designUnitCol;
+  if (!unitColMatches) {
+    return false;
+  }
+  const unitCount = targetCheck.dataUnit.unitIds.length;
+  const rowCount = Object.values(targetCheck.dataUnit.rowFingerprintCounts).reduce(
+    (sum, count) => sum + (Number.isFinite(count) && count > 0 ? count : 0),
+    0,
+  );
+  return unitCount > 0 && rowCount > unitCount;
+}
+
+export function findTargetDesignMismatches(
+  checkParams: Readonly<Record<string, unknown>> | undefined,
+  targetCheck: Check | undefined,
+  targetParamsOnDisk?: Readonly<Record<string, unknown>>,
+  options?: FindTargetDesignMismatchesOptions,
+): string[] {
+  if (targetCheck === undefined || targetCheck.lastRun === undefined) {
+    return ["target check is missing or has not run"];
+  }
+
+  const mismatches: string[] = [];
+  const seenMismatches = new Set<string>();
+  const addMismatch = (message: string): void => {
+    if (!seenMismatches.has(message)) {
+      seenMismatches.add(message);
+      mismatches.push(message);
+    }
+  };
+
+  if (options?.checkMeasuredFileHashes !== undefined) {
+    if (!sharesVerifiedMeasuredFileWithTarget(options.checkMeasuredFileHashes, targetCheck)) {
+      addMismatch(
+        `stress test did not run on any verified measured input file of target check "${targetCheck.id}"`,
+      );
+    }
+  }
+
+  if (checkParams === undefined) {
+    return mismatches;
+  }
+
+  const design = targetCheck.design;
+  const checkInput = readFirstTrimmedStringParam(checkParams, ["input_csv", "input_file"]);
+  const checkValueCol = readTrimmedStringParam(checkParams, "value_column");
+  const checkOutcomeCol = readTrimmedStringParam(checkParams, "outcome_column");
+  const checkUnitCol = readTrimmedStringParam(checkParams, "unit_column");
+  const checkIdCol = readTrimmedStringParam(checkParams, "id_column");
+  const checkConditionCol = readTrimmedStringParam(checkParams, "condition_column");
+  const checkThresholdCol = readTrimmedStringParam(checkParams, "threshold_column");
+  const checkLowOp = readTrimmedStringParam(checkParams, "low_operator");
+  const checkVisitCol = readTrimmedStringParam(checkParams, "visit_column");
+  const checkBlockCol = readTrimmedStringParam(checkParams, "block_column");
+  const checkPairCol = readTrimmedStringParam(checkParams, "pair_column");
+  const checkGroupCol = readTrimmedStringParam(checkParams, "group_column");
+  const checkStratumCol = readTrimmedStringParam(checkParams, "stratum_column");
+  const checkSubgroupCol = readTrimmedStringParam(checkParams, "subgroup_column");
+  const checkOmitGroupCol = readTrimmedStringParam(checkParams, "omit_group_column");
+  const checkEstimand = readTrimmedStringParam(checkParams, "estimand");
+  const checkClaimAssertion = readFirstTrimmedStringParam(checkParams, ["claim_assertion", "claimAssertion"]);
+  const checkControlLabel = readTrimmedStringParam(checkParams, "control_label");
+  const checkActiveEntries = readAllTrimmedStringParams(checkParams, CHECK_ACTIVE_LABEL_KEYS);
+  const checkBaselineEntries = readAllTrimmedStringParams(checkParams, CHECK_BASELINE_LABEL_KEYS);
+  const checkBaselineCutoff = readFiniteNumberParam(checkParams, "baseline_cutoff");
+  const checkCutoff = readFiniteNumberParam(checkParams, "cutoff");
+  const checkCutoffs = Array.isArray(checkParams.cutoffs)
+    ? checkParams.cutoffs.filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+    : undefined;
+  const isCutoffSweep =
+    options?.isCutoffSweep === true ||
+    options?.builtInBreakItKind === "cutoff-sweep" ||
+    checkBaselineCutoff !== undefined ||
+    (checkCutoffs !== undefined && checkCutoffs.length > 0);
+  const isDuplicateRows =
+    options?.builtInBreakItKind === "duplicate-rows" ||
+    ((checkIdCol !== undefined || Object.hasOwn(checkParams, "id_column")) &&
+      Array.isArray(checkParams.value_columns));
+  const isNegativeControl =
+    options?.builtInBreakItKind === "negative-control" ||
+    checkControlLabel !== undefined ||
+    Object.hasOwn(checkParams, "control_label") ||
+    Object.hasOwn(checkParams, "active_label") ||
+    Object.hasOwn(checkParams, "baseline_label");
+  const isLeaveOneGroupOut =
+    options?.builtInBreakItKind === "leave-one-group-out" || Object.hasOwn(checkParams, "group_column");
+  const isSubgroupReversal =
+    options?.builtInBreakItKind === "subgroup-reversal" ||
+    Object.hasOwn(checkParams, "stratum_column") ||
+    Object.hasOwn(checkParams, "reversal_verdict");
+  const isLabelPermutation =
+    options?.builtInBreakItKind === "label-permutation" ||
+    Object.hasOwn(checkParams, "n_permutations") ||
+    (!isCutoffSweep &&
+      !isDuplicateRows &&
+      !isNegativeControl &&
+      !isLeaveOneGroupOut &&
+      !isSubgroupReversal &&
+      checkConditionCol !== undefined &&
+      (checkActiveEntries.length > 0 || checkBaselineEntries.length > 0));
+  const previousUnitCol = readTrimmedStringParam(options?.previousCheckParams, "unit_column");
+
+  if (design !== undefined) {
+    const effectiveTargetHasRepeatedUnits =
+      options?.targetHasRepeatedUnits ?? targetHasRepeatedDesignUnits(targetCheck);
+
+    if (checkInput !== undefined && normalizeSourceRelPath(checkInput.value) !== normalizeSourceRelPath(design.input_csv)) {
+      addMismatch(`${checkInput.key} "${checkInput.value}" != target "${design.input_csv}"`);
+    }
+    if (checkValueCol !== undefined && checkValueCol !== design.value_column) {
+      addMismatch(`value_column "${checkValueCol}" != target "${design.value_column}"`);
+    }
+    if (checkOutcomeCol !== undefined && checkOutcomeCol !== design.value_column) {
+      addMismatch(`outcome_column "${checkOutcomeCol}" != target "${design.value_column}"`);
+    }
+    if (design.unit_column !== undefined) {
+      if (checkUnitCol !== undefined && checkUnitCol !== design.unit_column) {
+        addMismatch(`unit_column "${checkUnitCol}" != target "${design.unit_column}"`);
+      } else if (
+        checkUnitCol === undefined &&
+        (Object.hasOwn(checkParams, "unit_column") ||
+          previousUnitCol !== undefined ||
+          ((isLabelPermutation || isNegativeControl) && effectiveTargetHasRepeatedUnits))
+      ) {
+        addMismatch(`Stress test cleared or omitted required unit_column "${design.unit_column}"`);
+      }
+      if (checkIdCol !== undefined && checkIdCol !== design.unit_column) {
+        addMismatch(`id_column "${checkIdCol}" != target "${design.unit_column}"`);
+      } else if (checkIdCol === undefined && (isDuplicateRows || Object.hasOwn(checkParams, "id_column"))) {
+        addMismatch(`Stress test cleared or omitted required unit_column "${design.unit_column}" (id_column)`);
+      }
+      if (checkPairCol !== undefined && checkPairCol !== design.unit_column) {
+        addMismatch(`pair_column "${checkPairCol}" != target "${design.unit_column}"`);
+      } else if (checkPairCol === undefined && Object.hasOwn(checkParams, "pair_column")) {
+        addMismatch(`Stress test cleared or omitted required unit_column "${design.unit_column}" (pair_column)`);
+      }
+    }
+    if (design.visit_column !== undefined) {
+      if (checkVisitCol !== undefined && checkVisitCol !== design.visit_column) {
+        addMismatch(`visit_column "${checkVisitCol}" != target "${design.visit_column}"`);
+      } else if (checkVisitCol === undefined && (isDuplicateRows || Object.hasOwn(checkParams, "visit_column"))) {
+        addMismatch(`Stress test cleared or omitted required visit_column "${design.visit_column}"`);
+      }
+    }
+    if (design.block_column !== undefined) {
+      if (checkBlockCol !== undefined && checkBlockCol !== design.block_column) {
+        addMismatch(`block_column "${checkBlockCol}" != target "${design.block_column}"`);
+      } else if (checkBlockCol === undefined && (isLabelPermutation || Object.hasOwn(checkParams, "block_column"))) {
+        addMismatch(`Stress test cleared or omitted required block_column "${design.block_column}"`);
+      }
+    }
+    if (design.estimand !== undefined) {
+      const requiresExplicitEstimand =
+        design.estimand === "adjusted" ||
+        design.estimand === "equivalence" ||
+        design.estimand === "non-parametric";
+      if (checkEstimand !== undefined && checkEstimand !== design.estimand) {
+        addMismatch(`Stress test omitted or changed required estimand "${design.estimand}" (got "${checkEstimand}")`);
+      } else if (
+        checkEstimand === undefined &&
+        (Object.hasOwn(checkParams, "estimand") || (requiresExplicitEstimand && isLabelPermutation))
+      ) {
+        addMismatch(`Stress test omitted or changed required estimand "${design.estimand}"`);
+      }
+    }
+    if (design.claimAssertion !== undefined) {
+      if (checkClaimAssertion !== undefined && checkClaimAssertion.value !== design.claimAssertion) {
+        addMismatch(`${checkClaimAssertion.key} "${checkClaimAssertion.value}" != target "${design.claimAssertion}"`);
+      } else if (
+        checkClaimAssertion === undefined &&
+        (isLabelPermutation ||
+          Object.hasOwn(checkParams, "claim_assertion") ||
+          Object.hasOwn(checkParams, "claimAssertion"))
+      ) {
+        addMismatch(`missing claim_assertion matching target "${design.claimAssertion}"`);
+      }
+    }
+    if (Object.hasOwn(checkParams, "group_column") && checkGroupCol === undefined) {
+      addMismatch("group_column must be a non-empty string");
+    }
+    if (Object.hasOwn(checkParams, "stratum_column") && checkStratumCol === undefined) {
+      addMismatch("stratum_column must be a non-empty string");
+    }
+    if (isDuplicateRows) {
+      const requiredFactorCols = deriveRequiredFactorColumnsFromDesign(design);
+      if (requiredFactorCols.length > 0) {
+        const prevHadFactors =
+          Array.isArray(options?.previousCheckParams?.factor_columns) &&
+          options.previousCheckParams.factor_columns.length > 0;
+        if (Object.hasOwn(checkParams, "factor_columns")) {
+          if (!Array.isArray(checkParams.factor_columns)) {
+            addMismatch(
+              `factor_columns must be an array including target design factor columns (${requiredFactorCols.join(", ")})`,
+            );
+          } else {
+            const presentFactors = new Set(
+              checkParams.factor_columns
+                .filter((col): col is string => typeof col === "string")
+                .map((col) => col.trim())
+                .filter((col) => col.length > 0),
+            );
+            const missingFactors = requiredFactorCols.filter((col) => !presentFactors.has(col));
+            if (missingFactors.length > 0) {
+              addMismatch(
+                `Stress test cleared or omitted required factor_columns (${missingFactors.join(", ")}) from target design`,
+              );
+            }
+          }
+        } else if (prevHadFactors) {
+          addMismatch(
+            `Stress test cleared or omitted required factor_columns (${requiredFactorCols.join(", ")}) from target design`,
+          );
+        }
+      }
+    }
+
+    if (design.comparison.kind === "threshold") {
+      if (
+        isLabelPermutation ||
+        isLeaveOneGroupOut ||
+        isSubgroupReversal ||
+        isNegativeControl ||
+        checkConditionCol !== undefined ||
+        checkActiveEntries.length > 0 ||
+        checkBaselineEntries.length > 0
+      ) {
+        const desc =
+          checkConditionCol !== undefined
+            ? `two-group condition_column "${checkConditionCol}"`
+            : "two-group arm comparison";
+        addMismatch(
+          `Stress test uses ${desc}, which does not match threshold target design (threshold_column "${design.comparison.threshold_column}")`,
+        );
+      }
+      if (checkThresholdCol !== undefined && checkThresholdCol !== design.comparison.threshold_column) {
+        addMismatch(`threshold_column "${checkThresholdCol}" != target "${design.comparison.threshold_column}"`);
+      }
+      if (design.low_operator !== undefined && checkLowOp !== undefined && checkLowOp !== design.low_operator) {
+        addMismatch(`low_operator "${checkLowOp}" != target "${design.low_operator}"`);
+      }
+      const cutoffParamKey = design.comparison.cutoff_param ?? "cutoff";
+      const targetCutoff = readFiniteNumberParam(targetParamsOnDisk, cutoffParamKey) ?? design.comparison.cutoff;
+      const customCheckCutoff =
+        cutoffParamKey !== "cutoff" ? readFiniteNumberParam(checkParams, cutoffParamKey) : undefined;
+      if (checkBaselineCutoff !== undefined) {
+        if (!numbersNearlyEqual(checkBaselineCutoff, targetCutoff)) {
+          addMismatch(`baseline_cutoff ${checkBaselineCutoff} != target cutoff ${targetCutoff}`);
+        }
+      } else if (customCheckCutoff !== undefined) {
+        if (!numbersNearlyEqual(customCheckCutoff, targetCutoff)) {
+          addMismatch(`${cutoffParamKey} ${customCheckCutoff} != target cutoff ${targetCutoff}`);
+        }
+      } else if (checkCutoff !== undefined && cutoffParamKey === "cutoff") {
+        if (!numbersNearlyEqual(checkCutoff, targetCutoff)) {
+          addMismatch(`cutoff ${checkCutoff} != target cutoff ${targetCutoff}`);
+        }
+      } else if (isCutoffSweep) {
+        addMismatch(`missing baseline_cutoff matching target cutoff ${targetCutoff}`);
+      }
+      if (
+        checkBaselineCutoff === undefined &&
+        checkCutoffs !== undefined &&
+        !checkCutoffs.some((v) => numbersNearlyEqual(v, targetCutoff))
+      ) {
+        addMismatch(`cutoffs do not include target cutoff ${targetCutoff}`);
+      }
+    } else if (design.comparison.kind === "two-group") {
+      if (isCutoffSweep || checkThresholdCol !== undefined) {
+        const desc =
+          checkThresholdCol !== undefined
+            ? `cutoff-sweep on threshold_column "${checkThresholdCol}"`
+            : "cutoff-sweep";
+        addMismatch(
+          `Stress test uses ${desc}, which does not match two-group target design (condition_column "${design.comparison.condition_column}")`,
+        );
+      }
+      if (checkConditionCol !== undefined && checkConditionCol !== design.comparison.condition_column) {
+        addMismatch(`condition_column "${checkConditionCol}" != target "${design.comparison.condition_column}"`);
+      }
+      for (const active of checkActiveEntries) {
+        if (active.value !== design.comparison.group_a) {
+          addMismatch(`${active.key} "${active.value}" != target "${design.comparison.group_a}"`);
+        }
+      }
+      for (const baseline of checkBaselineEntries) {
+        if (baseline.value !== design.comparison.group_b) {
+          addMismatch(`${baseline.key} "${baseline.value}" != target "${design.comparison.group_b}"`);
+        }
+      }
+      if (
+        design.comparison.control_label !== undefined &&
+        checkControlLabel !== undefined &&
+        checkControlLabel !== design.comparison.control_label
+      ) {
+        addMismatch(`control_label "${checkControlLabel}" != target "${design.comparison.control_label}"`);
+      }
+    }
+
+    return mismatches;
+  }
+
+  // Fallback when targetCheck.design is absent: verify against free-form targetParamsOnDisk.
+  const targetActiveMatch = readFirstTrimmedStringParam(targetParamsOnDisk, TARGET_ACTIVE_LABEL_KEYS);
+  const targetBaselineMatch = readFirstTrimmedStringParam(targetParamsOnDisk, TARGET_BASELINE_LABEL_KEYS);
+  const hasExplicitTargetBaseline =
+    readFirstTrimmedStringParam(targetParamsOnDisk, TARGET_EXPLICIT_BASELINE_KEYS) !== undefined;
+  const targetControlKeys =
+    hasExplicitTargetBaseline || checkBaselineEntries.length === 0
+      ? TARGET_CONTROL_LABEL_KEYS_WITH_CONTROL
+      : TARGET_EXPLICIT_CONTROL_LABEL_KEYS;
+  const targetControlMatch = readFirstTrimmedStringParam(targetParamsOnDisk, targetControlKeys);
+  const targetClaimAssertion = readFirstTrimmedStringParam(targetParamsOnDisk, ["claim_assertion", "claimAssertion"]);
+  const targetEstimand = readTrimmedStringParam(targetParamsOnDisk, "estimand");
+  const targetUnitCol = readFirstTrimmedStringParam(targetParamsOnDisk, ["unit_column", "id_column"]);
+  const targetBlockCol = readTrimmedStringParam(targetParamsOnDisk, "block_column");
+  const targetVisitCol = readTrimmedStringParam(targetParamsOnDisk, "visit_column");
+  const targetPairCol = readTrimmedStringParam(targetParamsOnDisk, "pair_column");
+  const targetSubgroupCol = readTrimmedStringParam(targetParamsOnDisk, "subgroup_column");
+  const targetOmitGroupCol = readTrimmedStringParam(targetParamsOnDisk, "omit_group_column");
+
+  let matchedTargetCutoffKey: string | undefined;
+
+  const expectedCutoff = checkBaselineCutoff ?? checkCutoff;
+  const cutoffLabel = checkBaselineCutoff !== undefined ? "baseline_cutoff" : "cutoff";
+  if (isCutoffSweep || expectedCutoff !== undefined) {
+    const strictCutoffCandidates: Array<[string, number]> = [];
+    const broadCutoffCandidates: Array<[string, number]> = [];
+    if (targetParamsOnDisk !== undefined) {
+      for (const [key, val] of Object.entries(targetParamsOnDisk)) {
+        if (typeof val !== "number" || !Number.isFinite(val)) continue;
+        if (isStrictCutoffParamKey(key)) {
+          strictCutoffCandidates.push([key, val]);
+        } else if (isBroadCutoffParamKey(key)) {
+          broadCutoffCandidates.push([key, val]);
+        }
+      }
+    }
+    const candidates = strictCutoffCandidates.length > 0 ? strictCutoffCandidates : broadCutoffCandidates;
+    const unverifiableLabel = isCutoffSweep || checkBaselineCutoff !== undefined ? "baseline_cutoff" : "cutoff";
+    if (targetParamsOnDisk === undefined || expectedCutoff === undefined || candidates.length === 0) {
+      addMismatch(`Target check has no structured design to verify ${unverifiableLabel}`);
+    } else if (candidates.length === 1) {
+      const [targetCutoffKey, targetCutoffVal] = candidates[0]!;
+      matchedTargetCutoffKey = targetCutoffKey;
+      if (!numbersNearlyEqual(expectedCutoff, targetCutoffVal)) {
+        addMismatch(`${cutoffLabel} ${expectedCutoff} != target ${targetCutoffKey} ${targetCutoffVal}`);
+      }
+      if (
+        isCutoffSweep &&
+        checkBaselineCutoff === undefined &&
+        checkCutoffs !== undefined &&
+        !checkCutoffs.some((v) => numbersNearlyEqual(v, targetCutoffVal))
+      ) {
+        addMismatch(`cutoffs do not include target ${targetCutoffKey} ${targetCutoffVal}`);
+      }
+    } else {
+      const exactCutoff = candidates.find(([k]) => k === "cutoff" || k === "threshold" || k === "baseline_cutoff");
+      if (exactCutoff !== undefined) {
+        const [targetCutoffKey, targetCutoffVal] = exactCutoff;
+        matchedTargetCutoffKey = targetCutoffKey;
+        if (!numbersNearlyEqual(expectedCutoff, targetCutoffVal)) {
+          addMismatch(`${cutoffLabel} ${expectedCutoff} != target ${targetCutoffKey} ${targetCutoffVal}`);
+        }
+        if (
+          isCutoffSweep &&
+          checkBaselineCutoff === undefined &&
+          checkCutoffs !== undefined &&
+          !checkCutoffs.some((v) => numbersNearlyEqual(v, targetCutoffVal))
+        ) {
+          addMismatch(`cutoffs do not include target ${targetCutoffKey} ${targetCutoffVal}`);
+        }
+      } else if (!candidates.some(([, v]) => numbersNearlyEqual(expectedCutoff, v))) {
+        addMismatch(
+          `${cutoffLabel} ${expectedCutoff} != target (${candidates.map(([k, v]) => `${k}=${v}`).join(", ")})`,
+        );
+      } else {
+        addMismatch(`Target check has no structured design to verify ${unverifiableLabel}`);
+      }
+    }
+  }
+
+  if (targetParamsOnDisk !== undefined) {
+    const targetInput = readFirstTrimmedStringParam(targetParamsOnDisk, ["input_csv", "input_file"]);
+    if (
+      checkInput !== undefined &&
+      targetInput !== undefined &&
+      normalizeSourceRelPath(checkInput.value) !== normalizeSourceRelPath(targetInput.value)
+    ) {
+      addMismatch(`${checkInput.key} "${checkInput.value}" != target "${targetInput.value}"`);
+    }
+
+    const semanticComparisons: ReadonlyArray<readonly [readonly string[], readonly string[]]> = [
+      [["value_column", "outcome_column"], ["value_column", "outcome_column"]],
+      [["condition_column"], ["condition_column"]],
+      [["threshold_column"], ["threshold_column"]],
+      [["unit_column", "id_column"], ["unit_column", "id_column"]],
+      [["group_column", "stratum_column"], ["group_column", "stratum_column"]],
+      [["subgroup_column"], ["subgroup_column"]],
+      [["omit_group_column"], ["omit_group_column"]],
+      [["visit_column"], ["visit_column"]],
+      [["block_column"], ["block_column"]],
+      [["pair_column"], ["pair_column"]],
+      [["estimand"], ["estimand"]],
+      [["claim_assertion", "claimAssertion"], ["claim_assertion", "claimAssertion"]],
+      [["low_operator"], ["low_operator"]],
+    ];
+
+    for (const [checkKeys, targetKeys] of semanticComparisons) {
+      const checkMatch = readFirstTrimmedStringParam(checkParams, checkKeys);
+      const targetMatch = readFirstTrimmedStringParam(targetParamsOnDisk, targetKeys);
+      if (checkMatch !== undefined && targetMatch !== undefined && checkMatch.value !== targetMatch.value) {
+        addMismatch(`${checkMatch.key} "${checkMatch.value}" != target ${targetMatch.key} "${targetMatch.value}"`);
+      }
+    }
+
+    if (targetActiveMatch !== undefined) {
+      for (const active of checkActiveEntries) {
+        if (active.value !== targetActiveMatch.value) {
+          addMismatch(`${active.key} "${active.value}" != target ${targetActiveMatch.key} "${targetActiveMatch.value}"`);
+        }
+      }
+    }
+    if (targetBaselineMatch !== undefined) {
+      for (const baseline of checkBaselineEntries) {
+        if (baseline.value !== targetBaselineMatch.value) {
+          addMismatch(
+            `${baseline.key} "${baseline.value}" != target ${targetBaselineMatch.key} "${targetBaselineMatch.value}"`,
+          );
+        }
+      }
+    }
+    if (checkControlLabel !== undefined && targetControlMatch !== undefined && checkControlLabel !== targetControlMatch.value) {
+      addMismatch(`control_label "${checkControlLabel}" != target ${targetControlMatch.key} "${targetControlMatch.value}"`);
+    }
+  }
+
+  if (
+    targetUnitCol !== undefined &&
+    checkUnitCol === undefined &&
+    (Object.hasOwn(checkParams, "unit_column") || previousUnitCol !== undefined)
+  ) {
+    addMismatch(`Stress test cleared or omitted required unit_column "${targetUnitCol.value}"`);
+  }
+  if (isLabelPermutation && targetBlockCol !== undefined && checkBlockCol === undefined) {
+    addMismatch(`missing block_column matching target "${targetBlockCol}"`);
+  }
+  if (isLabelPermutation && targetClaimAssertion !== undefined && checkClaimAssertion === undefined) {
+    addMismatch(`missing claim_assertion matching target "${targetClaimAssertion.value}"`);
+  }
+  if (
+    targetEstimand !== undefined &&
+    (targetEstimand === "adjusted" || targetEstimand === "equivalence" || targetEstimand === "non-parametric") &&
+    checkEstimand === undefined &&
+    (isLabelPermutation || Object.hasOwn(checkParams, "estimand"))
+  ) {
+    addMismatch(`Stress test omitted or changed required estimand "${targetEstimand}"`);
+  }
+  if (isDuplicateRows && targetVisitCol !== undefined && checkVisitCol === undefined) {
+    addMismatch(`missing visit_column matching target "${targetVisitCol}"`);
+  }
+
+  if (checkControlLabel !== undefined && targetControlMatch === undefined) {
+    addMismatch("Target check has no structured design to verify control_label");
+  }
+  if (checkClaimAssertion !== undefined && targetClaimAssertion === undefined) {
+    addMismatch(`Target check has no structured design to verify ${checkClaimAssertion.key}`);
+  }
+  if (checkEstimand !== undefined && targetEstimand === undefined) {
+    addMismatch("Target check has no structured design to verify estimand");
+  }
+  if (checkBlockCol !== undefined && targetBlockCol === undefined) {
+    addMismatch("Target check has no structured design to verify block_column");
+  }
+  if (checkVisitCol !== undefined && targetVisitCol === undefined) {
+    addMismatch("Target check has no structured design to verify visit_column");
+  }
+  if (checkPairCol !== undefined && targetPairCol === undefined) {
+    addMismatch("Target check has no structured design to verify pair_column");
+  }
+  if (checkSubgroupCol !== undefined && targetSubgroupCol === undefined) {
+    addMismatch("Target check has no structured design to verify subgroup_column");
+  }
+  if (checkOmitGroupCol !== undefined && targetOmitGroupCol === undefined) {
+    addMismatch("Target check has no structured design to verify omit_group_column");
+  }
+  if (checkActiveEntries.length > 0 && targetActiveMatch === undefined) {
+    addMismatch(`Target check has no structured design to verify ${checkActiveEntries[0]!.key}`);
+  }
+  if (checkBaselineEntries.length > 0 && targetBaselineMatch === undefined) {
+    addMismatch(`Target check has no structured design to verify ${checkBaselineEntries[0]!.key}`);
+  }
+
+  const hasStructuralCheckParams =
+    checkInput !== undefined ||
+    checkValueCol !== undefined ||
+    checkOutcomeCol !== undefined ||
+    checkUnitCol !== undefined ||
+    checkIdCol !== undefined ||
+    checkConditionCol !== undefined ||
+    checkThresholdCol !== undefined ||
+    checkLowOp !== undefined ||
+    checkVisitCol !== undefined ||
+    checkBlockCol !== undefined ||
+    checkPairCol !== undefined ||
+    checkGroupCol !== undefined ||
+    checkStratumCol !== undefined ||
+    checkSubgroupCol !== undefined ||
+    checkOmitGroupCol !== undefined ||
+    checkEstimand !== undefined ||
+    checkClaimAssertion !== undefined ||
+    checkControlLabel !== undefined ||
+    checkActiveEntries.length > 0 ||
+    checkBaselineEntries.length > 0 ||
+    isCutoffSweep ||
+    checkCutoff !== undefined;
+  if (hasStructuralCheckParams && targetParamsOnDisk !== undefined) {
+    const unknownTargetKeys = Object.keys(targetParamsOnDisk).filter(
+      (key) => !KNOWN_TARGET_PARAM_KEYS.has(key) && key !== matchedTargetCutoffKey,
+    );
+    if (unknownTargetKeys.length > 0) {
+      addMismatch(
+        `Target check has no structured design and has unverifiable target parameter(s): ${unknownTargetKeys.join(", ")}`,
+      );
+    }
+  }
+
+  return mismatches;
+}
+
+function resolveUpdatedDesignAfterParamChange(
+  design: Check["design"],
+  mergedParams: Readonly<Record<string, unknown>>,
+  changedKeys: readonly string[],
+): Check["design"] {
+  if (design === undefined || changedKeys.length === 0) {
+    return design;
+  }
+
+  let nextDesign: CheckDesign = {
+    ...design,
+    comparison: { ...design.comparison },
+  };
+
+  for (const key of changedKeys) {
+    if (nextDesign.comparison.kind === "threshold") {
+      const cutoffParamKey = nextDesign.comparison.cutoff_param ?? "cutoff";
+      if (key === cutoffParamKey) {
+        const nextCutoff = readFiniteNumberParam(mergedParams, cutoffParamKey);
+        if (nextCutoff === undefined) {
+          return undefined;
+        }
+        nextDesign = {
+          ...nextDesign,
+          comparison: {
+            ...nextDesign.comparison,
+            cutoff: nextCutoff,
+          },
+        };
+        continue;
+      }
+      if (key === "low_operator") {
+        const nextLowOp = readTrimmedStringParam(mergedParams, "low_operator");
+        if (nextLowOp !== "lt" && nextLowOp !== "le") {
+          return undefined;
+        }
+        nextDesign = {
+          ...nextDesign,
+          low_operator: nextLowOp,
+        };
+        continue;
+      }
+    }
+
+    if (NON_STRUCTURAL_DESIGN_PRESERVING_KEYS.has(key)) {
+      continue;
+    }
+
+    return undefined;
+  }
+
+  return nextDesign;
+}
+
+function markDependentStressTestsStale(
+  project: DraftProject,
+  targetCheckId: string,
+  updatedTargetCheck: Check,
+): Record<string, Check> {
+  const newTargetRunHash = computeTargetCheckRunHash(updatedTargetCheck);
+  const coLinkedCheckIds = new Set<string>();
+  for (const claim of project.claims) {
+    if (!claim.evidence.some((link) => link.checkId === targetCheckId)) continue;
+    for (const link of claim.evidence) {
+      if (link.checkId !== targetCheckId) {
+        coLinkedCheckIds.add(link.checkId);
+      }
+    }
+  }
+
+  const nextChecks: Record<string, Check> = {
+    ...project.checks,
+    [targetCheckId]: updatedTargetCheck,
+  };
+  for (const [otherId, otherCheck] of Object.entries(project.checks)) {
+    if (otherId === targetCheckId || isCorruptCheckPlaceholder(otherCheck) || otherCheck.verdict === "stale") {
+      continue;
+    }
+    const targetsModifiedCheck =
+      otherCheck.targetCheckId === targetCheckId && otherCheck.targetCheckRunHash !== newTargetRunHash;
+    const linkedCutoffSweep = coLinkedCheckIds.has(otherId) && isCutoffSweepCheck(otherCheck);
+    if (targetsModifiedCheck || linkedCutoffSweep) {
+      nextChecks[otherId] = {
+        ...otherCheck,
+        verdict: "stale",
+      };
+    }
+  }
+  return nextChecks;
 }
 
 export async function publishStagedOutputDir(
@@ -1058,11 +2065,24 @@ export async function publishStagedOutputDir(
     published = true;
     onPublished?.();
   } catch (err) {
+    const restoreErrors: string[] = [];
     if (movedExisting && !published) {
-      await rename(backupDir, outFull).catch(() => {});
+      try {
+        await rename(backupDir, outFull);
+      } catch (restoreErr) {
+        restoreErrors.push(
+          `restore previous out/ from "${backupDir}": ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+        );
+      }
     }
     if (!published) {
       await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+    if (restoreErrors.length > 0) {
+      const origMsg = err instanceof Error ? err.message : String(err);
+      throw new Error(`${origMsg}; additionally, rollback failed: ${restoreErrors.join("; ")}`, {
+        cause: err,
+      });
     }
     throw err;
   }
@@ -1091,11 +2111,47 @@ function resolveEffectiveTimeout(
   return { effectiveTimeoutMs: timeoutMs, boundedByDeadline: false };
 }
 
+function resolveConfirmedSampleIdColumns(
+  verifiedEntries: ReadonlyArray<{ relPath: string; absPath: string; isTabular: boolean }>,
+  inputHashes: Readonly<Record<string, string>>,
+  sourceSamplingRecords?: Readonly<Record<string, SourceSamplingRecord>>,
+): Record<string, string> {
+  if (sourceSamplingRecords === undefined) return {};
+  const allRecords = Object.values(sourceSamplingRecords);
+  const result: Record<string, string> = {};
+  for (const entry of verifiedEntries) {
+    if (!entry.isTabular) continue;
+    const expectedHash = inputHashes[entry.relPath]?.trim().toLowerCase();
+    if (!expectedHash) continue;
+    const direct = Object.hasOwn(sourceSamplingRecords, entry.relPath)
+      ? sourceSamplingRecords[entry.relPath]
+      : undefined;
+    const rec =
+      direct !== undefined &&
+      direct.confirmedBy === "scientist" &&
+      direct.sourceHash.trim().toLowerCase() === expectedHash
+        ? direct
+        : allRecords.find(
+            (candidate) =>
+              candidate.confirmedBy === "scientist" &&
+              candidate.sourceFile === entry.relPath &&
+              candidate.sourceHash.trim().toLowerCase() === expectedHash,
+          );
+    const confirmedCol = typeof rec?.sampleIdColumn === "string" ? rec.sampleIdColumn.trim() : "";
+    if (confirmedCol.length > 0) {
+      result[entry.relPath] = confirmedCol;
+    }
+  }
+  return result;
+}
+
 async function refreshDataUnitOnInputChange(
   check: Check,
   verifiedInputs: ReadonlyMap<string, string>,
   inputHashes: Readonly<Record<string, string>>,
+  inputFileKinds: Readonly<Record<string, InputFileKind>>,
   sortedUniqueInputHashes: string[],
+  sourceSamplingRecords?: Readonly<Record<string, SourceSamplingRecord>>,
 ): Promise<DataUnit> {
   const prevDataUnitHashes = Array.from(new Set(check.dataUnit.inputHashes)).sort();
   const dataUnitHashesChanged =
@@ -1115,19 +2171,38 @@ async function refreshDataUnitOnInputChange(
   const verifiedEntries = Array.from(verifiedInputs.entries()).map(([relPath, absPath]) => ({
     relPath,
     absPath,
-    isTabular: isTabularSourceFile(relPath),
+    isTabular: inputFileKinds[relPath] === "tabular",
   }));
-  const hasTabularInputs = verifiedEntries.some((entry) => entry.isTabular);
+  const tabularEntries = verifiedEntries.filter((entry) => entry.isTabular);
+  const hasTabularInputs = tabularEntries.length > 0;
   const missingTabularFingerprints =
     hasTabularInputs &&
     Object.keys(check.dataUnit.rowFingerprintCounts).length === 0 &&
     check.dataUnit.rowFingerprintsTruncated !== true;
 
+  const sampleIdColumnByInput = resolveConfirmedSampleIdColumns(
+    verifiedEntries,
+    inputHashes,
+    sourceSamplingRecords,
+  );
+  const confirmedEntries = Object.entries(sampleIdColumnByInput);
+  const sampleIdColumnNeedsRefresh = confirmedEntries.some(([relPath, confirmedCol]) => {
+    const recordedByInput =
+      check.dataUnit.unitColumnByInput !== undefined && Object.hasOwn(check.dataUnit.unitColumnByInput, relPath)
+        ? check.dataUnit.unitColumnByInput[relPath]?.trim()
+        : undefined;
+    if (recordedByInput !== confirmedCol) {
+      return true;
+    }
+    return check.dataUnit.unitIds.length === 0;
+  });
+
   if (
     !dataUnitHashesChanged &&
     !lastRunHashesChanged &&
     !isCorruptFingerprintSideFile(check) &&
-    !missingTabularFingerprints
+    !missingTabularFingerprints &&
+    !sampleIdColumnNeedsRefresh
   ) {
     return {
       ...check.dataUnit,
@@ -1136,9 +2211,16 @@ async function refreshDataUnitOnInputChange(
   }
 
   if (verifiedEntries.length > 0 && hasTabularInputs) {
+    const hasSampleIdColumnByInput = confirmedEntries.length > 0;
+    const allTabularConfirmed = tabularEntries.every((entry) =>
+      Object.hasOwn(sampleIdColumnByInput, entry.relPath),
+    );
     try {
       return await extractMultiFileTabularDataUnit(verifiedEntries, {
-        ...(check.dataUnit.unitColumn !== undefined ? { unitColumn: check.dataUnit.unitColumn } : {}),
+        ...(!allTabularConfirmed && check.dataUnit.unitColumn !== undefined
+          ? { unitColumn: check.dataUnit.unitColumn }
+          : {}),
+        ...(hasSampleIdColumnByInput ? { sampleIdColumnByInput } : {}),
         ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
         ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
         cohortIds: check.dataUnit.cohortIds,
@@ -1149,13 +2231,18 @@ async function refreshDataUnitOnInputChange(
     }
   }
 
-  const { unitKind: _dropKind, unitColumn: _dropCol, ...restDataUnit } = check.dataUnit;
+  const {
+    unitKind: _dropKind,
+    unitColumn: _dropCol,
+    unitColumnByInput: _dropColByInput,
+    ...restDataUnit
+  } = check.dataUnit;
   return {
     ...restDataUnit,
     unitIds: [],
     inputHashes: sortedUniqueInputHashes,
     rowFingerprintCounts: {},
-    ...(verifiedEntries.some((entry) => entry.isTabular) ? { rowFingerprintsTruncated: true } : {}),
+    ...(hasTabularInputs ? { rowFingerprintsTruncated: true } : {}),
   };
 }
 
@@ -1198,31 +2285,31 @@ export async function executeStagedDataCheck(
   const paramsRel = resolveCheckScopedRelPath(safeCheckId, check.paramsPath, DEFAULT_PARAMS_FILE, "paramsPath");
   const outRel = resolveCheckScopedRelPath(safeCheckId, check.outDir, DEFAULT_OUT_DIR, "outDir");
 
-  const verifiedInputs = new Map<string, string>();
-  for (const inputRel of check.declaredInputs) {
-    const safeInput = assertSafeRelativePath(inputRel, `check("${safeCheckId}").declaredInputs entry`);
-    if (verifiedInputs.has(safeInput)) continue;
-    const sourceFull = await resolveSafeSourceFile(
-      projectDir,
-      safeInput,
-      `check("${safeCheckId}").declaredInput("${safeInput}")`,
-    );
-    verifiedInputs.set(safeInput, sourceFull);
-  }
+  const verifiedInputs = await resolveDeclaredInputs(projectDir, safeCheckId, check.declaredInputs);
 
   const paramsText = `${JSON.stringify(files.params, null, 2)}\n`;
   const scriptHash = sha256Text(files.script);
   const paramsHash = sha256Text(paramsText);
-  const inputHashes: Record<string, string> = {};
-  for (const [safeInput, sourceFull] of verifiedInputs) {
-    inputHashes[safeInput] = await sha256File(sourceFull);
-  }
+  const [inputHashEntries, inputFileKinds] = await Promise.all([
+    Promise.all(
+      Array.from(verifiedInputs.entries()).map(
+        async ([safeInput, sourceFull]): Promise<[string, string]> => [safeInput, await sha256File(sourceFull)],
+      ),
+    ),
+    classifyStagedInputFiles(verifiedInputs),
+  ]);
+  const inputHashes: Record<string, string> = Object.fromEntries(inputHashEntries);
+  const hasInputFileKinds = Object.keys(inputFileKinds).length > 0;
   const sortedUniqueInputHashes = Array.from(new Set(Object.values(inputHashes))).sort();
+  const stagedSourceSamplingRecords =
+    options?.sourceSamplingRecords ?? (await readProject(projectDir).catch(() => undefined))?.sourceSamplingRecords;
   const refreshedDataUnit = await refreshDataUnitOnInputChange(
     check,
     verifiedInputs,
     inputHashes,
+    inputFileKinds,
     sortedUniqueInputHashes,
+    stagedSourceSamplingRecords,
   );
 
   const checkRunsRoot = await ensureCheckRunsRoot();
@@ -1230,35 +2317,47 @@ export async function executeStagedDataCheck(
   try {
     const { effectiveTimeoutMs: runTimeoutBeforeDetect } = resolveEffectiveTimeout(timeoutMs, options);
     const minimalEnv = buildMinimalEnv(tempWorkspace, pythonCommand);
-    const pythonVersion = await detectPythonVersionInIsolatedWorkspace(
-      checkRunsRoot,
-      pythonCommand,
-      runTimeoutBeforeDetect,
-      options?.commandWrapper,
-      options?.signal,
-    );
-
     const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
     const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
-    await Promise.all([
-      mkdir(tempSourcesDir, { recursive: true }),
-      mkdir(tempOutDir, { recursive: true }),
-      prepareMplConfigDir(tempWorkspace, options?.mplCacheDir),
-    ]);
 
-    for (const [safeInput, sourceFull] of verifiedInputs) {
-      const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
-      await mkdir(path.dirname(destInput), { recursive: true });
-      await copyFile(sourceFull, destInput);
-    }
-    const plotStylePath = await resolvePlotStylePath();
-    await Promise.all([
-      writeFile(path.join(tempWorkspace, DEFAULT_SCRIPT_FILE), files.script, "utf8"),
-      writeFile(path.join(tempWorkspace, DEFAULT_PARAMS_FILE), paramsText, "utf8"),
-      ...(plotStylePath !== undefined
-        ? [copyFile(plotStylePath, path.join(tempWorkspace, PLOT_STYLE_FILE))]
-        : []),
+    const stageTempWorkspace = async (): Promise<void> => {
+      const [, , , plotStylePath] = await Promise.all([
+        mkdir(tempSourcesDir, { recursive: true }),
+        mkdir(tempOutDir, { recursive: true }),
+        prepareMplConfigDir(tempWorkspace, options?.mplCacheDir),
+        resolvePlotStylePath(),
+      ]);
+      await Promise.all([
+        ...Array.from(verifiedInputs.entries()).map(async ([safeInput, sourceFull]) => {
+          const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
+          await mkdir(path.dirname(destInput), { recursive: true });
+          await copyFileCow(sourceFull, destInput);
+        }),
+        writeFile(path.join(tempWorkspace, DEFAULT_SCRIPT_FILE), files.script, "utf8"),
+        writeFile(path.join(tempWorkspace, DEFAULT_PARAMS_FILE), paramsText, "utf8"),
+        ...(plotStylePath !== undefined
+          ? [copyFileCow(plotStylePath, path.join(tempWorkspace, PLOT_STYLE_FILE))]
+          : []),
+      ]);
+    };
+
+    const [detectResult, stageResult] = await Promise.allSettled([
+      detectPythonVersionInIsolatedWorkspace(
+        checkRunsRoot,
+        pythonCommand,
+        runTimeoutBeforeDetect,
+        options?.commandWrapper,
+        options?.signal,
+      ),
+      stageTempWorkspace(),
     ]);
+    if (detectResult.status === "rejected") {
+      throw detectResult.reason;
+    }
+    if (stageResult.status === "rejected") {
+      throw stageResult.reason;
+    }
+    const pythonVersion = detectResult.value;
 
     const { effectiveTimeoutMs: execTimeoutMs, boundedByDeadline: execBoundedByDeadline } = resolveEffectiveTimeout(
       timeoutMs,
@@ -1329,17 +2428,18 @@ export async function executeStagedDataCheck(
         scriptHash,
         paramsHash,
         inputHashes,
+        ...(hasInputFileKinds ? { inputFileKinds } : {}),
         resultHash: "",
         ...(envLockHash !== undefined ? { envLockHash } : {}),
         ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
-        exitCode: execResult.exitCode,
+        exitCode: execResult.exitCode !== 0 ? execResult.exitCode : 1,
         durationMs,
         ranAt,
         ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
         ...(stderrTail.length > 0 ? { stderrTail } : {}),
       };
 
-      const { result: _clearedResult, ...checkWithoutResult } = check;
+      const { result: _clearedResult, sourceRemovedFiles: _clearedSourceRemovedFiles, ...checkWithoutResult } = check;
       const updatedCheck: Check = {
         ...checkWithoutResult,
         verdict: "failed",
@@ -1385,6 +2485,7 @@ export async function executeStagedDataCheck(
       scriptHash,
       paramsHash,
       inputHashes,
+      ...(hasInputFileKinds ? { inputFileKinds } : {}),
       resultHash,
       ...(envLockHash !== undefined ? { envLockHash } : {}),
       ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
@@ -1398,8 +2499,9 @@ export async function executeStagedDataCheck(
       ...(stderrTail.length > 0 ? { stderrTail } : {}),
     };
 
+    const { sourceRemovedFiles: _clearedSourceRemovedFiles, ...checkWithoutRemovedSources } = check;
     const updatedCheck: Check = {
-      ...check,
+      ...checkWithoutRemovedSources,
       verdict: validatedResult.payload.verdict,
       summary: validatedResult.payload.summary,
       scriptPath: scriptRel,
@@ -1442,11 +2544,28 @@ export async function runDataCheck(
   return runDataCheckInternal(projectDir, checkId, options);
 }
 
+interface StagedParamsRerun {
+  paramsObject: Record<string, unknown>;
+  paramsText: string;
+  previousParamsObject: Record<string, unknown>;
+  previousParamsText: string;
+  previousParamsHash: string;
+  changedKeys: string[];
+}
+
+interface RunDataCheckInternalHooks {
+  onOutPublished?: () => void;
+  onCommitted?: () => void;
+  skipDraftRegeneration?: boolean;
+  preservePreviousOnFailure?: boolean;
+  stagedParams?: StagedParamsRerun;
+}
+
 async function runDataCheckInternal(
   projectDir: string,
   checkId: string,
   options?: RunDataCheckOptions,
-  hooks?: { onOutPublished?: () => void; onCommitted?: () => void; skipDraftRegeneration?: boolean },
+  hooks?: RunDataCheckInternalHooks,
 ): Promise<RunDataCheckResult> {
   const safeCheckId = assertValidId(checkId, "checkId");
   const pythonCommand = options?.pythonCommand ?? DEFAULT_PYTHON_COMMAND;
@@ -1488,29 +2607,30 @@ async function runDataCheckInternal(
   ]);
 
   // Verify every declared input exists safely under sources/ before hashing or copying.
-  const verifiedInputs = new Map<string, string>();
-  for (const inputRel of check.declaredInputs) {
-    const safeInput = assertSafeRelativePath(inputRel, `check("${safeCheckId}").declaredInputs entry`);
-    if (verifiedInputs.has(safeInput)) continue;
-    const sourceFull = await resolveSafeSourceFile(
-      projectDir,
-      safeInput,
-      `check("${safeCheckId}").declaredInput("${safeInput}")`,
-    );
-    verifiedInputs.set(safeInput, sourceFull);
-  }
+  const verifiedInputs = await resolveDeclaredInputs(projectDir, safeCheckId, check.declaredInputs);
 
-  const [scriptHash, paramsHash] = await Promise.all([sha256File(scriptFull), sha256File(paramsFull)]);
-  const inputHashes: Record<string, string> = {};
-  for (const [safeInput, sourceFull] of verifiedInputs) {
-    inputHashes[safeInput] = await sha256File(sourceFull);
-  }
+  const stagedParams = hooks?.stagedParams;
+  const [scriptHash, paramsHash, inputHashEntries, inputFileKinds] = await Promise.all([
+    sha256File(scriptFull),
+    stagedParams !== undefined ? Promise.resolve(sha256Text(stagedParams.paramsText)) : sha256File(paramsFull),
+    Promise.all(
+      Array.from(verifiedInputs.entries()).map(
+        async ([safeInput, sourceFull]): Promise<[string, string]> => [safeInput, await sha256File(sourceFull)],
+      ),
+    ),
+    classifyStagedInputFiles(verifiedInputs),
+  ]);
+  const expectedOnDiskParamsHash = stagedParams !== undefined ? stagedParams.previousParamsHash : paramsHash;
+  const inputHashes: Record<string, string> = Object.fromEntries(inputHashEntries);
+  const hasInputFileKinds = Object.keys(inputFileKinds).length > 0;
   const sortedUniqueInputHashes = Array.from(new Set(Object.values(inputHashes))).sort();
   const refreshedDataUnit = await refreshDataUnitOnInputChange(
     check,
     verifiedInputs,
     inputHashes,
+    inputFileKinds,
     sortedUniqueInputHashes,
+    options?.sourceSamplingRecords ?? project.sourceSamplingRecords,
   );
 
   const checkRunsRoot = await ensureCheckRunsRoot();
@@ -1518,36 +2638,50 @@ async function runDataCheckInternal(
   try {
     const { effectiveTimeoutMs: detectTimeout } = resolveEffectiveTimeout(timeoutMs, options);
     const minimalEnv = buildMinimalEnv(tempWorkspace, pythonCommand);
-    const pythonVersion = await detectPythonVersionInIsolatedWorkspace(
-      checkRunsRoot,
-      pythonCommand,
-      detectTimeout,
-      options?.commandWrapper,
-      options?.signal,
-    );
-
     const tempSourcesDir = path.join(tempWorkspace, SOURCES_DIR);
     const tempOutDir = path.join(tempWorkspace, DEFAULT_OUT_DIR);
-    await Promise.all([
-      mkdir(tempSourcesDir, { recursive: true }),
-      mkdir(tempOutDir, { recursive: true }),
-      prepareMplConfigDir(tempWorkspace, options?.mplCacheDir),
-    ]);
 
-    // Copy ONLY declared inputs, script.py, and params.json; undeclared project files are absent.
-    for (const [safeInput, sourceFull] of verifiedInputs) {
-      const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
-      await mkdir(path.dirname(destInput), { recursive: true });
-      await copyFile(sourceFull, destInput);
-    }
-    const plotStylePath = await resolvePlotStylePath();
-    await Promise.all([
-      copyFile(scriptFull, path.join(tempWorkspace, DEFAULT_SCRIPT_FILE)),
-      copyFile(paramsFull, path.join(tempWorkspace, DEFAULT_PARAMS_FILE)),
-      ...(plotStylePath !== undefined
-        ? [copyFile(plotStylePath, path.join(tempWorkspace, PLOT_STYLE_FILE))]
-        : []),
+    const stageTempWorkspace = async (): Promise<void> => {
+      const [, , , plotStylePath] = await Promise.all([
+        mkdir(tempSourcesDir, { recursive: true }),
+        mkdir(tempOutDir, { recursive: true }),
+        prepareMplConfigDir(tempWorkspace, options?.mplCacheDir),
+        resolvePlotStylePath(),
+      ]);
+      // Copy ONLY declared inputs, script.py, and params.json; undeclared project files are absent.
+      await Promise.all([
+        ...Array.from(verifiedInputs.entries()).map(async ([safeInput, sourceFull]) => {
+          const destInput = path.join(tempSourcesDir, ...safeInput.split("/"));
+          await mkdir(path.dirname(destInput), { recursive: true });
+          await copyFileCow(sourceFull, destInput);
+        }),
+        copyFileCow(scriptFull, path.join(tempWorkspace, DEFAULT_SCRIPT_FILE)),
+        stagedParams !== undefined
+          ? writeFile(path.join(tempWorkspace, DEFAULT_PARAMS_FILE), stagedParams.paramsText, "utf8")
+          : copyFileCow(paramsFull, path.join(tempWorkspace, DEFAULT_PARAMS_FILE)),
+        ...(plotStylePath !== undefined
+          ? [copyFileCow(plotStylePath, path.join(tempWorkspace, PLOT_STYLE_FILE))]
+          : []),
+      ]);
+    };
+
+    const [detectResult, stageResult] = await Promise.allSettled([
+      detectPythonVersionInIsolatedWorkspace(
+        checkRunsRoot,
+        pythonCommand,
+        detectTimeout,
+        options?.commandWrapper,
+        options?.signal,
+      ),
+      stageTempWorkspace(),
     ]);
+    if (detectResult.status === "rejected") {
+      throw detectResult.reason;
+    }
+    if (stageResult.status === "rejected") {
+      throw stageResult.reason;
+    }
+    const pythonVersion = detectResult.value;
 
     const { effectiveTimeoutMs: execTimeoutMs, boundedByDeadline } = resolveEffectiveTimeout(timeoutMs, options);
     const scriptArgs = [DEFAULT_SCRIPT_FILE, "--params", DEFAULT_PARAMS_FILE, "--out", DEFAULT_OUT_DIR];
@@ -1601,6 +2735,8 @@ async function runDataCheckInternal(
         ? await readEnvSnapshotFiles(safeCheckId, check.environment, options)
         : [];
 
+    const persistProject = options?.writeProjectFn ?? writeProject;
+
     return await withProjectLock(projectDir, async () => {
       if (options?.signal?.aborted) {
         throw new CheckAbortedError(`Check "${safeCheckId}" execution aborted before publication`);
@@ -1617,85 +2753,137 @@ async function runDataCheckInternal(
         );
       }
 
-      // Verify on-disk params.json still matches the exact paramsHash that was executed.
-      const currentParamsHash = await sha256File(paramsFull).catch(() => undefined);
-      if (currentParamsHash !== paramsHash) {
+      // Lock-time verification: script.py, params.json, and all declared inputs must match execution-time hashes.
+      const [currentScriptHash, currentParamsHash] = await Promise.all([
+        sha256File(scriptFull).catch(() => undefined),
+        sha256File(paramsFull).catch(() => undefined),
+      ]);
+      if (currentScriptHash !== scriptHash) {
+        throw new Error(`Check "${safeCheckId}" script.py changed during execution; aborting stale publication`);
+      }
+      if (currentParamsHash !== expectedOnDiskParamsHash) {
         throw new Error(`Check "${safeCheckId}" params.json changed during execution; aborting stale publication`);
       }
+      const latestDeclaredSet = new Set(
+        latestCheck.declaredInputs.map((inp) =>
+          assertSafeRelativePath(inp, `check("${safeCheckId}").declaredInputs entry`),
+        ),
+      );
+      if (
+        latestDeclaredSet.size !== verifiedInputs.size ||
+        Array.from(verifiedInputs.keys()).some((k) => !latestDeclaredSet.has(k))
+      ) {
+        throw new Error(`Check "${safeCheckId}" declaredInputs changed during execution; aborting stale publication`);
+      }
+      const lockInputResults = await Promise.all(
+        Object.entries(inputHashes).map(async ([safeInput, expectedHash]) => {
+          const currentInputHash = await resolveSafeSourceFile(
+            projectDir,
+            safeInput,
+            `check("${safeCheckId}").declaredInput("${safeInput}")`,
+          )
+            .then((resolvedPath) => sha256File(resolvedPath))
+            .catch(() => undefined);
+          return { safeInput, matches: currentInputHash === expectedHash };
+        }),
+      );
+      const changedInput = lockInputResults.find((item) => !item.matches);
+      if (changedInput !== undefined) {
+        throw new Error(
+          `Check "${safeCheckId}" input "${changedInput.safeInput}" changed during execution; aborting stale publication`,
+        );
+      }
 
-      if (execResult.timedOut && latestCheck.verdict !== "failed" && latestCheck.result !== undefined) {
+      if (
+        execResult.timedOut &&
+        (hooks?.preservePreviousOnFailure === true ||
+          (latestCheck.verdict !== "failed" && latestCheck.result !== undefined))
+      ) {
         throw new CheckTimeoutError(
           `Check "${safeCheckId}" timed out after ${Math.round(execTimeoutMs)} ms; previous verified results were preserved`,
           { checkId: safeCheckId, timeoutMs: Math.round(execTimeoutMs) },
         );
       }
 
-      let updatedCheck: Check;
-      if (failureReason !== undefined || !validatedResult) {
-        // Clear out/ so stale result.json from a previous run can never be mistaken for fresh output.
-        await replaceOutDirAtomically(outFull, []);
-        hooks?.onOutPublished?.();
-
-        const stderrParts = [trimTail(execResult.stderr), failureReason ?? "Check execution failed"].filter(
-          (part) => part.length > 0,
+      const hasPreviousVerifiedResult = latestCheck.verdict !== "failed" && latestCheck.result !== undefined;
+      if (hooks?.preservePreviousOnFailure === true && (failureReason !== undefined || !validatedResult)) {
+        const reason = failureReason ?? "Execution failed";
+        const stderrTail = trimTail(execResult.stderr);
+        const stdoutTail = trimTail(execResult.stdout);
+        const detail = stderrTail.length > 0 ? `: ${stderrTail}` : "";
+        throw new CheckRerunFailedError(
+          hasPreviousVerifiedResult
+            ? `Parameter rerun failed for check "${safeCheckId}" (${reason}); previous verified results and parameters were preserved${detail}`
+            : `Parameter rerun failed for check "${safeCheckId}" (${reason}); previous state and parameters were preserved${detail}`,
+          {
+            checkId: safeCheckId,
+            reason,
+            exitCode: execResult.exitCode ?? 1,
+            stderrTail,
+            stdoutTail,
+          },
         );
-        const stderrTail = trimTail(stderrParts.join("\n"));
+      }
 
-        const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
-        const preservedResolvedLockHash = resolvedLockHash ?? latestCheck.lastRun?.resolvedLockHash;
-        const preservedCondaEnvHash = condaEnvHash ?? latestCheck.lastRun?.condaEnvHash;
+      let updatedCheck!: Check;
+      let updatedProject!: DraftProject;
+      let outSwap: StagedOutDirSwap | undefined;
+      let wroteNewParams = false;
+      const writtenEnvDests: Array<{
+        relPath: string;
+        projectRelPath: string;
+        fullPath: string;
+        previousBytes?: Buffer;
+        bytes: Buffer;
+      }> = [];
 
-        const lastRun: CheckRunRecord = {
-          command: wrapped.command,
-          args: wrapped.args,
-          pythonVersion,
-          scriptHash,
-          paramsHash,
-          inputHashes,
-          resultHash: "",
-          ...(envLockHash !== undefined ? { envLockHash } : {}),
-          ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
-          ...(preservedResolvedLockHash !== undefined ? { resolvedLockHash: preservedResolvedLockHash } : {}),
-          ...(preservedCondaEnvHash !== undefined ? { condaEnvHash: preservedCondaEnvHash } : {}),
-          exitCode: execResult.exitCode,
-          durationMs,
-          ranAt,
-          ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
-          ...(stderrTail.length > 0 ? { stderrTail } : {}),
-        };
+      const rollbackStagedDiskState = async (): Promise<string[]> => {
+        const rollbackErrors: string[] = [];
+        if (outSwap !== undefined) {
+          try {
+            await outSwap.rollback();
+          } catch (err) {
+            rollbackErrors.push(`restore out/: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (wroteNewParams && stagedParams !== undefined) {
+          try {
+            await writeTextAtomic(paramsFull, stagedParams.previousParamsText);
+          } catch (err) {
+            rollbackErrors.push(`restore params.json: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        for (const entry of [...writtenEnvDests].reverse()) {
+          try {
+            if (entry.previousBytes !== undefined) {
+              await writeProjectFileNoSymlinkAtomic(
+                projectDir,
+                entry.projectRelPath,
+                entry.previousBytes,
+                `check("${safeCheckId}").${entry.relPath}`,
+              );
+            } else {
+              await rm(entry.fullPath, { force: true });
+            }
+          } catch (err) {
+            rollbackErrors.push(`restore ${entry.relPath}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        return rollbackErrors;
+      };
 
-        const { result: _clearedResult, ...checkWithoutResult } = latestCheck;
-        updatedCheck = {
-          ...checkWithoutResult,
-          verdict: "failed",
-          summary: `Check failed: ${failureReason ?? "Execution failed"}`,
-          scriptPath: scriptRel,
-          paramsPath: paramsRel,
-          outDir: outRel,
-          dataUnit: refreshedDataUnit,
-          lastRun,
-        };
-      } else {
-        const filesToPublish: Array<{ relPath: string; sourcePath: string }> = [
-          { relPath: RESULT_FILE, sourcePath: validatedResult.resultFullPath },
-        ];
+      const filesToPublish: Array<{ relPath: string; sourcePath: string }> = [];
+      const validatedEnvDests: typeof writtenEnvDests = [];
+      if (failureReason === undefined && validatedResult !== undefined) {
+        filesToPublish.push({ relPath: RESULT_FILE, sourcePath: validatedResult.resultFullPath });
         if (validatedResult.payload.figurePath !== undefined && validatedResult.figureFullPath !== undefined) {
           filesToPublish.push({
             relPath: validatedResult.payload.figurePath,
             sourcePath: validatedResult.figureFullPath,
           });
         }
-
         // Validate every snapshot destination (no symlinks, no directories) and back up any prior
-        // contents BEFORE modifying out/ or any snapshot file so failure leaves out/ untouched
-        // and lets updateCheckParamsAndRerun cleanly roll back params.json.
-        const validatedEnvDests: Array<{
-          relPath: string;
-          projectRelPath: string;
-          fullPath: string;
-          previousBytes?: Buffer;
-          bytes: Buffer;
-        }> = [];
+        // contents BEFORE modifying out/, params.json, or any snapshot file so failure leaves disk untouched.
         for (const envFile of envFiles) {
           const projectRelPath = `${CHECKS_DIR}/${safeCheckId}/${envFile.relPath}`;
           const resolved = await resolveSafeProjectFileNoSymlink(
@@ -1712,10 +2900,60 @@ async function runDataCheckInternal(
             bytes: envFile.bytes,
           });
         }
+      }
 
-        const writtenEnvDests: typeof validatedEnvDests = [];
-        let outPublishedLocal = false;
-        try {
+      try {
+        if (failureReason !== undefined || !validatedResult) {
+          // Clear out/ so stale result.json from a previous run can never be mistaken for fresh output.
+          outSwap = await replaceOutDirWithRollback(outFull, [], () => {
+            hooks?.onOutPublished?.();
+          });
+
+          const stderrParts = [trimTail(execResult.stderr), failureReason ?? "Check execution failed"].filter(
+            (part) => part.length > 0,
+          );
+          const stderrTail = trimTail(stderrParts.join("\n"));
+
+          const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
+          const preservedResolvedLockHash = resolvedLockHash ?? latestCheck.lastRun?.resolvedLockHash;
+          const preservedCondaEnvHash = condaEnvHash ?? latestCheck.lastRun?.condaEnvHash;
+
+          const lastRun: CheckRunRecord = {
+            command: wrapped.command,
+            args: wrapped.args,
+            pythonVersion,
+            scriptHash,
+            paramsHash,
+            inputHashes,
+            ...(hasInputFileKinds ? { inputFileKinds } : {}),
+            resultHash: "",
+            ...(envLockHash !== undefined ? { envLockHash } : {}),
+            ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
+            ...(preservedResolvedLockHash !== undefined ? { resolvedLockHash: preservedResolvedLockHash } : {}),
+            ...(preservedCondaEnvHash !== undefined ? { condaEnvHash: preservedCondaEnvHash } : {}),
+            exitCode: execResult.exitCode !== 0 ? execResult.exitCode : 1,
+            durationMs,
+            ranAt,
+            ...(stdoutTail.length > 0 ? { stdoutTail } : {}),
+            ...(stderrTail.length > 0 ? { stderrTail } : {}),
+          };
+
+          const {
+            result: _clearedResult,
+            sourceRemovedFiles: _clearedSourceRemovedFiles,
+            ...checkWithoutResult
+          } = latestCheck;
+          updatedCheck = {
+            ...checkWithoutResult,
+            verdict: "failed",
+            summary: `Check failed: ${failureReason ?? "Execution failed"}`,
+            scriptPath: scriptRel,
+            paramsPath: paramsRel,
+            outDir: outRel,
+            dataUnit: refreshedDataUnit,
+            lastRun,
+          };
+        } else {
           for (const entry of validatedEnvDests) {
             await writeProjectFileNoSymlinkAtomic(
               projectDir,
@@ -1725,84 +2963,191 @@ async function runDataCheckInternal(
             );
             writtenEnvDests.push(entry);
           }
-          await replaceOutDirAtomically(outFull, filesToPublish, () => {
-            outPublishedLocal = true;
+          outSwap = await replaceOutDirWithRollback(outFull, filesToPublish, () => {
             hooks?.onOutPublished?.();
           });
-        } catch (publishErr) {
-          if (!outPublishedLocal) {
-            for (const entry of writtenEnvDests) {
-              if (entry.previousBytes !== undefined) {
-                await writeProjectFileNoSymlinkAtomic(
-                  projectDir,
-                  entry.projectRelPath,
-                  entry.previousBytes,
-                  `check("${safeCheckId}").${entry.relPath}`,
-                ).catch(() => {});
-              } else {
-                await rm(entry.fullPath, { force: true }).catch(() => {});
-              }
-            }
+          if (stagedParams !== undefined && stagedParams.paramsText !== stagedParams.previousParamsText) {
+            await writeTextAtomic(paramsFull, stagedParams.paramsText);
+            wroteNewParams = true;
           }
-          throw publishErr;
+
+          const publishedResultPath = path.join(outFull, RESULT_FILE);
+          const resultHash = await sha256File(publishedResultPath);
+          const effectiveParams =
+            stagedParams !== undefined
+              ? stagedParams.paramsObject
+              : await readCheckParams(projectDir, safeCheckId).catch(() => undefined);
+          const explicitTargetCheck =
+            latestCheck.targetCheckId !== undefined
+              ? Object.hasOwn(latestProject.checks, latestCheck.targetCheckId)
+                ? latestProject.checks[latestCheck.targetCheckId]
+                : undefined
+              : undefined;
+          const auditTargetCheck =
+            latestCheck.targetCheckId !== undefined
+              ? explicitTargetCheck
+              : isCutoffSweepCheck(latestCheck)
+                ? findCoLinkedThresholdTarget(latestProject, safeCheckId)
+                : undefined;
+          const auditTargetParams =
+            auditTargetCheck !== undefined && auditTargetCheck.kind === "data"
+              ? await readCheckParams(projectDir, auditTargetCheck.id).catch(() => undefined)
+              : undefined;
+          const candidateMeasuredFileHashes =
+            latestCheck.targetCheckId !== undefined || auditTargetCheck !== undefined
+              ? extractVerifiedMeasuredFileHashes({
+                  ...latestCheck,
+                  lastRun: {
+                    command: wrapped.command,
+                    args: wrapped.args,
+                    pythonVersion,
+                    scriptHash,
+                    paramsHash,
+                    inputHashes,
+                    ...(hasInputFileKinds ? { inputFileKinds } : {}),
+                    resultHash,
+                    exitCode: 0,
+                    durationMs,
+                    ranAt,
+                  },
+                })
+              : undefined;
+          const targetDesignMismatches =
+            latestCheck.targetCheckId !== undefined || auditTargetCheck !== undefined
+              ? findTargetDesignMismatches(effectiveParams, auditTargetCheck, auditTargetParams, {
+                  isCutoffSweep: isCutoffSweepCheck(latestCheck),
+                  ...(stagedParams !== undefined ? { previousCheckParams: stagedParams.previousParamsObject } : {}),
+                  ...(latestCheck.builtInBreakItKind !== undefined
+                    ? { builtInBreakItKind: latestCheck.builtInBreakItKind }
+                    : {}),
+                  ...(candidateMeasuredFileHashes !== undefined
+                    ? { checkMeasuredFileHashes: candidateMeasuredFileHashes }
+                    : {}),
+                })
+              : [];
+          const targetDesignMismatchWarning =
+            targetDesignMismatches.length > 0
+              ? `Target check "${latestCheck.targetCheckId ?? auditTargetCheck?.id ?? "unknown"}" design/parameters changed (${targetDesignMismatches.join("; ")}); check remains stale until updated or replanned against the current design.`
+              : undefined;
+
+          const finalStdoutTail = trimTail(
+            [
+              stdoutTail,
+              validatedResult.droppedDetailsWarning !== undefined
+                ? `Warning: ${validatedResult.droppedDetailsWarning}`
+                : "",
+              targetDesignMismatchWarning !== undefined ? `Warning: ${targetDesignMismatchWarning}` : "",
+            ]
+              .filter((part) => part.length > 0)
+              .join("\n"),
+          );
+          const stderrTail = trimTail(execResult.stderr);
+          const device = extractResultDevice(validatedResult.payload);
+          const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
+
+          const lastRun: CheckRunRecord = {
+            command: wrapped.command,
+            args: wrapped.args,
+            pythonVersion,
+            scriptHash,
+            paramsHash,
+            inputHashes,
+            ...(hasInputFileKinds ? { inputFileKinds } : {}),
+            resultHash,
+            ...(envLockHash !== undefined ? { envLockHash } : {}),
+            ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
+            ...(resolvedLockHash !== undefined ? { resolvedLockHash } : {}),
+            ...(condaEnvHash !== undefined ? { condaEnvHash } : {}),
+            ...(device !== undefined ? { device } : {}),
+            exitCode: 0,
+            durationMs,
+            ranAt,
+            ...(finalStdoutTail.length > 0 ? { stdoutTail: finalStdoutTail } : {}),
+            ...(stderrTail.length > 0 ? { stderrTail } : {}),
+          };
+
+          // If params.json was edited directly on disk since lastRun, conservatively invalidate
+          // cached design because unknown structural keys may have changed outside paramsPatch.
+          const externalOnDiskParamsEdited =
+            latestCheck.lastRun !== undefined &&
+            (stagedParams !== undefined
+              ? stagedParams.previousParamsHash !== latestCheck.lastRun.paramsHash
+              : paramsHash !== latestCheck.lastRun.paramsHash);
+          const paramsChangedForDesign =
+            stagedParams !== undefined &&
+            (paramsHash !== stagedParams.previousParamsHash || stagedParams.changedKeys.length > 0);
+          const nextDesign = externalOnDiskParamsEdited
+            ? undefined
+            : paramsChangedForDesign
+              ? resolveUpdatedDesignAfterParamChange(latestCheck.design, stagedParams.paramsObject, stagedParams.changedKeys)
+              : latestCheck.design;
+          const {
+            design: _prevDesign,
+            sourceRemovedFiles: _clearedSourceRemovedFiles,
+            ...latestCheckWithoutDesign
+          } = latestCheck;
+          const refreshedTargetCheckRunHash =
+            latestCheck.targetCheckId !== undefined && targetDesignMismatches.length === 0
+              ? computeTargetCheckRunHash(explicitTargetCheck)
+              : undefined;
+          const nextTargetCheckRunHash =
+            targetDesignMismatches.length > 0
+              ? latestCheck.targetCheckRunHash
+              : refreshedTargetCheckRunHash ?? latestCheck.targetCheckRunHash;
+
+          updatedCheck = {
+            ...latestCheckWithoutDesign,
+            ...(nextDesign !== undefined ? { design: nextDesign } : {}),
+            ...(nextTargetCheckRunHash !== undefined ? { targetCheckRunHash: nextTargetCheckRunHash } : {}),
+            verdict: targetDesignMismatches.length > 0 ? "stale" : validatedResult.payload.verdict,
+            summary:
+              targetDesignMismatchWarning !== undefined
+                ? `${validatedResult.payload.summary} (Stale: ${targetDesignMismatchWarning})`
+                : validatedResult.payload.summary,
+            scriptPath: scriptRel,
+            paramsPath: paramsRel,
+            outDir: outRel,
+            result: validatedResult.payload,
+            dataUnit: refreshedDataUnit,
+            lastRun,
+          };
         }
-        const publishedResultPath = path.join(outFull, RESULT_FILE);
-        const resultHash = await sha256File(publishedResultPath);
-        const finalStdoutTail = trimTail(
-          [
-            stdoutTail,
-            validatedResult.droppedDetailsWarning !== undefined ? `Warning: ${validatedResult.droppedDetailsWarning}` : "",
-          ]
-            .filter((part) => part.length > 0)
-            .join("\n"),
-        );
-        const stderrTail = trimTail(execResult.stderr);
-        const device = extractResultDevice(validatedResult.payload);
-        const { resolvedLockHash, condaEnvHash } = computeEnvSnapshotHashes(envFiles);
 
-        const lastRun: CheckRunRecord = {
-          command: wrapped.command,
-          args: wrapped.args,
-          pythonVersion,
-          scriptHash,
-          paramsHash,
-          inputHashes,
-          resultHash,
-          ...(envLockHash !== undefined ? { envLockHash } : {}),
-          ...(resolvedPackages !== undefined ? { resolvedPackages } : {}),
-          ...(resolvedLockHash !== undefined ? { resolvedLockHash } : {}),
-          ...(condaEnvHash !== undefined ? { condaEnvHash } : {}),
-          ...(device !== undefined ? { device } : {}),
-          exitCode: 0,
-          durationMs,
-          ranAt,
-          ...(finalStdoutTail.length > 0 ? { stdoutTail: finalStdoutTail } : {}),
-          ...(stderrTail.length > 0 ? { stderrTail } : {}),
+        const paramsHashChanged =
+          (stagedParams !== undefined && paramsHash !== stagedParams.previousParamsHash) ||
+          (latestCheck.lastRun !== undefined && paramsHash !== latestCheck.lastRun.paramsHash);
+
+        const updatedChecks =
+          paramsHashChanged && updatedCheck.verdict !== "failed"
+            ? markDependentStressTestsStale(latestProject, safeCheckId, updatedCheck)
+            : {
+                ...latestProject.checks,
+                [safeCheckId]: updatedCheck,
+              };
+
+        updatedProject = {
+          ...latestProject,
+          checks: updatedChecks,
+          updatedAt: ranAt,
         };
 
-        updatedCheck = {
-          ...latestCheck,
-          verdict: validatedResult.payload.verdict,
-          summary: validatedResult.payload.summary,
-          scriptPath: scriptRel,
-          paramsPath: paramsRel,
-          outDir: outRel,
-          result: validatedResult.payload,
-          dataUnit: refreshedDataUnit,
-          lastRun,
-        };
+        await persistProject(projectDir, updatedProject);
+      } catch (commitErr) {
+        // Always roll back staged out/, params.json, and env snapshots whenever commit/persist fails
+        // so no mixed disk state (new params/output with old project metadata) can survive.
+        const rollbackErrors = await rollbackStagedDiskState();
+        if (rollbackErrors.length > 0) {
+          const origMsg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+          throw new Error(`${origMsg}; additionally, rollback failed: ${rollbackErrors.join("; ")}`, {
+            cause: commitErr,
+          });
+        }
+        throw commitErr;
       }
 
-      const updatedProject: DraftProject = {
-        ...latestProject,
-        checks: {
-          ...latestProject.checks,
-          [safeCheckId]: updatedCheck,
-        },
-        updatedAt: ranAt,
-      };
-
-      await writeProject(projectDir, updatedProject);
+      if (outSwap !== undefined) {
+        await outSwap.commit();
+      }
       hooks?.onCommitted?.();
       const onDiskHashes = await readOnDiskCheckHashes(projectDir, updatedProject);
       const evaluated = evaluateProject(updatedProject, onDiskHashes, ranAt);
@@ -1856,62 +3201,60 @@ export async function updateCheckParamsAndRerun(
       defaultParamsRel,
       `check("${safeCheckId}").paramsPath`,
     );
-    const previousParamsText = await readFile(paramsFull, "utf8");
-    const checkJsonPath = await resolveSafeProjectPath(
-      projectDir,
-      `${CHECKS_DIR}/${safeCheckId}/check.json`,
-      `check("${safeCheckId}").checkJson`,
-    );
+    const [previousParamsText, previousParamsHash] = await Promise.all([
+      readFile(paramsFull, "utf8"),
+      sha256File(paramsFull),
+    ]);
     const currentParams = await readCheckParams(projectDir, safeCheckId);
+    const isBuiltInNegCtrl = isBuiltInNegativeControlCheck(targetCheck);
+    const hasPatchMaxControlAbs =
+      isBuiltInNegCtrl && Object.hasOwn(paramsPatch, "max_control_abs") && paramsPatch.max_control_abs !== undefined;
+    const hasPatchMaxControlAbsEffect =
+      isBuiltInNegCtrl &&
+      Object.hasOwn(paramsPatch, "max_control_abs_effect") &&
+      paramsPatch.max_control_abs_effect !== undefined;
+    if (
+      hasPatchMaxControlAbs &&
+      hasPatchMaxControlAbsEffect &&
+      JSON.stringify(paramsPatch.max_control_abs) !== JSON.stringify(paramsPatch.max_control_abs_effect)
+    ) {
+      throw new Error(
+        'Parameters "max_control_abs_effect" and "max_control_abs" cannot specify conflicting values.',
+      );
+    }
     const mergedParams: Record<string, unknown> = {
       ...currentParams,
       ...paramsPatch,
     };
-    await writeCheckParams(projectDir, safeCheckId, mergedParams);
-    const newParamsHash = await sha256File(paramsFull);
-
-    let outPublished = false;
-    let committed = false;
-    let runResult: RunDataCheckResult;
-    try {
-      runResult = await runDataCheckInternal(projectDir, safeCheckId, options, {
-        onOutPublished: () => {
-          outPublished = true;
-        },
-        onCommitted: () => {
-          committed = true;
-        },
-        skipDraftRegeneration: true,
-      });
-    } catch (err) {
-      // Restore original params.json atomically ONLY if neither out/ nor checks/<id>/check.json
-      // already durably reflects the new run on disk (without resurrecting a deleted folder).
-      let newCheckDurableOnDisk = committed || outPublished;
-      if (!newCheckDurableOnDisk) {
-        try {
-          const diskCheckRaw = await readFile(checkJsonPath, "utf8");
-          const diskCheck = JSON.parse(diskCheckRaw) as { lastRun?: { paramsHash?: unknown } };
-          if (diskCheck.lastRun?.paramsHash === newParamsHash) {
-            newCheckDurableOnDisk = true;
-          }
-        } catch {
-          // check.json missing or unreadable; proceed with safe rollback check.
-        }
-      }
-      if (!newCheckDurableOnDisk) {
-        const paramsParentExists = await stat(path.dirname(paramsFull)).then(
-          (s) => s.isDirectory(),
-          () => false,
-        );
-        if (paramsParentExists) {
-          await writeTextAtomic(paramsFull, previousParamsText).catch(() => {});
-        }
-      }
-      throw err;
+    if (hasPatchMaxControlAbs || hasPatchMaxControlAbsEffect) {
+      const canonicalMaxControlAbs = hasPatchMaxControlAbsEffect
+        ? paramsPatch.max_control_abs_effect
+        : paramsPatch.max_control_abs;
+      mergedParams.max_control_abs_effect = canonicalMaxControlAbs;
+      delete mergedParams.max_control_abs;
     }
+    const allParamKeys = Array.from(new Set([...Object.keys(currentParams), ...Object.keys(mergedParams)]));
+    const changedKeys = allParamKeys.filter(
+      (key) => JSON.stringify(currentParams[key]) !== JSON.stringify(mergedParams[key]),
+    );
+    const newParamsText =
+      Object.keys(paramsPatch).length === 0 ? previousParamsText : `${JSON.stringify(mergedParams, null, 2)}\n`;
 
-    // Regenerate derived DRAFT.md OUTSIDE the rollback try/catch as best-effort so a failed
-    // DRAFT.md write can never restore old parameters after check.json/project.json committed.
+    const runResult = await runDataCheckInternal(projectDir, safeCheckId, options, {
+      skipDraftRegeneration: true,
+      preservePreviousOnFailure: true,
+      stagedParams: {
+        paramsObject: mergedParams,
+        paramsText: newParamsText,
+        previousParamsObject: currentParams,
+        previousParamsText,
+        previousParamsHash,
+        changedKeys,
+      },
+    });
+
+    // Regenerate derived DRAFT.md OUTSIDE the commit/rollback path as best-effort so a failed
+    // DRAFT.md write can never roll back committed parameters or results.
     await withProjectLock(projectDir, () => regenerateDraftMarkdownBestEffort(projectDir, runResult.evaluated));
 
     const { check, evaluated: after } = runResult;

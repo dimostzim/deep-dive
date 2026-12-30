@@ -6,10 +6,12 @@ import { test } from "node:test";
 import { evaluateCheckFreshness, evaluateProject } from "../../src/v2/evaluator.ts";
 import {
   createProjectFolder,
+  extractCsvDataUnit,
   normalizeCheckResultPayload,
   readOnDiskCheckHashes,
   readProject,
   sha256Text,
+  validateCheck,
   validateProject,
   writeCheckFiles,
   writeProject,
@@ -43,7 +45,12 @@ function makeDataCheck(id: string, overrides: Partial<Check> = {}): Check {
   const verdict = overrides.verdict ?? "supports";
   const resultVerdict = verdict === "stale" ? "supports" : verdict;
   const inputHash = sha256Text(`input-${id}`);
-  const effectiveDataUnit = overrides.dataUnit ?? makeDataUnit({ inputHashes: [inputHash] });
+  const effectiveDataUnit =
+    overrides.dataUnit ??
+    makeDataUnit({
+      inputHashes: [inputHash],
+      rowFingerprintCounts: { [sha256Text(`row-${id}`)]: 1 },
+    });
   const defaultInputHashes: Record<string, string> = {};
   effectiveDataUnit.inputHashes.forEach((h, idx) => {
     defaultInputHashes[idx === 0 ? `${id}.csv` : `${id}-${idx}.csv`] = h;
@@ -281,6 +288,106 @@ test("T1 schema persistence and validation: design, causal fields, guidance, env
   await writeProject(dir, project);
   const reloaded = await readProject(dir);
   assert.deepEqual(reloaded, project);
+
+  // T1 v1.4 schema persistence, validation, exit-0 failed rejection on writes (legacy read allowed), and tabular header/semicolon sniffing.
+  const dirV14 = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-v14-schema-"));
+  t.after(() => rm(dirV14, { recursive: true, force: true }));
+
+  const chkV14 = makeDataCheck("chk-v14", {
+    declaredInputs: ["study.csv"],
+    evidenceSourceKind: "measured",
+    targetCheckId: "chk-tg",
+    targetCheckRunHash: "s:p:r",
+    supersedesCheckId: "chk-old",
+    supersedesMeta: { claimId: "clm-v14", role: "primary", kind: "data" },
+    sourceRemovedFiles: ["removed.csv"],
+    design: {
+      input_csv: "study.csv",
+      value_column: "y",
+      comparison: { kind: "threshold", threshold_column: "x", cutoff: 5, cutoff_param: "depth_cutoff" },
+      estimand: "mean-difference",
+      claimAssertion: "effect",
+      visit_column: "visit_id",
+      block_column: "block_id",
+      low_operator: "le",
+    },
+    lastRun: {
+      ...makeDataCheck("chk-v14").lastRun!,
+      inputHashes: { "study.csv": sha256Text("study-bytes") },
+      inputFileKinds: { "study.csv": "tabular" },
+    },
+    dataUnit: makeDataUnit({
+      inputHashes: [sha256Text("study-bytes")],
+      rowFingerprintCounts: { [sha256Text("study-row-1")]: 1 },
+    }),
+  });
+
+  const v14Project = await createProjectFolder(dirV14, {
+    id: "v14-roundtrip",
+    title: "v1.4 Roundtrip",
+    question: "Does v1.4 schema persist cleanly?",
+    questions: [
+      {
+        id: "q-1",
+        text: "Does v1.4 schema persist cleanly?",
+        answerSummary: "Initial answer.",
+        answerStaleReason: "dismissed",
+        createdAt: "2026-12-28T00:00:00Z",
+        updatedAt: "2026-12-28T00:00:00Z",
+      },
+    ],
+    sourceSamplingRecords: {
+      "study.csv": {
+        sourceFile: "study.csv",
+        sourceHash: sha256Text("study-bytes"),
+        sampledPopulation: "Clinic A participants",
+        sampleIdSystem: "participant_id",
+        cohortId: "clinic-a",
+        confirmedBy: "scientist",
+        confirmedAt: "2026-12-28T00:00:00Z",
+      },
+    },
+    claims: [
+      makeClaim("clm-v14", {
+        text: "Edited finding.",
+        evidence: [{ checkId: "chk-v14", role: "primary" }],
+        textEditedAfterEvidenceAt: "2026-12-28T01:00:00Z",
+        wordingConfirmedBasis: "w1:abcdef123456",
+      }),
+    ],
+    checks: { "chk-v14": chkV14 },
+  });
+  const reloadedV14 = await readProject(dirV14);
+  assert.deepEqual(reloadedV14, v14Project);
+
+  // Reject exit-0 verdict:"failed" on new writes while still loading legacy check.json cleanly!
+  const exitZeroFailedCheck = makeDataCheck("chk-exit0-fail", {
+    verdict: "failed",
+    result: { verdict: "failed", summary: "Exited 0 with failed", metrics: {} },
+    lastRun: { ...makeDataCheck("chk-exit0-fail").lastRun!, exitCode: 0 },
+  });
+  assert.throws(() => validateCheck(exitZeroFailedCheck), /exitCode 0 cannot record verdict "failed"/);
+  await assert.rejects(() => writeCheckFiles(dirV14, exitZeroFailedCheck), /exitCode 0 cannot record verdict "failed"/);
+
+  // Write a legacy on-disk exit-0 failed check directly and verify readProject loads it without corrupting it,
+  // and unrelated project saves still succeed.
+  await mkdir(path.join(dirV14, "checks/chk-exit0-fail"), { recursive: true });
+  await writeFile(
+    path.join(dirV14, "checks/chk-exit0-fail/check.json"),
+    `${JSON.stringify(exitZeroFailedCheck, null, 2)}\n`,
+    "utf8",
+  );
+  const loadedWithLegacy = await readProject(dirV14);
+  assert.equal(loadedWithLegacy.checks["chk-exit0-fail"]?.verdict, "failed");
+  assert.equal(loadedWithLegacy.checks["chk-exit0-fail"]?.lastRun?.exitCode, 0);
+  await writeProject(dirV14, { ...loadedWithLegacy, title: "v1.4 Roundtrip Updated" });
+
+  // extractCsvDataUnit sniffs semicolon delimiter and normalizes leading blank & duplicate headers.
+  const semiCsvPath = path.join(dirV14, "sources", "euro.csv");
+  await writeFile(semiCsvPath, ";id;val;val\n0;S1;1.5;2.5\n1;S2;3.5;4.5\n", "utf8");
+  const semiUnit = await extractCsvDataUnit(semiCsvPath, { unitColumn: "id", unitKind: "global" });
+  assert.deepEqual(semiUnit.unitIds, ["S1", "S2"]);
+  assert.equal(Object.values(semiUnit.rowFingerprintCounts).reduce((a, b) => a + b, 0), 2);
 
   // Claim with needsData and no supporting checks evaluates to untested.
   const evaluated = evaluateProject(reloaded);
@@ -725,10 +832,17 @@ test("T1 Full-Auto trust boundary: isFullAutoAcceptable, acceptChangeForFullAuto
   assert.equal(autoClaim.explainsClaimId, "clm-confirmed");
   assert.equal(proj.trackedChanges.find((c) => c.id === "chg-fa-add")?.resolvedBy, "full-auto");
 
-  // 2. Full-Auto allows reword-claim on active unreviewed claim, NEVER on scientist-confirmed claim.
+  // 2. Full-Auto blocks substantive reword-claim on evidence-backed claims (even unreviewed)
+  //    and NEVER allows reword-claim on scientist-confirmed claims; only non-substantive whitespace
+  //    normalizations are auto-acceptable on unreviewed evidence-backed claims.
   proj = proposeChange(
     proj,
-    { id: "chg-fa-reword-ok", kind: "reword-claim", claimId: "clm-auto", proposedText: "Sharper auto claim.", reason: "clarify" },
+    { id: "chg-fa-reword-substantive", kind: "reword-claim", claimId: "clm-auto", proposedText: "Sharper auto claim.", reason: "clarify" },
+    "agent",
+  );
+  proj = proposeChange(
+    proj,
+    { id: "chg-fa-reword-ok", kind: "reword-claim", claimId: "clm-auto", proposedText: "  Auto-added rival explanation.  ", reason: "trim whitespace" },
     "agent",
   );
   proj = proposeChange(
@@ -743,12 +857,13 @@ test("T1 Full-Auto trust boundary: isFullAutoAcceptable, acceptChangeForFullAuto
     "agent",
   );
   evaluated = evaluateProject(proj);
+  assert.equal(isFullAutoAcceptable(proj.trackedChanges.find((c) => c.id === "chg-fa-reword-substantive")!, evaluated), false);
   assert.equal(isFullAutoAcceptable(proj.trackedChanges.find((c) => c.id === "chg-fa-reword-ok")!, evaluated), true);
   assert.equal(isFullAutoAcceptable(proj.trackedChanges.find((c) => c.id === "chg-fa-reword-confirmed")!, evaluated), false);
   assert.throws(() => acceptChangeForFullAuto(proj, "chg-fa-reword-confirmed", evaluated), /Full-Auto policy forbids/);
 
   proj = acceptChangeForFullAuto(proj, "chg-fa-reword-ok", evaluated, "2026-12-18T05:05:00Z");
-  assert.equal(proj.claims.find((c) => c.id === "clm-auto")?.text, "Sharper auto claim.");
+  assert.equal(proj.claims.find((c) => c.id === "clm-auto")?.text.trim(), "Auto-added rival explanation.");
   assert.equal(proj.claims.find((c) => c.id === "clm-auto")?.reviewState, "unreviewed");
 
   // 3. Full-Auto NEVER allows remove-evidence or reclassify-evidence, even on unreviewed claims!

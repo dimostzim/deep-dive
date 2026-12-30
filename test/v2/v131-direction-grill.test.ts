@@ -852,7 +852,6 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [program],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -906,7 +905,32 @@ test("G1 HTTP routes: default direction grill, NO undo snapshot, apply/skip/othe
     assert.equal(afterTypedGrill.undoAvailable, false, "Direction grill must NOT create an Undo snapshot");
     assert.equal(await getLatestUndoableSnapshot(path.join(boardsFolder, typedId)), undefined);
 
-    // Resolve with action="apply" + optionId + otherText + allowWebSearch=true -> keeps typed question, adds guidance chips, runs intake!
+    // Fix #2: POST /direction/resolve with allowWebSearch: true while persisted Web is off MUST return 403
+    // and leave persisted allowWebSearch === false and directionBrief awaiting-user.
+    const blockedWebResolve = await api<{ error: string }>(
+      `/api/v2/projects/${typedId}/direction/resolve`,
+      "POST",
+      {
+        action: "apply",
+        answers: {
+          "q-scope": { optionId: "opt-batch" },
+          "q-custom": { otherText: "Focus on SiteA vs SiteB replication" },
+        },
+        allowWebSearch: true,
+      },
+    );
+    assert.equal(blockedWebResolve.status, 403, "POST /direction/resolve must reject allowWebSearch: true with 403 when Web is off");
+    assert.equal((await readSearchState(path.join(boardsFolder, typedId))).allowWebSearch, false);
+
+    // Enable Web explicitly via PATCH /search-settings, then resolve with action="apply" + optionId + otherText + allowWebSearch=true.
+    const enableWeb = await api<V2ProjectStateResponse>(
+      `/api/v2/projects/${typedId}/search-settings`,
+      "PATCH",
+      { allowWebSearch: true },
+    );
+    assert.equal(enableWeb.status, 200);
+    assert.equal(enableWeb.body.allowWebSearch, true);
+
     const applied = await api<V2ProjectStateResponse>(
       `/api/v2/projects/${typedId}/direction/resolve`,
       "POST",
@@ -1448,7 +1472,6 @@ test("G-Fix regressions: auto-skip brief on POST /claims and POST /ask, blank-qu
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [program],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -1643,6 +1666,52 @@ test("G-Fix regressions: auto-skip brief on POST /claims and POST /ask, blank-qu
     );
     assert.equal(skipAlreadyApplied.status, 409);
     assert.match(skipAlreadyApplied.body.error, /already been resolved/);
+
+    // Fix #2 regression: POST /direction/resolve with allowWebSearch: false while persisted Web is ON
+    // must NOT mutate persisted search-state (stays true) and must suppress auto-recommendations.
+    const keepWebProj = await api<V2ProjectStateResponse>("/api/v2/projects", "POST", {
+      title: "Preserve Web Setting Study",
+      question: "Does treatment raise value?",
+      sourcePaths: [csvPath],
+    });
+    assert.equal(keepWebProj.status, 201);
+    const keepWebId = keepWebProj.body.evaluated.project.id;
+    await waitForIdleProject(server, keepWebId);
+
+    // Turning allowWebSearch: true on skip while Web is off -> 403.
+    const skipWebOff = await api<{ error: string }>(
+      `/api/v2/projects/${keepWebId}/direction/resolve`,
+      "POST",
+      { action: "skip", allowWebSearch: true },
+    );
+    assert.equal(skipWebOff.status, 403);
+    assert.equal((await readSearchState(path.join(boardsFolder, keepWebId))).allowWebSearch, false);
+
+    // Enable Web via PATCH /search-settings, then resolve with allowWebSearch: false.
+    const enableRes = await api<V2ProjectStateResponse>(
+      `/api/v2/projects/${keepWebId}/search-settings`,
+      "PATCH",
+      { allowWebSearch: true },
+    );
+    assert.equal(enableRes.status, 200);
+    const resolveSuppressRes = await api<V2ProjectStateResponse>(
+      `/api/v2/projects/${keepWebId}/direction/resolve`,
+      "POST",
+      { action: "apply", answers: { "q-scope": { optionId: "opt-site" } }, allowWebSearch: false },
+    );
+    assert.equal(resolveSuppressRes.status, 202);
+    assert.equal(
+      (await readSearchState(path.join(boardsFolder, keepWebId))).allowWebSearch,
+      true,
+      "POST /direction/resolve with allowWebSearch: false must NOT mutate persisted search-state",
+    );
+    const afterSuppressIntake = await waitForIdleProject(server, keepWebId);
+    assert.equal(afterSuppressIntake.allowWebSearch, true);
+    assert.equal(
+      (await readSearchState(path.join(boardsFolder, keepWebId))).recommendedSources.length,
+      0,
+      "POST /direction/resolve with allowWebSearch: false must suppress auto-recommend",
+    );
   } finally {
     releaseFallbackIntake?.();
     if (server) await server.close();

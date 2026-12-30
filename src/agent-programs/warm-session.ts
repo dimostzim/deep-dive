@@ -783,6 +783,8 @@ export interface StartHotSpareRunOptions {
   name: string;
   boardFolder: string;
   sessionKey: string;
+  /** When true, skip hot-spare adoption and post-run pre-warming (for disposable one-shot workspaces). */
+  disableHotSpare?: boolean;
   /**
    * Re-validates all board safety invariants and rebuilds provider settings/args immediately before spawning.
    * Throws when safety preconditions fail (for deferred replacement spawns, this rejects `run.done` without
@@ -796,10 +798,19 @@ export interface StartHotSpareRunOptions {
  * Claims a matching idle hot spare for `boardFolder` (or tears down any mismatched/dead spare, re-validates safety
  * invariants & settings after teardown, and spawns a fresh process), runs ONE turn on it, kills its entire OS
  * session + process group when the turn ends, and pre-warms the next hot spare in the background after a clean finish
- * (unless invalidated by choice change, board leave, Stop, or close).
+ * (unless invalidated by choice change, board leave, Stop, or close, or disabled via `disableHotSpare`).
  */
 export function startHotSpareRun(options: StartHotSpareRunOptions): AgentRun {
-  const { pool, name, boardFolder, sessionKey, createSession, buildTurnOptions } = options;
+  const { pool, name, boardFolder, sessionKey, disableHotSpare = false, createSession, buildTurnOptions } = options;
+  if (disableHotSpare) {
+    const session = createSession({ isSpare: false });
+    pool.addActive(boardFolder, session);
+    const turnOptions = buildTurnOptions(
+      () => {},
+      () => pool.removeActive(boardFolder, session),
+    );
+    return session.runOnce({ ...turnOptions, trackClose: pool.trackClose });
+  }
   const poolGenAtStart = pool.poolGeneration;
   // Read (do not bump) boardGeneration so concurrent runs on the same board do not cancel each other's spare teardown;
   // closeBoardSession / closeAll still bump boardGeneration and cancel any pending replacement spawn.

@@ -218,7 +218,6 @@ async function startTestServer(program: AgentProgram): Promise<{
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder: path.resolve("dist/renderer"),
     agentPrograms: [program],
-    cardCheckIntervalMs: 5000,
     openSourcePage: async () => {},
     openExternalLink: async () => {},
     openSignInLink: async () => {},
@@ -824,6 +823,14 @@ test("v1.4.0 regressions: measured context data checks evaluate as observed (not
       {
         id: "clm-audit",
         text: "Normalization increased matching from 53.8% to 90.9%.",
+        evidence: [{ checkId: "chk-primary", role: "primary" }],
+        authoredBy: { actor: "agent" },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "clm-ctx-only",
+        text: "Auxiliary context-only data check does not establish primary support.",
         evidence: [{ checkId: "chk-ctx-only", role: "context" }],
         authoredBy: { actor: "agent" },
         createdAt: now,
@@ -855,6 +862,7 @@ test("v1.4.0 regressions: measured context data checks evaluate as observed (not
   };
   const ev = evaluateProject(proj);
   assert.equal(ev.claims.find((c) => c.claim.id === "clm-audit")?.primaryStatus, "observed");
+  assert.equal(ev.claims.find((c) => c.claim.id === "clm-ctx-only")?.primaryStatus, "untested");
   assert.equal(ev.claims.find((c) => c.claim.id === "clm-no-inflate")?.predicates.K, 1);
   assert.equal(ev.claims.find((c) => c.claim.id === "clm-inc")?.hasInconclusiveData, true);
 
@@ -935,6 +943,14 @@ test("v1.4.0 regressions: measured context data checks evaluate as observed (not
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as V2ProjectStateResponse;
     const projectId = created.evaluated.project.id;
+
+    // Enable project web search before running recommend-only search (Web off returns 403).
+    const enableWebRecRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search-settings`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ allowWebSearch: true }),
+    });
+    assert.equal(enableWebRecRes.status, 200);
 
     // Recommend-only search persists recommendation without downloading any file into sources/fetched/.
     const recSearchRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search`, {
@@ -1321,7 +1337,7 @@ test("v1.4.0 POST /ask Composer Web toggle: web-search prompts route to isolated
         allowWebSearch: true,
       }),
     });
-    assert.equal(webOffBlockedRes.status, 409, "POST /ask with allowWebSearch: true must reject when persisted project web search is off");
+    assert.equal(webOffBlockedRes.status, 403, "POST /ask with allowWebSearch: true must reject with 403 when persisted project web search is off");
 
     const enableWebRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search-settings`, {
       method: "PATCH",
@@ -2730,6 +2746,13 @@ test("Audit Bug #4 & #6: accurate directFetchable heuristics, recommendations/:i
       }),
     });
     const projectId = ((await createRes.json()) as V2ProjectStateResponse).evaluated.project.id;
+
+    const enableWebRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search-settings`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ allowWebSearch: true }),
+    });
+    assert.equal(enableWebRes.status, 200);
 
     const searchRes = await fetch(`${env.baseUrl}/api/v2/projects/${projectId}/search`, {
       method: "POST",
@@ -4191,7 +4214,7 @@ test("Round 4 regressions (#3a, #5, #8, #9): punctuated paths, unnamed CSV index
     const cohortInfo = inspected.find((s) => s.name === "cohort.csv");
     assert.deepEqual(
       cohortInfo?.columns,
-      ["Smith_MRN123", "arm"],
+      ["__unnamed_0", "Smith_MRN123", "arm"],
       "Unnamed leading CSV index column must NOT drop named columns from inspectSourcesQuick",
     );
     const scrubbedUnnamedQ = scrubQuestionForWebSearch("Does Smith_MRN123 predict arm response?", inspected);
@@ -5946,10 +5969,10 @@ test("v1.4.3 Council R1 (Astra #2/#3/#4/#5, Fable #2/#3/#4, Opus H2/H3): corrupt
     const sourcesDir = path.join(projectDir, "sources");
     const csvA = path.join(sourcesDir, "a.csv");
     const csvBlankId = path.join(sourcesDir, "b-blank-id.csv");
-    const csvPandasBlankHeader = path.join(sourcesDir, "c-pandas-idx.csv");
+    const csvMalformedSecondary = path.join(sourcesDir, "c-malformed.csv");
     await writeFile(csvA, "sample_id,group,val\nS1,treated,20\nS2,control,10\n", "utf8");
     await writeFile(csvBlankId, "sample_id,group,val\n,treated,22\nS9,control,11\n", "utf8");
-    await writeFile(csvPandasBlankHeader, ",group,val\n0,treated,21\n1,control,9\n", "utf8");
+    await writeFile(csvMalformedSecondary, 'group,val\n"unterminated,21\n', "utf8");
 
     // 1. Astra #3 / Fable #3 / Opus H3: incomplete sample IDs in one table MUST clear unitIds for the whole check
     // while retaining rowFingerprintCounts so overlapping datasets cannot be falsely marked disjoint!
@@ -5973,12 +5996,12 @@ test("v1.4.3 Council R1 (Astra #2/#3/#4/#5, Fable #2/#3/#4, Opus H2/H3): corrupt
       "Row fingerprints must still be retained when unitIds are cleared",
     );
 
-    // 2. Opus H2 / Fable #4: pandas blank index header in secondary CSV must NOT throw;
+    // 2. Opus H2 / Fable #4: unparseable secondary CSV must NOT throw;
     // preserves both inputHashes, marks rowFingerprintsTruncated: true, and clears unitIds.
     const malformedSecondaryUnit = await extractMultiFileTabularDataUnit(
       [
         { relPath: "a.csv", absPath: csvA, isTabular: true },
-        { relPath: "c-pandas-idx.csv", absPath: csvPandasBlankHeader, isTabular: true },
+        { relPath: "c-malformed.csv", absPath: csvMalformedSecondary, isTabular: true },
       ],
       {
         unitColumn: "sample_id",
@@ -6795,6 +6818,983 @@ test("v1.4.4 Council R4 (Astra H1 & H2): fetched-source temp copy sits under ins
     // Crucial Astra H2 invariant: NEITHER pre-existing directory NOR symlink target was deleted or overwritten!
     assert.equal(await readFile(sentinelDirFile, "utf8"), "DO_NOT_DELETE_DIR_SENTINEL");
     assert.equal(await readFile(protectedTargetFile, "utf8"), "DO_NOT_DELETE_SYMLINK_TARGET");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T4: runAnswerRefreshSynthesis skips raw sources/, clears answerStaleReason only on matching questionId & current answerBasis, and keeps prior Answer with synthesis-failed on failure", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-t4-refresh-answer-"));
+  try {
+    const projectDir = path.join(root, "proj-refresh");
+    const cacheDir = path.join(root, "cache");
+    const now = "2026-12-20T00:00:00Z";
+    await createProjectFolder(projectDir, {
+      id: "proj-refresh",
+      title: "Refresh Answer Synthesis",
+      question: "Does treatment raise assay values?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const baseProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProj,
+      answerSummary: "Prior Q1 answer.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Does treatment raise assay values?",
+          answerSummary: "Prior Q1 answer.",
+          answerStaleReason: "edited",
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "q-2",
+          text: "Second question?",
+          answerSummary: "Prior Q2 answer.",
+          answerStaleReason: "edited",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. Success path: verify raw sources/ is NOT copied into synthesis workspace, and ONLY q-1's answerStaleReason clears!
+    let sawSourcesDirInSynthWorkspace = false;
+    let sawDraftMdInSynthWorkspace = false;
+    let mode: "ok" | "concurrent-edit" | "fail" = "ok";
+
+    const { program } = makeScriptedAgentProgram("FakeSynth", async (request, stagingDir) => {
+      try {
+        const entries = await readdir(path.join(request.boardFolder, "sources"));
+        sawSourcesDirInSynthWorkspace = entries.length > 0;
+      } catch {
+        sawSourcesDirInSynthWorkspace = false;
+      }
+      try {
+        await readFile(path.join(request.boardFolder, "DRAFT.md"), "utf8");
+        sawDraftMdInSynthWorkspace = true;
+      } catch {
+        sawDraftMdInSynthWorkspace = false;
+      }
+
+      if (mode === "fail") {
+        throw new Error("Simulated synthesis provider error");
+      }
+      if (mode === "concurrent-edit") {
+        // Simulate a concurrent verified finding arriving on q-1 while synthesis was running!
+        const cur = await readProject(projectDir);
+        const concCheck: Check = {
+          id: "chk-concurrent",
+          kind: "data",
+          title: "Concurrent check",
+          role: "primary",
+          verdict: "supports",
+          summary: "Measured.",
+          declaredInputs: ["assay.csv"],
+          dataUnit: { unitIds: ["S1"], inputHashes: ["h1"], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+          lastRun: {
+            ranAt: "2026-12-20T01:00:00Z",
+            command: "python3",
+            args: [],
+            exitCode: 0,
+            durationMs: 10,
+            pythonVersion: "3.12",
+            scriptHash: "s",
+            paramsHash: "p",
+            inputHashes: { "assay.csv": "h1" },
+            resultHash: "r",
+          },
+          result: { verdict: "supports", summary: "Measured.", metrics: {} },
+          authoredBy: { actor: "scientist" },
+          createdAt: "2026-12-20T01:00:00Z",
+        };
+        await writeProject(projectDir, {
+          ...cur,
+          checks: { ...cur.checks, "chk-concurrent": concCheck },
+          claims: [
+            ...cur.claims,
+            {
+              id: "clm-concurrent",
+              text: "Concurrent finding added mid-synthesis.",
+              questionIds: ["q-1"],
+              evidence: [{ checkId: "chk-concurrent", role: "primary" }],
+              authoredBy: { actor: "scientist" },
+              createdAt: "2026-12-20T01:00:00Z",
+              updatedAt: "2026-12-20T01:00:00Z",
+            },
+          ],
+        });
+      }
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          answerSummary: "Freshly synthesized Q1 answer.",
+          checks: [],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch"),
+    });
+
+    const okRes = await runner.runAnswerRefreshSynthesis("proj-refresh", projectDir, { questionId: "q-1" });
+    assert.equal(okRes.answerSummary, "Freshly synthesized Q1 answer.");
+    assert.equal(okRes.clearedStaleReason, true);
+    assert.equal(sawSourcesDirInSynthWorkspace, false, "Synthesis workspace must skip copying raw sources/");
+    assert.equal(sawDraftMdInSynthWorkspace, true, "Synthesis workspace must include DRAFT.md");
+
+    const afterOk = await readProject(projectDir);
+    const q1Ok = afterOk.questions?.find((q) => q.id === "q-1");
+    const q2Ok = afterOk.questions?.find((q) => q.id === "q-2");
+    assert.equal(q1Ok?.answerSummary, "Freshly synthesized Q1 answer.");
+    assert.equal(q1Ok?.answerStaleReason, undefined);
+    assert.equal(q2Ok?.answerStaleReason, "edited", "Unrelated question stale reason must remain untouched");
+
+    // 2. Failure path: preserves prior Answer and marks answerStaleReason: "synthesis-failed".
+    mode = "fail";
+    const failRes = await runner.runAnswerRefreshSynthesis("proj-refresh", projectDir, { questionId: "q-1" });
+    assert.equal(failRes.answerSummary, undefined);
+    assert.equal(failRes.clearedStaleReason, false);
+    assert.match(failRes.synthesisError ?? "", /Simulated synthesis provider error/);
+    const afterFail = await readProject(projectDir);
+    assert.equal(
+      afterFail.questions?.find((q) => q.id === "q-1")?.answerSummary,
+      "Freshly synthesized Q1 answer.",
+      "Prior Answer must be preserved when synthesis fails",
+    );
+    assert.equal(afterFail.questions?.find((q) => q.id === "q-1")?.answerStaleReason, "synthesis-failed");
+
+    // 3. Concurrent change path: answerBasis changed mid-synthesis -> answerStaleReason is NOT cleared!
+    mode = "concurrent-edit";
+    await runner.runAnswerRefreshSynthesis("proj-refresh", projectDir, { questionId: "q-1" });
+    const afterConcurrent = await readProject(projectDir);
+    assert.equal(
+      afterConcurrent.questions?.find((q) => q.id === "q-1")?.answerStaleReason,
+      "synthesis-failed",
+      "Stale reason must NOT be cleared when project changed concurrently during synthesis",
+    );
+
+    await runner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T4: wave synthesis never silently overwrites target.text or substitutes worker summary on failure, and target mode preserves declared roles & rival claims", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-t4-target-roles-"));
+  try {
+    const projectDir = path.join(root, "proj-target-roles");
+    const cacheDir = path.join(root, "cache");
+    const now = "2026-12-20T00:00:00Z";
+    await createProjectFolder(projectDir, {
+      id: "proj-target-roles",
+      title: "Target Mode Roles & Safe Rewording",
+      question: "Does Compound X raise assay values?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const baseProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProj,
+      answerSummary: "Existing curated Q1 Answer.",
+      questions: [
+        {
+          id: "q-1",
+          text: "Does Compound X raise assay values?",
+          answerSummary: "Existing curated Q1 Answer.",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      claims: [
+        {
+          id: "clm-target",
+          text: "Compound X increases assay values.",
+          questionIds: ["q-1"],
+          evidence: [],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent", agentProgram: "FakeRoles", model: "fake-1" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Part A: Direct-proposal fallback in startOrchestratedAskRun targeting clm-target:
+    //   - Preserves declared role "replication" on chk-rep (never coerced to "primary")
+    //   - Preserves rival add-claim explaining clm-target with its own check chk-rival (never discards rival while attaching chk-rival to clm-target)
+    const { program: directProg } = makeScriptedAgentProgram("FakeRoles", async (_req, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      await writeFile(path.join(stagingDir, "scripts", "chk-rep.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(path.join(stagingDir, "scripts", "chk-rival-site.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(path.join(stagingDir, "scripts", "chk-rival-batch.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(path.join(stagingDir, "scripts", "chk-dropped-rival.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-rep",
+              kind: "data",
+              title: "Replication check on assay.csv",
+              role: "replication",
+              targetClaimIds: ["clm-target"],
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-rep.py",
+              params: { input_csv: "assay.csv" },
+            },
+            {
+              id: "chk-rival-site",
+              kind: "data",
+              title: "Site mechanism signature check",
+              role: "primary",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-rival-site.py",
+              params: { input_csv: "assay.csv", col: "site" },
+            },
+            {
+              id: "chk-rival-batch",
+              kind: "data",
+              title: "Batch mechanism signature check",
+              role: "primary",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-rival-batch.py",
+              params: { input_csv: "assay.csv", col: "batch" },
+            },
+            {
+              id: "chk-dropped-rival",
+              kind: "data",
+              title: "Check belonging to dropped unrelated rival",
+              role: "primary",
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-dropped-rival.py",
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [
+            {
+              kind: "add-claim",
+              claimId: "clm-rival-site",
+              proposedText: "Site confounding explains the apparent assay shift.",
+              proposedExplainsClaimId: "clm-target",
+              proposedCompetingGroupId: "grp-rivals",
+              proposedMechanismColumn: "site",
+              proposedEvidence: [{ checkId: "chk-rival-site", role: "primary", predicts: { metric: "mean_diff", low: 1.0 } }],
+              reason: "Alternative site explanation for target claim",
+            },
+            {
+              kind: "add-claim",
+              claimId: "clm-rival-batch",
+              proposedText: "Batch confounding explains the apparent assay shift.",
+              proposedExplainsClaimId: "clm-target",
+              proposedCompetingGroupId: "grp-rivals",
+              proposedMechanismColumn: "batch",
+              proposedEvidence: [{ checkId: "chk-rival-batch", role: "primary", predicts: { metric: "mean_diff", low: 1.0 } }],
+              reason: "Alternative batch explanation for target claim",
+            },
+            {
+              kind: "add-claim",
+              claimId: "clm-dropped-rival",
+              proposedText: "Unrelated rival claim not explaining clm-target.",
+              proposedCompetingGroupId: "grp-unrelated",
+              proposedEvidence: [{ checkId: "chk-dropped-rival", role: "primary" }],
+              reason: "Should be dropped without attaching chk-dropped-rival to clm-target",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    });
+
+    const runnerA = new V2AgentRunner({
+      agentPrograms: [directProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch-a"),
+    });
+    const askLaunched = await runnerA.startOrchestratedAskRun(
+      "proj-target-roles",
+      projectDir,
+      "Test replication and rival mechanism for clm-target",
+      { claimId: "clm-target", questionId: "q-1" },
+    );
+    const askOut = await askLaunched.done;
+    assert.equal(askOut.error, undefined);
+    const afterDirect = await readProject(projectDir);
+    const targetAfterDirect = afterDirect.claims.find((c) => c.id === "clm-target")!;
+    assert.ok(
+      targetAfterDirect.evidence.some((e) => e.checkId === "chk-rep" && e.role === "replication"),
+      `Declared replication role must be preserved on clm-target; got ${JSON.stringify(targetAfterDirect.evidence)}`,
+    );
+    assert.equal(
+      targetAfterDirect.evidence.some((e) => e.checkId === "chk-rival-site" || e.checkId === "chk-rival-batch"),
+      false,
+      "Kept rival claims' checks must NOT be silently attached to clm-target",
+    );
+    assert.equal(
+      targetAfterDirect.evidence.some((e) => e.checkId === "chk-dropped-rival"),
+      false,
+      "Dropped rival claim's check must NOT be silently attached to clm-target",
+    );
+    assert.ok(
+      afterDirect.trackedChanges.some((c) => c.kind === "add-claim" && c.claimId === "clm-rival-site") &&
+        afterDirect.trackedChanges.some((c) => c.kind === "add-claim" && c.claimId === "clm-rival-batch"),
+      `Rival explanations explaining clm-target must be preserved as pending add-claims; rejected=${JSON.stringify(askOut.ingestion?.rejectedItems)} changes=${JSON.stringify(afterDirect.trackedChanges)}`,
+    );
+    await runnerA.close();
+
+    // Part B: Parallel wave where synthesis proposes refinedTargetClaimText (must NEVER silently overwrite
+    // even on unreviewed agent claim) AND returns empty answerSummary (must NOT substitute worker summary;
+    // must preserve prior Answer with answerStaleReason: "synthesis-failed").
+    let callNum = 0;
+    const { program: waveProg } = makeScriptedAgentProgram("FakeWave", async (req, stagingDir) => {
+      callNum += 1;
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (callNum === 1) {
+        // Planner returns 2 workstreams
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "ws-1", title: "Primary check", goal: "Check treated vs vehicle", kind: "data", role: "primary" },
+              { id: "ws-2", title: "Control check", goal: "Check control arm", kind: "data", role: "control" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("refinedTargetClaimText")) {
+        // Synthesis pass: tries to rewrite target text AND fails to produce answerSummary (empty string).
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            refinedTargetClaimText: "Silently rewritten target claim text.",
+            checks: [],
+            changes: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      const cid = `chk-wave-${callNum}`;
+      await writeFile(path.join(stagingDir, "scripts", `${cid}.py`), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          answerSummary: "WORKER SUMMARY MUST NEVER BECOME PROJECT ANSWER",
+          checks: [
+            {
+              id: cid,
+              kind: "data",
+              title: `Wave check ${callNum}`,
+              role: "control",
+              targetClaimIds: ["clm-target"],
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${cid}.py`,
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+
+    const runnerB = new V2AgentRunner({
+      agentPrograms: [waveProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch-b"),
+    });
+    const waveLaunched = await runnerB.startOrchestratedAskRun(
+      "proj-target-roles",
+      projectDir,
+      "Run parallel checks on clm-target",
+      { claimId: "clm-target", questionId: "q-1" },
+    );
+    const waveOut = await waveLaunched.done;
+    assert.equal(waveOut.error, undefined);
+
+    const afterWave = await readProject(projectDir);
+    const targetAfterWave = afterWave.claims.find((c) => c.id === "clm-target")!;
+    // Target text was NOT silently overwritten!
+    assert.equal(targetAfterWave.text, "Compound X increases assay values.");
+    // Instead, refinedTargetClaimText was queued as a pending reword-claim tracked change!
+    assert.ok(
+      afterWave.trackedChanges.some(
+        (c) =>
+          c.kind === "reword-claim" &&
+          c.claimId === "clm-target" &&
+          c.status === "pending" &&
+          c.proposedText === "Silently rewritten target claim text.",
+      ),
+      "refinedTargetClaimText must be queued as a pending reword-claim suggestion",
+    );
+    // Worker summary was NEVER substituted; prior Answer kept with answerStaleReason: "synthesis-failed"!
+    const q1AfterWave = afterWave.questions?.find((q) => q.id === "q-1");
+    assert.equal(q1AfterWave?.answerSummary, "Existing curated Q1 Answer.");
+    assert.equal(q1AfterWave?.answerStaleReason, "synthesis-failed");
+
+    await runnerB.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Fix #1 & Fix #8: disposable mkdtemp runs pass disableHotSpare: true, and plannedRoleCheckIndex ignores dropped rival and kept side-explanation checks", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-fix1-fix8-"));
+  const cacheDir = path.join(root, "cache");
+  await mkdir(cacheDir, { recursive: true });
+
+  try {
+    const now = "2026-12-20T00:00:00.000Z";
+    const projectDir = path.join(root, "proj-fix1-fix8");
+    await createProjectFolder(projectDir, {
+      id: "proj-fix1-fix8",
+      title: "Hot Spare & PlannedRole Regression",
+      question: "Does Compound X increase assay values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+
+    const baseProject = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProject,
+      claims: [
+        {
+          id: "clm-target",
+          text: "Compound X increases assay values.",
+          evidence: [],
+          plannedTests: [
+            { id: "pt-rival-first", text: "Run control check (with dropped rival ahead of it)", role: "control" },
+            { id: "pt-side-first", text: "Run break-it check (with kept side-explanation ahead of it)", role: "break-it" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const observedHotSpareFlags: Array<boolean | undefined> = [];
+    const { program } = makeScriptedAgentProgram("Fix1Fix8Fake", async (request, stagingDir) => {
+      observedHotSpareFlags.push((request as RunRequest & { disableHotSpare?: boolean }).disableHotSpare);
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+
+      if (stagingDir.includes("worker-pt-rival-first-")) {
+        // Check 0 targets a DROPPED rival claim with role="control"; Check 1 targets clm-target with role="primary".
+        // Fix #8: Check 0 must NOT consume plannedRoleCheckIndex; Check 1 must receive plannedRole="control"!
+        await writeFile(path.join(stagingDir, "scripts", "chk-rival-drop.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(path.join(stagingDir, "scripts", "chk-target-ctrl.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-rival-drop",
+                kind: "data",
+                title: "Dropped rival check",
+                role: "control",
+                targetClaimIds: ["clm-rival-drop"],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-rival-drop.py",
+                params: { input_csv: "assay.csv" },
+              },
+              {
+                id: "chk-target-ctrl",
+                kind: "data",
+                title: "Target control check misdeclared as primary",
+                role: "primary",
+                targetLinks: [{ claimId: "clm-target", role: "primary" }],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-target-ctrl.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [
+              {
+                kind: "add-claim",
+                claimId: "clm-rival-drop",
+                proposedText: "Rival explanation dropped in target mode",
+                proposedCompetingGroupId: "grp-rivals",
+                proposedEvidence: [{ checkId: "chk-rival-drop", role: "control" }],
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+
+      if (stagingDir.includes("worker-pt-side-first-")) {
+        // Check 0 targets a KEPT side-explanation claim with role="break-it"; Check 1 targets clm-target with role="primary".
+        // Fix #8: Check 0 must NOT consume plannedRoleCheckIndex; Check 1 must receive plannedRole="break-it"!
+        await writeFile(path.join(stagingDir, "scripts", "chk-side-kept.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(path.join(stagingDir, "scripts", "chk-target-bi.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-side-kept",
+                kind: "data",
+                title: "Kept side explanation check",
+                role: "break-it",
+                targetLinks: [{ claimId: "clm-side-kept", role: "primary" }],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-side-kept.py",
+                params: { input_csv: "assay.csv" },
+              },
+              {
+                id: "chk-target-bi",
+                kind: "data",
+                title: "Target break-it check misdeclared as primary",
+                role: "primary",
+                targetLinks: [{ claimId: "clm-target", role: "primary" }],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-target-bi.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [
+              {
+                kind: "add-claim",
+                claimId: "clm-side-kept",
+                proposedText: "Mechanistic side explanation kept for review",
+                proposedExplainsClaimId: "clm-target",
+                proposedEvidence: [{ checkId: "chk-side-kept", role: "primary" }],
+              },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+
+      // Synthesis turn: write empty proposal
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch"),
+    });
+
+    const launched = await runner.startOrchestratedAskRun(
+      "proj-fix1-fix8",
+      projectDir,
+      "Run planned tests on clm-target",
+      { claimId: "clm-target" },
+    );
+    const out = await launched.done;
+    assert.equal(out.error, undefined);
+
+    // Fix #1: EVERY disposable mkdtemp startRun call MUST pass disableHotSpare: true!
+    assert.ok(observedHotSpareFlags.length >= 2, "Expected at least 2 worker startRun calls");
+    assert.ok(
+      observedHotSpareFlags.every((flag) => flag === true),
+      `Every disposable mkdtemp run must pass disableHotSpare: true, got: ${JSON.stringify(observedHotSpareFlags)}`,
+    );
+
+    // Fix #8: Both target checks must have their plannedRole enforced despite dropped rival / kept side checks preceding them!
+    const after = await readProject(projectDir);
+    const targetClaim = after.claims.find((c) => c.id === "clm-target")!;
+    const ctrlLink = targetClaim.evidence.find((e) => e.checkId.includes("chk-target-ctrl"));
+    const biLink = targetClaim.evidence.find((e) => e.checkId.includes("chk-target-bi"));
+    assert.equal(ctrlLink?.role, "control", "Dropped rival check ahead of target check must NOT consume plannedRoleCheckIndex");
+    assert.equal(biLink?.role, "break-it", "Kept side-explanation check ahead of target check must NOT consume plannedRoleCheckIndex");
+    assert.equal(after.checks[ctrlLink!.checkId]?.role, "control");
+    assert.equal(after.checks[biLink!.checkId]?.role, "break-it");
+
+    await runner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R1 Builder C: MF #3 planned primary test never promotes explicit control/break-it to primary, and SF Refresh Answer validates live refs against current non-failed checks for the target question", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r1-mf3-refresh-"));
+  const cacheDir = path.join(root, "cache");
+  await mkdir(cacheDir, { recursive: true });
+
+  try {
+    const now = "2026-12-20T00:00:00.000Z";
+    const projectDir = path.join(root, "proj-r1-mf3");
+    await createProjectFolder(projectDir, {
+      id: "proj-r1-mf3",
+      title: "MF3 & Refresh Answer Validation",
+      question: "Does Compound X raise assay values?",
+      scopeNotes: "",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+
+    const baseProject = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProject,
+      claims: [
+        {
+          id: "clm-mf3",
+          text: "Compound X increases assay values.",
+          evidence: [],
+          plannedTests: [
+            { id: "pt-primary", text: "Primary assay comparison", role: "primary" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Worker for plannedRole="primary" emits an explicit role="control" check AND an explicit role="break-it" check;
+    // NEITHER may be promoted to "primary" merely by positional index!
+    const { program } = makeScriptedAgentProgram("MF3Fake", async (_request, stagingDir) => {
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (stagingDir.includes("worker-pt-primary-")) {
+        await writeFile(path.join(stagingDir, "scripts", "chk-explicit-ctrl.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(path.join(stagingDir, "scripts", "chk-explicit-bi.py"), FAST_CHECK_SCRIPT, "utf8");
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            checks: [
+              {
+                id: "chk-explicit-ctrl",
+                kind: "data",
+                title: "Explicit control check",
+                role: "control",
+                targetLinks: [{ claimId: "clm-mf3", role: "control" }],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-explicit-ctrl.py",
+                params: { input_csv: "assay.csv" },
+              },
+              {
+                id: "chk-explicit-bi",
+                kind: "data",
+                title: "Explicit break-it check",
+                role: "break-it",
+                targetLinks: [{ claimId: "clm-mf3", role: "break-it" }],
+                declaredInputs: ["assay.csv"],
+                scriptFile: "scripts/chk-explicit-bi.py",
+                params: { input_csv: "assay.csv" },
+              },
+            ],
+            changes: [],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      await writeFile(path.join(stagingDir, "proposal.json"), JSON.stringify({ checks: [], changes: [] }), "utf8");
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch"),
+    });
+
+    const launched = await runner.startOrchestratedAskRun(
+      "proj-r1-mf3",
+      projectDir,
+      "Test clm-mf3",
+      { claimId: "clm-mf3" },
+    );
+    const out = await launched.done;
+    assert.equal(out.error, undefined);
+
+    const afterMF3 = await readProject(projectDir);
+    const targetClaim = afterMF3.claims.find((c) => c.id === "clm-mf3")!;
+    const ctrlLink = targetClaim.evidence.find((e) => e.checkId.includes("chk-explicit-ctrl"));
+    const biLink = targetClaim.evidence.find((e) => e.checkId.includes("chk-explicit-bi"));
+    assert.equal(ctrlLink?.role, "control", "Explicit control check must NEVER be promoted to primary");
+    assert.equal(biLink?.role, "break-it", "Explicit break-it check must NEVER be promoted to primary");
+    assert.equal(afterMF3.checks[ctrlLink!.checkId]?.role, "control");
+    assert.equal(afterMF3.checks[biLink!.checkId]?.role, "break-it");
+    await runner.close();
+
+    // Part 2: SF Refresh Answer validates every live value ref against actual metrics on current,
+    // non-failed checks linked to claims of the target question!
+    const refreshProjDir = path.join(root, "proj-r1-refresh");
+    await createProjectFolder(refreshProjDir, {
+      id: "proj-r1-refresh",
+      title: "Refresh Answer Live Ref Validation",
+      question: "Question one?",
+      scopeNotes: "",
+    });
+    const { createHash } = await import("node:crypto");
+    const { writeCheckFiles } = await import("../../src/v2/store.ts");
+    const rProj = await readProject(refreshProjDir);
+    const okScript = "print('ok')\n";
+    const okParams = { alpha: 0.05 };
+    const okParamsText = `${JSON.stringify(okParams, null, 2)}\n`;
+    const okResult = { verdict: "supports" as const, summary: "ok", metrics: { diff: 8.2 } };
+    const okResultText = `${JSON.stringify(okResult, null, 2)}\n`;
+    const okChk = {
+      id: "chk-q1-ok",
+      kind: "data" as const,
+      title: "Valid Q1 check",
+      role: "primary" as const,
+      verdict: "supports" as const,
+      summary: "ok",
+      declaredInputs: [],
+      scriptPath: "checks/chk-q1-ok/script.py",
+      paramsPath: "checks/chk-q1-ok/params.json",
+      outDir: "checks/chk-q1-ok/out",
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      result: okResult,
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12",
+        scriptHash: createHash("sha256").update(okScript, "utf8").digest("hex"),
+        paramsHash: createHash("sha256").update(okParamsText, "utf8").digest("hex"),
+        inputHashes: {},
+        resultHash: createHash("sha256").update(okResultText, "utf8").digest("hex"),
+        exitCode: 0,
+        durationMs: 5,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" as const },
+      createdAt: now,
+    };
+    await writeCheckFiles(refreshProjDir, okChk, { script: okScript, params: okParams });
+    await writeFile(path.join(refreshProjDir, "checks", "chk-q1-ok", "out", "result.json"), okResultText, "utf8");
+    const failedChk = {
+      id: "chk-q1-failed",
+      kind: "data" as const,
+      title: "Failed Q1 check",
+      role: "primary" as const,
+      verdict: "failed" as const,
+      summary: "failed",
+      declaredInputs: [],
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      result: { verdict: "failed" as const, summary: "failed", metrics: { diff: 99.0 } },
+      authoredBy: { actor: "agent" as const },
+      createdAt: now,
+    };
+    const q2Chk = {
+      id: "chk-q2-only",
+      kind: "data" as const,
+      title: "Q2 check",
+      role: "primary" as const,
+      verdict: "supports" as const,
+      summary: "ok",
+      declaredInputs: [],
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      result: { verdict: "supports" as const, summary: "ok", metrics: { score: 4.5 } },
+      authoredBy: { actor: "agent" as const },
+      createdAt: now,
+    };
+    await writeProject(refreshProjDir, {
+      ...rProj,
+      answerSummary: "Prior Q1 answer.",
+      questions: [
+        { id: "q-1", text: "Question one?", answerSummary: "Prior Q1 answer.", answerStaleReason: "edited", createdAt: now, updatedAt: now },
+        { id: "q-2", text: "Question two?", createdAt: now, updatedAt: now },
+      ],
+      checks: {
+        "chk-q1-ok": okChk,
+        "chk-q1-failed": failedChk,
+        "chk-q2-only": q2Chk,
+      },
+      claims: [
+        {
+          id: "clm-q1",
+          text: "Q1 finding.",
+          questionIds: ["q-1"],
+          evidence: [
+            { checkId: "chk-q1-ok", role: "primary" },
+            { checkId: "chk-q1-failed", role: "primary" },
+          ],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-q2",
+          text: "Q2 finding.",
+          questionIds: ["q-2"],
+          evidence: [{ checkId: "chk-q2-only", role: "primary" }],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const badAnswers = [
+      "Effect was {{chk-q1-failed:diff:.1f}} units.",       // failed check!
+      "Effect was {{chk-q1-ok:missing_metric:.1f}} units.", // missing metric on ok check!
+      "Effect was {{chk-q2-only:score:.1f}} units.",        // check belongs only to Q2, not Q1!
+    ];
+    for (const badAnswer of badAnswers) {
+      const { program: badProg } = makeScriptedAgentProgram("BadSynth", async (_req, stg) => {
+        await writeFile(path.join(stg, "proposal.json"), JSON.stringify({ answerSummary: badAnswer }), "utf8");
+      });
+      const rRunner = new V2AgentRunner({
+        agentPrograms: [badProg],
+        packageCacheFolder: cacheDir,
+        pythonsFolder: cacheDir,
+        uvPath: "/usr/bin/env",
+        sandboxMode: "workspace-only",
+        scratchRootFolder: path.join(root, "scratch"),
+      });
+      const res = await rRunner.runAnswerRefreshSynthesis("proj-r1-refresh", refreshProjDir, { questionId: "q-1" });
+      await rRunner.close();
+      assert.equal(res.clearedStaleReason, false, `Invalid answer "${badAnswer}" must NOT clear stale reason`);
+      assert.ok(res.synthesisError !== undefined, `Invalid answer "${badAnswer}" must report synthesisError`);
+      const afterBad = await readProject(refreshProjDir);
+      assert.equal(afterBad.questions?.find((q) => q.id === "q-1")?.answerSummary, "Prior Q1 answer.");
+    }
+
+    // Valid metric on current, non-failed Q1 check succeeds and clears answerStaleReason!
+    const { program: goodProg } = makeScriptedAgentProgram("GoodSynth", async (_req, stg) => {
+      await writeFile(
+        path.join(stg, "proposal.json"),
+        JSON.stringify({ answerSummary: "Effect increased by {{chk-q1-ok:diff:.1f}} units across samples." }),
+        "utf8",
+      );
+    });
+    const goodRunner = new V2AgentRunner({
+      agentPrograms: [goodProg],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "/usr/bin/env",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch"),
+    });
+    const okRes = await goodRunner.runAnswerRefreshSynthesis("proj-r1-refresh", refreshProjDir, { questionId: "q-1" });
+    await goodRunner.close();
+    assert.equal(okRes.clearedStaleReason, true);
+    assert.equal(okRes.synthesisError, undefined);
+    const afterGood = await readProject(refreshProjDir);
+    assert.equal(
+      afterGood.questions?.find((q) => q.id === "q-1")?.answerSummary,
+      "Effect increased by {{chk-q1-ok:diff:.1f}} units across samples.",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R2 Builder C: SF Wording deduplication avoids queueing duplicate pending reword-claim during synthesis", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r2-wording-dedup-"));
+  const projectDir = path.join(root, "proj-wording-dedup");
+  const cacheDir = path.join(root, "cache");
+  try {
+    await mkdir(cacheDir, { recursive: true });
+    await createProjectFolder(projectDir, {
+      id: "proj-wording-dedup",
+      title: "Wording Dedup",
+      question: "Does treatment raise assay values?",
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), ASSAY_CSV, "utf8");
+    const now = new Date().toISOString();
+    const base = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...base,
+      claims: [
+        {
+          id: "clm-dedup",
+          text: "Treatment may raise assay values.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      trackedChanges: [
+        {
+          id: "chg-existing-reword",
+          kind: "reword-claim",
+          claimId: "clm-dedup",
+          proposedText: "Treatment increases assay values in treated samples.",
+          reason: "Earlier wording suggestion.",
+          status: "pending",
+          authoredBy: { actor: "agent", agentProgram: "DedupProg", model: "fake-1" },
+          createdAt: now,
+        },
+      ],
+    });
+
+    const { program } = makeScriptedAgentProgram("DedupProg", async (_req, stagingDir) => {
+      if (stagingDir.includes("synth-")) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            answerSummary: "Treatment increases assay values.",
+            refinedTargetClaimText: "Treatment   increases assay values in treated samples.",
+          }),
+          "utf8",
+        );
+        return;
+      }
+      await writeFile(path.join(stagingDir, "scripts", "chk-dedup.py"), FAST_CHECK_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: "chk-dedup",
+              kind: "data",
+              title: "Assay check",
+              role: "primary",
+              targetClaimIds: ["clm-dedup"],
+              declaredInputs: ["assay.csv"],
+              scriptFile: "scripts/chk-dedup.py",
+              params: { input_csv: "assay.csv" },
+            },
+          ],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(root, "scratch"),
+    });
+    const launch = await runner.startOrchestratedAskRun("proj-wording-dedup", projectDir, "Verify claim wording", {
+      claimId: "clm-dedup",
+    });
+    const outcome = await launch.done;
+    await runner.close();
+    assert.equal(outcome.error, undefined);
+
+    const after = await readProject(projectDir);
+    const pendingRewords = after.trackedChanges.filter(
+      (c) => c.status === "pending" && c.kind === "reword-claim" && c.claimId === "clm-dedup",
+    );
+    assert.equal(
+      pendingRewords.length,
+      1,
+      "Synthesis must NOT append a duplicate pending reword-claim when an identical normalized wording is already pending",
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

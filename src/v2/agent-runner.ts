@@ -7,13 +7,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { constants, createReadStream } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { RunCutShort, type AgentProgram, type AgentRun, type RunRequest } from "../agent-programs/agent-program.ts";
 import { registerVerifiedRunLog } from "../agent-programs/warm-session.ts";
 import type { AgentProgramChoice } from "../shared/api.ts";
-import { parseHttpUrl } from "../shared/card-record.ts";
+import { parseHttpUrl } from "../shared/url.ts";
 import {
   createAskPrompt,
   createBreakItPlanPrompt,
@@ -35,6 +35,7 @@ import {
   scrubQuestionForWebSearch,
   scrubTextForWebSearch,
   selectAdversarialProvider,
+  summarizeTargetClaimEvidence,
   type PdfPreviewSummary,
   type PromptExistingFindingSummary,
   type PromptQuestionSummary,
@@ -71,8 +72,11 @@ import {
   CheckAbortedError,
   DEFAULT_AGENT_CHECK_TIMEOUT_MS,
   DEFAULT_DETERMINISTIC_CHECK_TIMEOUT_MS,
+  deriveRequiredFactorColumnsFromDesign,
+  findTargetDesignMismatches,
   PLOT_STYLE_FILE,
   publishStagedOutputDir,
+  sharesVerifiedMeasuredFileWithTarget,
 } from "./check-runner.ts";
 import {
   countCsvDataRowsStreaming,
@@ -85,9 +89,20 @@ import {
   validateCheckDesignAgainstCsv,
   type CsvProfile,
 } from "./csv-profile.ts";
-import { renderDraftMarkdown, sanitizeProgressMessage } from "./draft-renderer.ts";
-import { effectiveVerdict, evaluateProject, predictionsOverlap } from "./evaluator.ts";
-import { parseValueRefs, resolveClaimText } from "./live-values.ts";
+import {
+  extractVerifiedMeasuredFileHashes,
+  normalizeMeasuredInputPath,
+  renderDraftMarkdown,
+  sanitizeProgressMessage,
+} from "./draft-renderer.ts";
+import {
+  computeSupersededCheckIdsForClaim,
+  computeTargetCheckRunHash,
+  effectiveVerdict,
+  evaluateProject,
+  predictionsOverlap,
+} from "./evaluator.ts";
+import { formatTextWithLiveValues, parseValueRefs, resolveClaimText } from "./live-values.ts";
 import {
   isRateLimitError,
   MAX_CONCURRENT_WORKERS,
@@ -137,10 +152,13 @@ import {
   isValidId,
   normalizeQuestionSuggestionKey,
   ProjectNotFoundError,
+  readCheckParams,
   readOnDiskCheckHashes,
   readProject,
   resolveSafeProjectPath,
+  ROW_FINGERPRINT_CAP,
   sanitizePlannedTests,
+  sha256File,
   sha256Text,
   syncPrimaryQuestionMirrors,
   updateProjectMeta,
@@ -153,9 +171,16 @@ import {
   writeProjectFileNoSymlinkAtomic,
 } from "./store.ts";
 import {
+  classifyInputFileFromPath,
+  sniffTabularDelimiter,
+  type TabularDelimiter,
+} from "./tabular-format.ts";
+import {
   appendAgentCheck,
   computeBriefingDiff,
-  preservesExistingLiveRefs,
+  getMigratedLiveRefCheckIds,
+  isRecoveryChangeForClaim,
+  isReviewableEvidenceRemoval,
   proposeChange,
   type AppendCheckLink,
   type ProposeChangeInput,
@@ -167,10 +192,15 @@ import type {
   EvaluatedClaim,
   Check,
   CheckDesign,
-  CheckEnvironmentSpec,
+  CheckDesignClaimAssertion,
   CheckDesignComparison,
+  CheckDesignEstimand,
+  CheckDesignLowOperator,
+  CheckEnvironmentSpec,
+  CheckFreshness,
   CheckKind,
   CheckRole,
+  CheckSupersedesMeta,
   CheckVerdict,
   Claim,
   ClaimEvidenceLink,
@@ -183,15 +213,19 @@ import type {
   DraftProject,
   EvaluatedProject,
   EvidenceDirection,
+  EvidenceSourceKind,
   FetchedSourceRecord,
+  InputFileKind,
   MetricPrediction,
   PlannedTest,
   PlannedTestRole,
   ProjectDirectionBrief,
   ProjectQuestion,
+  QuestionAnswerStaleReason,
   QuestionSuggestion,
   QuestionSuggestionKind,
   RecommendedSourceRecord,
+  SourceSamplingRecord,
   TrackedChangeKind,
 } from "./types.ts";
 
@@ -226,6 +260,23 @@ const VALID_CHECK_KINDS: ReadonlySet<string> = new Set<CheckKind>(["data", "pass
 const VALID_CHECK_ROLES: ReadonlySet<string> = new Set<CheckRole>(["primary", "replication", "control", "break-it", "context"]);
 const VALID_DIRECTIONS: ReadonlySet<string> = new Set<EvidenceDirection>(["same", "opposite"]);
 const VALID_UNIT_KINDS: ReadonlySet<string> = new Set<DataUnitKind>(["global", "local"]);
+const VALID_EVIDENCE_SOURCE_KINDS: ReadonlySet<string> = new Set<EvidenceSourceKind>([
+  "measured",
+  "simulation",
+  "published-values",
+]);
+const VALID_DESIGN_ESTIMANDS: ReadonlySet<string> = new Set<CheckDesignEstimand>([
+  "mean-difference",
+  "adjusted",
+  "equivalence",
+  "non-parametric",
+]);
+const VALID_DESIGN_CLAIM_ASSERTIONS: ReadonlySet<string> = new Set<CheckDesignClaimAssertion>([
+  "effect",
+  "no-difference",
+  "equivalence",
+]);
+const VALID_DESIGN_LOW_OPERATORS: ReadonlySet<string> = new Set<CheckDesignLowOperator>(["lt", "le"]);
 const VALID_RELEVANCE_ROLES: ReadonlySet<string> = new Set<ClaimRelevanceRole>([
   "direct",
   "limitation",
@@ -310,6 +361,7 @@ export interface ProposedCheckInput {
   verdict?: Exclude<CheckVerdict, "stale" | "failed">;
   summary?: string;
   refutesClaimOnFailure?: boolean;
+  supersedesCheckId?: string;
 }
 
 export interface ProposedChangeEntry {
@@ -402,6 +454,8 @@ export interface IngestAgentProposalOptions {
   expectedQuestion?: string;
   /** Active question ID when running in a multi-question project (defaults to Q1). */
   questionId?: string;
+  /** When true (used by parallel wave workers), suppresses persisting individual worker answerSummary before Stage 3 synthesis. */
+  suppressAnswerSummary?: boolean;
 }
 
 export interface IngestAgentProposalResult {
@@ -420,10 +474,24 @@ export interface IngestAgentProposalResult {
   keptFetchedFiles?: string[];
 }
 
+export class DeterministicBreakItConflictError extends Error {
+  readonly code: "target-design-mismatch" | "target-check-changed";
+
+  constructor(code: "target-design-mismatch" | "target-check-changed", message: string) {
+    super(message);
+    this.name = "DeterministicBreakItConflictError";
+    this.code = code;
+  }
+}
+
 export interface DeterministicBreakItOptions extends RunSandboxedDataCheckOptions {
   resolvePythonEnv?: V2PythonEnvResolver;
   actor?: ActorKind;
   nowIso?: string;
+  /** Target check run hash captured during planning; execution fails with 409 conflict if target changed. */
+  expectedTargetRunHash?: string;
+  /** True for scientist-initiated Quick Confound checks where the scientist explicitly picked a stratification column. */
+  allowCustomGroupColumn?: boolean;
 }
 
 export interface DeterministicBreakItResult {
@@ -445,6 +513,24 @@ export interface V2AgentRunnerOptions {
   sandboxMode?: V2SandboxMode;
   /** Parent folder for disposable agent workspaces (must sit outside os.tmpdir() for Antigravity). */
   scratchRootFolder?: string;
+  /** Optional canonical boards/projects root denied to `webAccess: true` discovery runs. */
+  boardsFolder?: string;
+}
+
+export interface RunAnswerRefreshSynthesisOptions {
+  questionId?: string;
+  choice?: AgentProgramChoice;
+  signal?: AbortSignal;
+  deadlineMs?: number;
+}
+
+export interface RunAnswerRefreshSynthesisResult {
+  questionId: string;
+  answerSummary?: string;
+  answerBasis?: string;
+  clearedStaleReason: boolean;
+  synthesisError?: string;
+  stopped: boolean;
 }
 
 export interface V2RunControlOptions {
@@ -514,6 +600,8 @@ export interface StartAskRunOptions extends V2RunControlOptions {
   questionId?: string;
   /** When true with claimId, runs ONLY the planner turn to populate editable plannedTests without executing checks. */
   planOnly?: boolean;
+  /** When true with claimId, executes the claim's saved plannedTests directly; when false, always runs the typed prompt instead of saved plannedTests. */
+  runPlannedTests?: boolean;
   /** Permits Python data checks on papers-only projects when published-value comparison is explicitly requested. */
   allowPublishedValueDataChecks?: boolean;
   onWorkerIngested?: (ingestion: IngestAgentProposalResult) => Promise<void> | void;
@@ -921,7 +1009,7 @@ function buildDirectionProtocolInstructions(stagingRelDir: string, taskPrompt: s
     taskPrompt.trim(),
     "",
     "Workspace and staging rules (strictly enforced):",
-    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Read DRAFT.md and the landed project state above as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     "- Do NOT write Python scripts, do NOT run analyses, and do NOT propose `checks` or `changes` (omit `checks` and `changes` or set them to `[]`).",
     `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object matching the schema below.`,
     "- Follow the `directionQuestions` count and `effect` rules in the task above (exactly 1 `sets-question` when the research question is blank; 0 to 3 `focus` questions when a question is already set, or `[]` when no clarification is needed). For each question included: `prompt` <= 120 chars, 2 to 4 `options` (each `label` <= 80 chars, unique option IDs, and EXACTLY ONE option with `recommended: true`).",
@@ -948,7 +1036,7 @@ function buildOrchestratorPlanProtocolInstructions(
     taskPrompt.trim(),
     "",
     "Workspace and staging rules (strictly enforced):",
-    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Read DRAFT.md and the landed project state above as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     "- Do NOT write Python scripts, do NOT execute analyses, and do NOT propose `checks` or `changes` (omit `checks` and `changes` or set them to `[]`).",
     planOnly
       ? `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object with \`{ "workstreams": [ ... ] }\` (1 or more distinct non-overlapping test steps).`
@@ -1325,7 +1413,11 @@ function filterProjectAndEvaluatedToQuestion(
   return { project: scopedProject, evaluated: scopedEvaluated };
 }
 
-async function isCheckReferencedInClaimsOnDisk(projectDir: string, checkId: string): Promise<boolean> {
+async function isCheckReferencedInClaimsOnDisk(
+  projectDir: string,
+  checkId: string,
+  options?: { failClosed?: boolean },
+): Promise<boolean> {
   try {
     const claimsPath = await resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE);
     const raw = await readFile(claimsPath, "utf8");
@@ -1349,8 +1441,9 @@ async function isCheckReferencedInClaimsOnDisk(projectDir: string, checkId: stri
     }
     return false;
   } catch {
-    // Err on the side of preserving the check directory if claims.json cannot be read during error recovery.
-    return true;
+    // Default fail-closed preserves directories during uncertain reads; callers cleaning up a failed writeProject
+    // pass failClosed: false so an unlinked check directory is never left behind.
+    return options?.failClosed ?? true;
   }
 }
 
@@ -1492,7 +1585,7 @@ function buildWaveSynthesisProtocolInstructions(
     taskPrompt.trim(),
     "",
     "Workspace and staging rules (strictly enforced):",
-    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Read DRAFT.md and the landed project state above as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     "- Do NOT write Python scripts, do NOT execute analyses, and do NOT propose `checks` or `changes`.",
     `- Write ONLY ${stagingRelDir}/${PROPOSAL_FILE} as a single UTF-8 JSON object containing ${schemaLine}.`,
   ].join("\n");
@@ -1701,7 +1794,12 @@ async function deduplicateWorkerStagedProposal(
 
 /**
  * Enforces target-mode invariants on a worker's staged `proposal.json` before ingestion:
- * - Workers cannot reword, retire, or alter existing evidence on `targetClaimId`.
+ * - Workers cannot arbitrarily reword, retire, or alter existing evidence on `targetClaimId`.
+ * - When `options.allowTargetRecovery` is true (Finding Detail Ask with `focusClaimId`), allows
+ *   recovery `reword-claim` (migrating live value refs to a replacement check linked to `targetClaimId`)
+ *   and recovery `remove-evidence` (stale/failed/source-removed checks, obsolete primary/replication
+ *   when a healthy replacement is linked, or obsolete stress tests targeting a stale/removed/design-less/
+ *   obsolete primary), while continuing to drop unrelated edits.
  * - Allows at most 1 genuine side `add-claim` per worker with `proposedExplainsClaimId === targetClaimId`;
  *   drops duplicate `add-claim` cards that restate the target claim.
  * - Any check that does not link `targetClaimId` (and does not intentionally target a kept side discovery)
@@ -1712,6 +1810,7 @@ async function prepareTargetModeWorkerProposal(
   targetClaimId: string,
   plannedRole?: PlannedTestRole,
   allowedExistingClaimIds?: ReadonlySet<string>,
+  options?: { allowTargetRecovery?: boolean; projectDir?: string },
 ): Promise<{ reportedNeedsData?: string }> {
   let proposalPath: string;
   try {
@@ -1730,7 +1829,19 @@ async function prepareTargetModeWorkerProposal(
   let modified = false;
   let reportedNeedsData: string | undefined;
   const keptSideClaimIds = new Set<string>();
+  const keptSideCheckIds = new Set<string>();
   const droppedAddClaimIds = new Set<string>();
+  const droppedRivalClaimIds = new Set<string>();
+  const droppedRivalCheckIds = new Set<string>();
+
+  const collectProposedEvidenceCheckIds = (rawChange: Record<string, unknown>, dest: Set<string>): void => {
+    if (!Array.isArray(rawChange.proposedEvidence)) return;
+    for (const ev of rawChange.proposedEvidence) {
+      if (isPlainObject(ev) && typeof ev.checkId === "string" && ev.checkId.trim().length > 0) {
+        dest.add(ev.checkId.trim());
+      }
+    }
+  };
 
   const captureNeedsData = (rawChange: Record<string, unknown>): void => {
     if (reportedNeedsData !== undefined) return;
@@ -1743,6 +1854,267 @@ async function prepareTargetModeWorkerProposal(
     }
   };
 
+  const isValidCheckRole = (val: unknown): val is CheckRole =>
+    typeof val === "string" && VALID_CHECK_ROLES.has(val);
+
+  // Build projected pre-ingestion recovery context when Finding Detail Ask (`focusClaimId`) is active,
+  // including any healthy staged checks in `parsed.checks` that will attach to `targetClaimId`.
+  let recoveryCtx:
+    | {
+        projectedClaim: Claim;
+        projectedProject: DraftProject;
+        staleCheckIds: Set<string>;
+        newlyStagedCheckIds: Set<string>;
+        migratedCheckIds: Set<string>;
+        batchRemoveTargets: Set<string>;
+        effectivePendingRemoveTargets: Set<string>;
+      }
+    | undefined;
+  if (options?.allowTargetRecovery === true && options.projectDir !== undefined) {
+    try {
+      const currentProject = await readProject(options.projectDir);
+      const existingTargetClaim = currentProject.claims.find(
+        (c) => c.id === targetClaimId && c.retiredAt === undefined,
+      );
+      if (existingTargetClaim !== undefined) {
+        const onDiskHashes = await readOnDiskCheckHashes(options.projectDir, currentProject);
+        const evaluatedNow = evaluateProject(currentProject, onDiskHashes);
+        const staleCheckIds = new Set<string>();
+        for (const [cid, freshness] of Object.entries(evaluatedNow.checkFreshness)) {
+          if (freshness.isStale) staleCheckIds.add(cid);
+        }
+
+        // Identify checks explicitly reserved for dropped rival add-claims so they are never treated
+        // as replacements for `targetClaimId`.
+        const preDroppedRivalClaimIds = new Set<string>();
+        const preDroppedRivalCheckIds = new Set<string>();
+        const preKeptSideClaimIds = new Set<string>();
+        const preKeptSideCheckIds = new Set<string>();
+        if (Array.isArray(parsed.changes)) {
+          for (const rc of parsed.changes) {
+            if (!isPlainObject(rc) || rc.kind !== "add-claim") continue;
+            const cid = typeof rc.claimId === "string" ? rc.claimId.trim() : "";
+            const explains =
+              typeof rc.proposedExplainsClaimId === "string" ? rc.proposedExplainsClaimId.trim() : undefined;
+            const competingGroup =
+              typeof rc.proposedCompetingGroupId === "string" ? rc.proposedCompetingGroupId.trim() : undefined;
+            if (explains === targetClaimId && cid.length > 0) {
+              preKeptSideClaimIds.add(cid);
+              collectProposedEvidenceCheckIds(rc, preKeptSideCheckIds);
+            } else if (cid.length > 0 && (explains === targetClaimId || competingGroup !== undefined)) {
+              preDroppedRivalClaimIds.add(cid);
+              collectProposedEvidenceCheckIds(rc, preDroppedRivalCheckIds);
+            }
+          }
+        }
+
+        const projectedChecks: Record<string, Check> = { ...currentProject.checks };
+        const projectedEvidence: ClaimEvidenceLink[] = [...existingTargetClaim.evidence];
+        const projectedEvidenceIds = new Set(projectedEvidence.map((e) => e.checkId));
+        const preExistingEvidenceIds = new Set(projectedEvidenceIds);
+        const newlyStagedCheckIds = new Set<string>();
+
+        if (Array.isArray(parsed.checks)) {
+          for (const rawCheck of parsed.checks) {
+            if (!isPlainObject(rawCheck)) continue;
+            const rawCheckId = typeof rawCheck.id === "string" ? rawCheck.id.trim() : "";
+            if (rawCheckId.length === 0) continue;
+            const rawKind = rawCheck.kind;
+            if (rawKind !== "data" && rawKind !== "passage") continue;
+            const rawVerdict = typeof rawCheck.verdict === "string" ? rawCheck.verdict : "supports";
+            if (rawVerdict === "failed" || rawVerdict === "stale") continue;
+
+            const targetIds = new Set<string>();
+            let explicitTargetLinkRole: CheckRole | undefined;
+            if (Array.isArray(rawCheck.targetClaimIds)) {
+              for (const cid of rawCheck.targetClaimIds) {
+                if (typeof cid === "string" && cid.trim().length > 0) targetIds.add(cid.trim());
+              }
+            }
+            if (Array.isArray(rawCheck.targetLinks)) {
+              for (const link of rawCheck.targetLinks) {
+                if (isPlainObject(link) && typeof link.claimId === "string" && link.claimId.trim().length > 0) {
+                  const trimmedCid = link.claimId.trim();
+                  targetIds.add(trimmedCid);
+                  if (trimmedCid === targetClaimId && isValidCheckRole(link.role)) {
+                    explicitTargetLinkRole = link.role;
+                  }
+                }
+              }
+            }
+
+            const exclusivelyDroppedRival =
+              (targetIds.size > 0 &&
+                !targetIds.has(targetClaimId) &&
+                Array.from(targetIds).every((cid) => preDroppedRivalClaimIds.has(cid))) ||
+              (targetIds.size === 0 &&
+                preDroppedRivalCheckIds.has(rawCheckId) &&
+                !preKeptSideCheckIds.has(rawCheckId));
+            if (exclusivelyDroppedRival) continue;
+
+            const linksKeptSide =
+              Array.from(targetIds).some((cid) => preKeptSideClaimIds.has(cid)) ||
+              preKeptSideCheckIds.has(rawCheckId);
+            const linksTarget = targetIds.has(targetClaimId) || !linksKeptSide;
+            if (!linksTarget) continue;
+
+            const resolvedRole: CheckRole =
+              explicitTargetLinkRole ??
+              (isValidCheckRole(rawCheck.role) ? rawCheck.role : plannedRole ?? "primary");
+            if (!Object.hasOwn(projectedChecks, rawCheckId)) {
+              const placeholderCheck: Check = {
+                id: rawCheckId,
+                kind: rawKind,
+                title: typeof rawCheck.title === "string" ? rawCheck.title : rawCheckId,
+                role: resolvedRole,
+                verdict: "supports",
+                summary: typeof rawCheck.summary === "string" ? rawCheck.summary : rawCheckId,
+                declaredInputs: Array.isArray(rawCheck.declaredInputs)
+                  ? rawCheck.declaredInputs.filter((x): x is string => typeof x === "string")
+                  : [],
+                dataUnit: {
+                  unitIds: [],
+                  inputHashes: [],
+                  derivedFromHashes: [],
+                  cohortIds: [],
+                  rowFingerprintCounts: {},
+                },
+                ...(rawKind === "data" &&
+                isPlainObject(rawCheck.design) &&
+                typeof rawCheck.design.input_csv === "string" &&
+                typeof rawCheck.design.value_column === "string" &&
+                isPlainObject(rawCheck.design.comparison)
+                  ? { design: rawCheck.design as unknown as CheckDesign }
+                  : {}),
+                ...(typeof rawCheck.supersedesCheckId === "string" && rawCheck.supersedesCheckId.trim().length > 0
+                  ? { supersedesCheckId: rawCheck.supersedesCheckId.trim() }
+                  : {}),
+                authoredBy: { actor: "agent" },
+                createdAt: currentProject.updatedAt,
+              };
+              projectedChecks[rawCheckId] = placeholderCheck;
+            }
+            if (!projectedEvidenceIds.has(rawCheckId)) {
+              projectedEvidence.push({ checkId: rawCheckId, role: resolvedRole });
+              projectedEvidenceIds.add(rawCheckId);
+            }
+            if (!preExistingEvidenceIds.has(rawCheckId)) {
+              newlyStagedCheckIds.add(rawCheckId);
+            }
+          }
+        }
+
+        const projectedClaim: Claim = { ...existingTargetClaim, evidence: projectedEvidence };
+        const projectedProject: DraftProject = { ...currentProject, checks: projectedChecks };
+        const projectedLinkedCheckIds = new Set(projectedClaim.evidence.map((e) => e.checkId));
+        const projectedLinkedRolesByCheckId = new Map(
+          projectedClaim.evidence.map((e) => [e.checkId, e.role] as const),
+        );
+        const migratedCheckIds = new Set<string>();
+        if (Array.isArray(parsed.changes)) {
+          for (const rc of parsed.changes) {
+            if (
+              isPlainObject(rc) &&
+              rc.kind === "reword-claim" &&
+              typeof rc.claimId === "string" &&
+              rc.claimId.trim() === targetClaimId &&
+              typeof rc.proposedText === "string"
+            ) {
+              for (const migratedId of getMigratedLiveRefCheckIds(
+                projectedClaim.text,
+                rc.proposedText,
+                projectedLinkedCheckIds,
+                projectedProject.checks,
+                {
+                  replacementCheckIds: newlyStagedCheckIds,
+                  linkedRolesByCheckId: projectedLinkedRolesByCheckId,
+                },
+              )) {
+                migratedCheckIds.add(migratedId);
+              }
+            }
+          }
+        }
+
+        const existingPendingRemoveTargets = new Set<string>();
+        for (const item of currentProject.trackedChanges) {
+          if (
+            item.status === "pending" &&
+            item.kind === "remove-evidence" &&
+            item.claimId === targetClaimId &&
+            item.targetCheckId !== undefined
+          ) {
+            existingPendingRemoveTargets.add(item.targetCheckId);
+          }
+        }
+        const batchRemoveTargets = new Set<string>(existingPendingRemoveTargets);
+        if (Array.isArray(parsed.changes)) {
+          for (const rc of parsed.changes) {
+            if (
+              isPlainObject(rc) &&
+              rc.kind === "remove-evidence" &&
+              typeof rc.claimId === "string" &&
+              rc.claimId.trim() === targetClaimId &&
+              typeof rc.targetCheckId === "string" &&
+              rc.targetCheckId.trim().length > 0
+            ) {
+              batchRemoveTargets.add(rc.targetCheckId.trim());
+            }
+          }
+        }
+
+        // Pass 1: confirm valid primary/replication removals using `batchRemoveTargets` (so two simultaneous
+        // removals cannot justify each other), then expose confirmed primary removals to dependent stress tests.
+        const effectivePendingRemoveTargets = new Set<string>(existingPendingRemoveTargets);
+        if (Array.isArray(parsed.changes)) {
+          for (const rc of parsed.changes) {
+            if (
+              !isPlainObject(rc) ||
+              rc.kind !== "remove-evidence" ||
+              typeof rc.claimId !== "string" ||
+              rc.claimId.trim() !== targetClaimId ||
+              typeof rc.targetCheckId !== "string"
+            ) {
+              continue;
+            }
+            const tCheckId = rc.targetCheckId.trim();
+            const link = projectedClaim.evidence.find((e) => e.checkId === tCheckId);
+            if (
+              link !== undefined &&
+              (link.role === "primary" || link.role === "replication") &&
+              isReviewableEvidenceRemoval(
+                projectedClaim,
+                tCheckId,
+                projectedProject,
+                staleCheckIds,
+                batchRemoveTargets,
+                {
+                  allowHealthyContextRemoval: false,
+                  replacementCheckIds: newlyStagedCheckIds,
+                  migratedCheckIds,
+                },
+              )
+            ) {
+              effectivePendingRemoveTargets.add(tCheckId);
+            }
+          }
+        }
+
+        recoveryCtx = {
+          projectedClaim,
+          projectedProject,
+          staleCheckIds,
+          newlyStagedCheckIds,
+          migratedCheckIds,
+          batchRemoveTargets,
+          effectivePendingRemoveTargets,
+        };
+      }
+    } catch {
+      recoveryCtx = undefined;
+    }
+  }
+
   if (Array.isArray(parsed.changes)) {
     const nextChanges: unknown[] = [];
     for (const rawChange of parsed.changes) {
@@ -1751,7 +2123,41 @@ async function prepareTargetModeWorkerProposal(
       const claimId = typeof rawChange.claimId === "string" ? rawChange.claimId.trim() : "";
 
       if (claimId === targetClaimId && kind !== "add-claim") {
-        // Workers in target mode cannot reword, retire, or alter targetClaimId directly,
+        let allowedTargetRecovery = false;
+        if (recoveryCtx !== undefined && (kind === "reword-claim" || kind === "remove-evidence")) {
+          const tCheckId = typeof rawChange.targetCheckId === "string" ? rawChange.targetCheckId.trim() : undefined;
+          const targetLink =
+            tCheckId !== undefined
+              ? recoveryCtx.projectedClaim.evidence.find((e) => e.checkId === tCheckId)
+              : undefined;
+          const removeSetForChange =
+            kind === "remove-evidence" &&
+            targetLink !== undefined &&
+            (targetLink.role === "primary" || targetLink.role === "replication")
+              ? recoveryCtx.batchRemoveTargets
+              : recoveryCtx.effectivePendingRemoveTargets;
+          allowedTargetRecovery = isRecoveryChangeForClaim(
+            {
+              kind,
+              claimId,
+              ...(typeof rawChange.proposedText === "string" ? { proposedText: rawChange.proposedText } : {}),
+              ...(tCheckId !== undefined ? { targetCheckId: tCheckId } : {}),
+            },
+            recoveryCtx.projectedClaim,
+            recoveryCtx.projectedProject,
+            recoveryCtx.staleCheckIds,
+            removeSetForChange,
+            {
+              replacementCheckIds: recoveryCtx.newlyStagedCheckIds,
+              migratedCheckIds: recoveryCtx.migratedCheckIds,
+            },
+          );
+        }
+        if (allowedTargetRecovery) {
+          nextChanges.push(rawChange);
+          continue;
+        }
+        // Workers in target mode cannot arbitrarily reword, retire, or alter targetClaimId directly,
         // but preserve any reported proposedNeedsData so missing-data outcomes are never dropped.
         captureNeedsData(rawChange);
         modified = true;
@@ -1769,13 +2175,24 @@ async function prepareTargetModeWorkerProposal(
           typeof rawChange.proposedExplainsClaimId === "string"
             ? rawChange.proposedExplainsClaimId.trim()
             : undefined;
-        if (explains === targetClaimId && keptSideClaimIds.size < 1 && claimId.length > 0) {
+        const competingGroup =
+          typeof rawChange.proposedCompetingGroupId === "string"
+            ? rawChange.proposedCompetingGroupId.trim()
+            : undefined;
+        const isRivalOrExplanation = explains === targetClaimId || competingGroup !== undefined;
+        if (explains === targetClaimId && claimId.length > 0) {
+          // Keep rival/explanation add-claims explaining targetClaimId so competing rival sets stay intact.
           keptSideClaimIds.add(claimId);
+          collectProposedEvidenceCheckIds(rawChange, keptSideCheckIds);
           nextChanges.push(rawChange);
         } else {
           captureNeedsData(rawChange);
           if (claimId.length > 0) {
             droppedAddClaimIds.add(claimId);
+            if (isRivalOrExplanation) {
+              droppedRivalClaimIds.add(claimId);
+              collectProposedEvidenceCheckIds(rawChange, droppedRivalCheckIds);
+            }
           }
           modified = true;
         }
@@ -1804,8 +2221,48 @@ async function prepareTargetModeWorkerProposal(
   };
 
   if (Array.isArray(parsed.checks)) {
-    for (const rawCheck of parsed.checks) {
+    interface SurvivingCheckEntry {
+      rawCheck: Record<string, unknown>;
+      linksTarget: boolean;
+      linksKeptSide: boolean;
+      targetsOrDefaultsToTarget: boolean;
+    }
+
+    const survivingEntries: SurvivingCheckEntry[] = [];
+    for (let checkIdx = 0; checkIdx < parsed.checks.length; checkIdx += 1) {
+      const rawCheck = parsed.checks[checkIdx];
       if (!isPlainObject(rawCheck)) continue;
+
+      const originalIds = new Set<string>();
+      if (Array.isArray(rawCheck.targetClaimIds)) {
+        for (const cid of rawCheck.targetClaimIds) {
+          if (typeof cid === "string" && cid.trim().length > 0) {
+            originalIds.add(cid.trim());
+          }
+        }
+      }
+      if (Array.isArray(rawCheck.targetLinks)) {
+        for (const link of rawCheck.targetLinks) {
+          if (isPlainObject(link) && typeof link.claimId === "string" && link.claimId.trim().length > 0) {
+            originalIds.add(link.claimId.trim());
+          }
+        }
+      }
+
+      // Never discard a rival claim while silently reassigning its check to targetClaimId.
+      const rawCheckId = typeof rawCheck.id === "string" ? rawCheck.id.trim() : "";
+      const exclusivelyTargetedDroppedRival =
+        (originalIds.size > 0 &&
+          !originalIds.has(targetClaimId) &&
+          Array.from(originalIds).every((cid) => droppedRivalClaimIds.has(cid))) ||
+        (originalIds.size === 0 &&
+          rawCheckId.length > 0 &&
+          droppedRivalCheckIds.has(rawCheckId) &&
+          !keptSideCheckIds.has(rawCheckId));
+      if (exclusivelyTargetedDroppedRival) {
+        modified = true;
+        continue;
+      }
 
       if (Array.isArray(rawCheck.targetClaimIds)) {
         const filteredIds = rawCheck.targetClaimIds.filter(
@@ -1848,17 +2305,75 @@ async function prepareTargetModeWorkerProposal(
       }
 
       const linksTarget = existingIds.has(targetClaimId);
-      const linksKeptSide = Array.from(existingIds).some((cid) => keptSideClaimIds.has(cid));
-      const isPlannedTestRole = (val: unknown): val is PlannedTestRole =>
-        val === "primary" || val === "control" || val === "break-it";
+      const linksKeptSide =
+        Array.from(existingIds).some((cid) => keptSideClaimIds.has(cid)) ||
+        (rawCheckId.length > 0 && keptSideCheckIds.has(rawCheckId));
+      survivingEntries.push({
+        rawCheck,
+        linksTarget,
+        linksKeptSide,
+        targetsOrDefaultsToTarget: linksTarget || !linksKeptSide,
+      });
+    }
+
+    // Identify which single surviving check targeting (or defaulting to) `targetClaimId` implements
+    // `plannedRole` (if any), so dropped rival checks and kept side-explanation checks never consume it,
+    // and an explicit "control", "break-it", or "context" check is NEVER promoted to "primary" by position.
+    const isProtectedNonPrimaryRole = (role: unknown): boolean =>
+      role === "control" || role === "break-it" || role === "context";
+    const hasProtectedTargetLinkRole = (rawCheck: Record<string, unknown>): boolean => {
+      if (!Array.isArray(rawCheck.targetLinks)) return false;
+      return rawCheck.targetLinks.some(
+        (link) =>
+          isPlainObject(link) &&
+          typeof link.claimId === "string" &&
+          link.claimId.trim() === targetClaimId &&
+          isProtectedNonPrimaryRole(link.role),
+      );
+    };
+    let plannedRoleCheckIndex = -1;
+    if (plannedRole !== undefined) {
+      for (let idx = 0; idx < survivingEntries.length; idx += 1) {
+        const entry = survivingEntries[idx]!;
+        if (!entry.targetsOrDefaultsToTarget) continue;
+        if (entry.rawCheck.role === plannedRole) {
+          if (plannedRole === "primary" && hasProtectedTargetLinkRole(entry.rawCheck)) continue;
+          plannedRoleCheckIndex = idx;
+          break;
+        }
+      }
+      if (plannedRoleCheckIndex === -1) {
+        for (let idx = 0; idx < survivingEntries.length; idx += 1) {
+          const entry = survivingEntries[idx]!;
+          if (!entry.targetsOrDefaultsToTarget) continue;
+          const rawRole = entry.rawCheck.role;
+          if (!isValidCheckRole(rawRole)) {
+            if (plannedRole === "primary" && hasProtectedTargetLinkRole(entry.rawCheck)) continue;
+            plannedRoleCheckIndex = idx;
+            break;
+          }
+          // Allow planned "control" / "break-it" tests to demote a default/misdeclared "primary" check,
+          // but never override an explicit "control", "break-it", or "context" role to "primary".
+          if (plannedRole !== "primary" && rawRole === "primary") {
+            plannedRoleCheckIndex = idx;
+            break;
+          }
+        }
+      }
+    }
+
+    const survivingChecks: unknown[] = [];
+    for (let entryIdx = 0; entryIdx < survivingEntries.length; entryIdx += 1) {
+      const { rawCheck, linksTarget, linksKeptSide } = survivingEntries[entryIdx]!;
+      const enforcedRoleForCheck: CheckRole | undefined =
+        plannedRole !== undefined && entryIdx === plannedRoleCheckIndex ? plannedRole : undefined;
+      const declaredCheckRole: CheckRole = isValidCheckRole(rawCheck.role) ? rawCheck.role : "primary";
 
       if (linksTarget) {
-        // When `plannedRole` is explicitly assigned (planner-generated test), enforce it on the
-        // link to `targetClaimId`. When `plannedRole` is undefined (user-added untagged test),
-        // preserve the worker's chosen evidence role ("primary" | "control" | "break-it").
-        const resolvedRole: PlannedTestRole =
-          plannedRole ?? (isPlannedTestRole(rawCheck.role) ? rawCheck.role : "primary");
-        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : resolvedRole;
+        // Apply plannedRole ONLY to the check implementing that planned test; preserve every valid
+        // declared role ("primary" | "replication" | "control" | "break-it" | "context") otherwise.
+        const resolvedRole: CheckRole = enforcedRoleForCheck ?? declaredCheckRole;
+        const checkRole: CheckRole = declaredCheckRole;
         const nextLinks: Array<Record<string, unknown>> = [];
         let linksChanged = false;
         let sawTargetLink = false;
@@ -1868,8 +2383,14 @@ async function prepareTargetModeWorkerProposal(
             if (!isPlainObject(link)) continue;
             if (typeof link.claimId === "string" && link.claimId.trim() === targetClaimId) {
               sawTargetLink = true;
-              const effectiveLinkRole: PlannedTestRole =
-                plannedRole ?? (isPlannedTestRole(link.role) ? link.role : resolvedRole);
+              const canEnforceOnLink =
+                enforcedRoleForCheck !== undefined &&
+                !(enforcedRoleForCheck === "primary" && isProtectedNonPrimaryRole(link.role));
+              const effectiveLinkRole: CheckRole = canEnforceOnLink
+                ? enforcedRoleForCheck
+                : isValidCheckRole(link.role)
+                  ? link.role
+                  : resolvedRole;
               if (link.role !== effectiveLinkRole) {
                 nextLinks.push({ ...link, claimId: targetClaimId, role: effectiveLinkRole });
                 linksChanged = true;
@@ -1903,15 +2424,14 @@ async function prepareTargetModeWorkerProposal(
           rawCheck.targetLinks = nextLinks;
           modified = true;
         }
-        if (plannedRole !== undefined && rawCheck.role !== plannedRole) {
-          rawCheck.role = plannedRole;
+        if (enforcedRoleForCheck !== undefined && rawCheck.role !== enforcedRoleForCheck) {
+          rawCheck.role = enforcedRoleForCheck;
           modified = true;
         }
       } else if (!linksKeptSide) {
-        const resolvedRole: PlannedTestRole =
-          plannedRole ?? (isPlannedTestRole(rawCheck.role) ? rawCheck.role : "primary");
+        const resolvedRole: CheckRole = enforcedRoleForCheck ?? declaredCheckRole;
         const nextLinks: Array<Record<string, unknown>> = [];
-        const checkRole = typeof rawCheck.role === "string" ? rawCheck.role : resolvedRole;
+        const checkRole: CheckRole = declaredCheckRole;
         if (Array.isArray(rawCheck.targetLinks)) {
           for (const link of rawCheck.targetLinks) {
             if (isPlainObject(link)) nextLinks.push(link);
@@ -1926,11 +2446,17 @@ async function prepareTargetModeWorkerProposal(
         nextLinks.push({ claimId: targetClaimId, role: resolvedRole });
         delete rawCheck.targetClaimIds;
         rawCheck.targetLinks = nextLinks;
-        if (plannedRole !== undefined && rawCheck.role !== plannedRole) {
-          rawCheck.role = plannedRole;
+        if (enforcedRoleForCheck !== undefined && rawCheck.role !== enforcedRoleForCheck) {
+          rawCheck.role = enforcedRoleForCheck;
         }
         modified = true;
       }
+
+      survivingChecks.push(rawCheck);
+    }
+    if (survivingChecks.length !== parsed.checks.length) {
+      parsed.checks = survivingChecks;
+      modified = true;
     }
   }
 
@@ -2373,6 +2899,7 @@ function buildStagingProtocolInstructions(
         targetClaimIds: ["existing-claim-id"],
         direction: "same | opposite",
         declaredInputs: ["dataset.csv"],
+        evidenceSourceKind: "measured | simulation | published-values",
         unitColumn: "sample_id",
         unitKind: "global | local",
         studyId: "optional-study-id",
@@ -2380,6 +2907,8 @@ function buildStagingProtocolInstructions(
         derivedFromHashes: [],
         scriptFile: "scripts/example-check-1.py",
         params: { threshold: 0.05 },
+        targetCheckId: "optional-primary-check-id-audited-by-break-it-or-control",
+        supersedesCheckId: "optional-failed-or-stale-check-id-being-retried",
         design: {
           input_csv: "dataset.csv",
           value_column: "outcome",
@@ -2392,6 +2921,31 @@ function buildStagingProtocolInstructions(
           },
           unit_column: "sample_id",
           group_columns: ["site"],
+          estimand: "mean-difference | adjusted | equivalence | non-parametric",
+          claimAssertion: "effect | no-difference | equivalence",
+          visit_column: "optional-repeated-measures-visit-column",
+          block_column: "optional-randomization-block-column",
+        },
+      },
+      {
+        id: "example-threshold-check-1",
+        kind: "data",
+        title: "Threshold comparison example",
+        role: "primary",
+        targetClaimIds: ["existing-claim-id"],
+        declaredInputs: ["dataset.csv"],
+        scriptFile: "scripts/example-threshold-check-1.py",
+        params: { dose_cutoff: 5.0 },
+        design: {
+          input_csv: "dataset.csv",
+          value_column: "outcome",
+          comparison: {
+            kind: "threshold",
+            threshold_column: "dose",
+            cutoff: 5.0,
+            cutoff_param: "dose_cutoff",
+          },
+          low_operator: "le",
         },
       },
       {
@@ -2453,7 +3007,7 @@ function buildStagingProtocolInstructions(
 
   parts.push(
     "Workspace and staging rules (strictly enforced):",
-    "- Read sources/ and DRAFT.md as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
+    "- Read DRAFT.md and the landed project state above as read-only inputs. Never modify project.json, claims.json, DRAFT.md, checks/, or sources/.",
     `- Write ALL outputs exclusively inside ${stagingRelDir}/:`,
     `  1. ${stagingRelDir}/${PROPOSAL_FILE} — a single UTF-8 JSON object matching the schema below.`,
     `  2. Any Python check scripts inside ${stagingRelDir}/${SCRIPTS_SUBDIR}/<check-id>.py (referenced by "scriptFile": "${SCRIPTS_SUBDIR}/<check-id>.py").`,
@@ -2463,7 +3017,10 @@ function buildStagingProtocolInstructions(
     "- Set `result.needsData` (non-empty string) when available data cannot decide the test and describe what measurement is missing.",
     "- `result.details` MUST be a JSON object (`{ ... }`) or omitted — never a list, string, or null. When a check uses GPU/hardware acceleration (e.g. PyTorch `mps` or `cuda`), report the actual selected device string in `result.details.device` (e.g. `\"mps\"`, `\"cuda\"`, or `\"cpu\"`).",
     figureRuleLine,
-    "- Whenever a primary data check runs a `two-group` (`{ kind: \"two-group\", condition_column, group_a, group_b, control_label? }`) or `threshold` (`{ kind: \"threshold\", threshold_column, cutoff }`) comparison on a CSV or TSV, declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, optional `group_columns` max 3) matching exact table column names and values so deterministic Break-It checks can run automatically.",
+    "- Whenever a primary data check runs a `two-group` (`{ kind: \"two-group\", condition_column, group_a, group_b, control_label? }`) or `threshold` (`{ kind: \"threshold\", threshold_column, cutoff, cutoff_param? }`) comparison on a CSV or TSV, declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, optional `group_columns` max 3) matching exact table column names and values so deterministic Break-It checks can run accurately. Populate optional design fields only when applicable: `estimand` (`\"mean-difference\" | \"adjusted\" | \"equivalence\" | \"non-parametric\"` matching the estimator), `claimAssertion` (`\"effect\" | \"no-difference\" | \"equivalence\"` matching the claim), `visit_column` (repeated-measures timepoint column when units recur), `block_column` (randomization block column for blocked permutations, not general subgroup columns), and on `threshold` designs only: `comparison.cutoff_param` (exact numeric key in `params` controlling the cutoff) and `low_operator` (`\"lt\"` for `< cutoff` or `\"le\"` for `<= cutoff`).",
+    "- When retrying a failed or stale check on an existing claim with a replacement check of the same kind and role, set `supersedesCheckId` to the older failed/stale check's ID.",
+    "- For `role: \"break-it\"` or `role: \"control\"` data checks auditing a specific primary/replication check, set `targetCheckId` to that audited primary's ID and declare at least one of its verified measured input files (untargeted stress tests remain valid when they share a verified measured input file with an active supporting primary).",
+    "- Every `add-claim` proposing a direct measurement finding with `kind: \"data\"` checks (not an untested hypothesis with `proposedNeedsData`) MUST link at least one check with `role: \"primary\"` or `\"replication\"` (never auxiliary-only `\"context\"`/`\"control\"`/`\"break-it\"` links). Tag zero-input simulations or published-value scripts with `evidenceSourceKind: \"simulation\" | \"published-values\"` (only empirical scripts reading verified tabular/binary data files earn measured support). Never set `refutesClaimOnFailure: true` on agent checks.",
     "- VERDICT & PREDICTION ALIGNMENT (strictly enforced): `result.verdict` (`\"supports\" | \"contradicts\" | \"inconclusive\"`) and `predicts` are graded against the **linked claim's own text**, NOT against the overarching research question. For a brand-new `add-claim` in this proposal: (a) **preferred for observed or null findings** — state what the data actually showed (e.g. \"Summary target conservation adds no signal beyond sequence pairing (`-0.0012` AUROC)\") and set `result.verdict = \"supports\"` (omit `predicts` on descriptive audits, or set `predicts` bounds matching the claim's stated direction); (b) only use `verdict: \"contradicts\"` (or an unmet `predicts` range) when the claim's own prose states the positive hypothesis being refuted (e.g. \"Summary target conservation improves binding prediction over sequence alone\" → Rejected). NEVER pair `verdict: \"contradicts\"` or an unmet `predicts` with claim text that already states the null/negative result.",
     "- When a check tests a quantitative hypothesis (especially discriminating between rivals) and you declare `predicts: { metric, low, high }` on a link, your Python script MUST report a matching interval in `result.intervals[metric]` (`{ \"low\": <num>, \"high\": <num> }`; for exact zero-variance metrics use `{ \"low\": val, \"high\": val }`), or the evaluator will grade that link as `inconclusive` (inside → supports, outside → contradicts, straddling → inconclusive).",
     "- Python check scripts may implement standard robustness checks: leave-one-group-out, cutoff sweep, duplicate rows, permutation, negative control, and subgroup reversal.",
@@ -2508,7 +3065,7 @@ function buildRepairPrompt(
   ].join("\n");
 }
 
-function summarizeCsvBuffer(buffer: Buffer, delimiter: "," | "\t" = ","): string {
+function summarizeCsvBuffer(buffer: Buffer, delimiter: TabularDelimiter = ","): string {
   const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
   const rawText = buffer.toString("utf8");
   const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
@@ -2584,11 +3141,14 @@ const QUICK_INSPECT_HEAD_BYTES = 64 * 1024;
 const MAX_QUICK_HASH_BYTES = 64 * 1024 * 1024;
 const MAX_SOURCE_INSPECT_CACHE_ENTRIES = 2048;
 const MAX_CSV_PROFILE_CACHE_ENTRIES = 1024;
+const MAX_PDF_INFO_CACHE_ENTRIES = 512;
+const MAX_PDF_TEXT_CACHE_ENTRIES = 512;
 const MAX_TEXT_PASSAGE_VERIFY_BYTES = 16 * 1024 * 1024;
 
 interface CachedQuickSourceEntry {
   sizeBytes: number;
   kind: V2SourceInfo["kind"];
+  fileKind: InputFileKind;
   sha256?: string;
   summary: string;
   columns?: string[];
@@ -2596,6 +3156,17 @@ interface CachedQuickSourceEntry {
 
 const quickSourceInspectCache = new Map<string, CachedQuickSourceEntry>();
 const csvProfileCache = new Map<string, CsvProfile>();
+const pdfInfoPageCountCache = new Map<string, number>();
+const pdfPageTextCache = new Map<string, string>();
+
+function getBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
 
 function putBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
   if (cache.has(key)) {
@@ -2648,35 +3219,55 @@ function formatByteSizeLabel(sizeBytes: number): string {
 }
 
 /**
- * Inspects `sources/` inside `projectDir` quickly, returning metadata, SHA-256 hashes (for files
- * up to 64 MiB), origin (`local` | `fetched`), `fetchedMeta`, and concise per-file summaries
- * (e.g. "CSV · 144 rows · 7 cols", "TSV · 42 rows · 5 cols", or "PDF").
- * Caches per-file disk metadata by `(resolvedPath, mtimeMs, size)` and reads only a bounded 64 KiB
- * head slice so huge/multi-GiB files never throw `ERR_FS_FILE_TOO_LARGE`.
+ * Counts source files under `sources/` inside `projectDir` without reading `project.json`,
+ * hashing files, or parsing CSVs.
  */
-export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceInfo[]> {
+export async function countSourcesQuick(projectDir: string): Promise<number> {
+  const sourcesReal = await resolveValidatedSourcesDir(projectDir);
+  if (sourcesReal === undefined) {
+    return 0;
+  }
+  const collected = await walkSafeSourcesDir(sourcesReal);
+  return collected.length;
+}
+
+/**
+ * Inspects `sources/` inside `projectDir` quickly, returning metadata, SHA-256 hashes (stream-hashed
+ * and cached by `(resolvedPath, mtimeMs, size)` even for files > 64 MiB), origin (`local` | `fetched`),
+ * `fetchedMeta`, and concise per-file summaries (e.g. "CSV · 144 rows · 7 cols", "TSV · 42 rows · 5 cols", or "PDF").
+ * Reads only a bounded 64 KiB head slice for classification/sniffing so huge/multi-GiB files never throw `ERR_FS_FILE_TOO_LARGE`.
+ */
+export async function inspectSourcesQuick(
+  projectDir: string,
+  options?: { fetchedSources?: readonly FetchedSourceRecord[] },
+): Promise<V2SourceInfo[]> {
   const sourcesReal = await resolveValidatedSourcesDir(projectDir);
   if (sourcesReal === undefined) {
     return [];
   }
 
   const fetchedByRelPath = new Map<string, FetchedSourceRecord>();
-  try {
-    const project = await readProject(projectDir);
-    for (const rec of project.fetchedSources ?? []) {
+  if (options?.fetchedSources !== undefined) {
+    for (const rec of options.fetchedSources) {
       fetchedByRelPath.set(rec.relPath, rec);
     }
-  } catch (err) {
-    // Allow inspecting a disposable workspace or sources-only folder that has no project.json.
-    if (!(err instanceof ProjectNotFoundError) && !isErrnoWithCode(err, "ENOENT")) {
-      throw err;
+  } else {
+    try {
+      const project = await readProject(projectDir);
+      for (const rec of project.fetchedSources ?? []) {
+        fetchedByRelPath.set(rec.relPath, rec);
+      }
+    } catch (err) {
+      // Allow inspecting a disposable workspace or sources-only folder that has no project.json.
+      if (!(err instanceof ProjectNotFoundError) && !isErrnoWithCode(err, "ENOENT")) {
+        throw err;
+      }
     }
   }
 
   const collected = await walkSafeSourcesDir(sourcesReal);
 
-  const results: V2SourceInfo[] = [];
-  for (const { relPath: relName, fullPath } of collected) {
+  const settled = await runWithConcurrency(collected, 8, async ({ relPath: relName, fullPath }): Promise<V2SourceInfo | undefined> => {
     const ext = path.extname(relName).toLowerCase();
     const kind: V2SourceInfo["kind"] =
       ext === ".pdf" ? "pdf" : ext === ".csv" ? "csv" : ext === ".tsv" ? "tsv" : "other";
@@ -2686,45 +3277,44 @@ export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceI
     try {
       const fileStat = await stat(fullPath);
       const cacheKey = `${fullPath}\0${fileStat.mtimeMs}\0${fileStat.size}`;
-      let cached = quickSourceInspectCache.get(cacheKey);
+      let cached = getBoundedCacheEntry(quickSourceInspectCache, cacheKey);
       if (cached === undefined) {
         const isSmallFile = fileStat.size <= QUICK_INSPECT_HEAD_BYTES;
         const readLimit = Math.min(fileStat.size, QUICK_INSPECT_HEAD_BYTES);
         const headBuffer = await readBoundedFileHead(fullPath, readLimit);
 
-        let sha256: string | undefined;
-        if (isSmallFile) {
-          sha256 = createHash("sha256").update(headBuffer).digest("hex");
-        } else if (fileStat.size <= MAX_QUICK_HASH_BYTES) {
-          sha256 = await hashFileStreaming(fullPath);
-        }
+        const sha256: string = isSmallFile
+          ? createHash("sha256").update(headBuffer).digest("hex")
+          : await sha256File(fullPath);
 
         let summary: string;
         let columns: string[] | undefined;
-        if (isTabularSourceFile(relName)) {
-          const formatLabel = kind === "tsv" ? "TSV" : "CSV";
-          const delimiter: "," | "\t" = kind === "tsv" ? "\t" : ",";
+        const fileKind = await classifyInputFileFromPath(fullPath, relName);
+        if (fileKind === "tabular" || isTabularSourceFile(relName)) {
+          let formatLabel = kind === "tsv" ? "TSV" : "CSV";
           if (isSmallFile) {
             try {
-              const profile = profileCsvBuffer(relName, headBuffer, delimiter);
+              const profile = await profileCsvFile(fullPath, relName);
+              formatLabel = profile.delimiter === "\t" || kind === "tsv" ? "TSV" : "CSV";
               columns = profile.columns.map((c) => c.name);
               const colCount = profile.columns.length;
               const rowCount = profile.rowCount;
               summary = `${formatLabel} · ${rowCount} ${rowCount === 1 ? "row" : "rows"} · ${colCount} ${colCount === 1 ? "col" : "cols"}`;
             } catch {
               try {
-                const parsedHeaders = await readCsvHeaderStreaming(fullPath, relName, delimiter);
+                const parsedHeaders = await readCsvHeaderStreaming(fullPath, relName);
                 columns = parsedHeaders.length > 0 ? parsedHeaders : undefined;
               } catch {
                 columns = undefined;
               }
-              summary = summarizeCsvBuffer(headBuffer, delimiter);
+              const fallbackDelim: TabularDelimiter = sniffTabularDelimiter(headBuffer.toString("utf8"), relName);
+              summary = summarizeCsvBuffer(headBuffer, fallbackDelim);
             }
           } else {
             // Parse the header row and stream exact row counts independently so a quoted multiline
             // field crossing the 64 KiB boundary in data rows never drops column names or row counts.
             try {
-              const parsedHeaders = await readCsvHeaderStreaming(fullPath, relName, delimiter);
+              const parsedHeaders = await readCsvHeaderStreaming(fullPath, relName);
               columns = parsedHeaders.length > 0 ? parsedHeaders : undefined;
             } catch {
               columns = undefined;
@@ -2732,7 +3322,7 @@ export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceI
             let rowCount: number | undefined;
             if (fileStat.size <= MAX_QUICK_HASH_BYTES) {
               try {
-                rowCount = await countCsvDataRowsStreaming(fullPath, delimiter);
+                rowCount = await countCsvDataRowsStreaming(fullPath);
               } catch {
                 rowCount = undefined;
               }
@@ -2758,6 +3348,7 @@ export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceI
         cached = {
           sizeBytes: fileStat.size,
           kind,
+          fileKind,
           ...(sha256 !== undefined ? { sha256 } : {}),
           summary,
           ...(columns !== undefined ? { columns } : {}),
@@ -2765,65 +3356,88 @@ export async function inspectSourcesQuick(projectDir: string): Promise<V2SourceI
         putBoundedCacheEntry(quickSourceInspectCache, cacheKey, cached, MAX_SOURCE_INSPECT_CACHE_ENTRIES);
       }
 
-      results.push({
+      return {
         name: relName,
         sizeBytes: cached.sizeBytes,
         kind: cached.kind,
+        fileKind: cached.fileKind,
         ...(cached.sha256 !== undefined ? { sha256: cached.sha256 } : {}),
         summary: cached.summary,
         ...(cached.columns !== undefined ? { columns: [...cached.columns] } : {}),
         origin,
         ...(fetchedMeta !== undefined ? { fetchedMeta } : {}),
-      });
+      };
     } catch (err) {
       if (isErrnoWithCode(err, "ENOENT")) {
-        continue;
+        return undefined;
       }
       const fallbackLabel = kind === "pdf" ? "PDF" : ext.length > 1 ? ext.slice(1).toUpperCase() : "File";
-      results.push({
+      return {
         name: relName,
         sizeBytes: 0,
         kind,
         summary: `${fallbackLabel} (unreadable)`,
         origin,
         ...(fetchedMeta !== undefined ? { fetchedMeta } : {}),
-      });
+      };
+    }
+  });
+
+  const results: V2SourceInfo[] = [];
+  for (const outcome of settled) {
+    if (outcome.status === "fulfilled" && outcome.value !== undefined) {
+      results.push(outcome.value);
     }
   }
-
   return results;
 }
 
-async function profileProjectCsvSources(sourcesRootDir: string): Promise<{
+async function profileProjectCsvSources(
+  sourcesRootDir: string,
+  sources?: readonly V2SourceInfo[],
+): Promise<{
   profiles: CsvProfile[];
   byName: Map<string, CsvProfile>;
   errorsByName: Map<string, string>;
 }> {
-  const sources = await inspectSourcesQuick(sourcesRootDir);
+  const resolvedSources = sources ?? (await inspectSourcesQuick(sourcesRootDir));
+  const tabularSources = resolvedSources.filter(
+    (src) => src.fileKind === "tabular" || isTabularSourceFile(src.name),
+  );
+  const settled = await runWithConcurrency(
+    tabularSources,
+    8,
+    async (src): Promise<{ name: string; profile?: CsvProfile; error?: string }> => {
+      try {
+        const fullPath = await verifySourceRegularFile(sourcesRootDir, src.name, `source table "${src.name}"`);
+        const fileStat = await stat(fullPath);
+        const cacheKey = `${fullPath}\0${fileStat.mtimeMs}\0${fileStat.size}`;
+        let profile = getBoundedCacheEntry(csvProfileCache, cacheKey);
+        if (profile === undefined) {
+          if (fileStat.size <= MAX_CSV_PROFILE_FULL_BYTES) {
+            profile = await profileCsvFile(fullPath, src.name);
+          } else {
+            profile = await profileCsvFileStreaming(fullPath, src.name);
+          }
+          putBoundedCacheEntry(csvProfileCache, cacheKey, profile, MAX_CSV_PROFILE_CACHE_ENTRIES);
+        }
+        const resolvedProfile = profile.fileName === src.name ? profile : { ...profile, fileName: src.name };
+        return { name: src.name, profile: resolvedProfile };
+      } catch (err) {
+        return { name: src.name, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
   const profiles: CsvProfile[] = [];
   const byName = new Map<string, CsvProfile>();
   const errorsByName = new Map<string, string>();
-  for (const src of sources) {
-    if (!isTabularSourceFile(src.name)) continue;
-    try {
-      const fullPath = await verifySourceRegularFile(sourcesRootDir, src.name, `source table "${src.name}"`);
-      const fileStat = await stat(fullPath);
-      const cacheKey = `${fullPath}\0${fileStat.mtimeMs}\0${fileStat.size}`;
-      let profile = csvProfileCache.get(cacheKey);
-      if (profile === undefined) {
-        const delimiter: "," | "\t" = src.kind === "tsv" ? "\t" : ",";
-        if (fileStat.size <= MAX_CSV_PROFILE_FULL_BYTES) {
-          profile = await profileCsvFile(fullPath, src.name, delimiter);
-        } else {
-          profile = await profileCsvFileStreaming(fullPath, src.name, delimiter);
-        }
-        putBoundedCacheEntry(csvProfileCache, cacheKey, profile, MAX_CSV_PROFILE_CACHE_ENTRIES);
-      }
-      const resolvedProfile = profile.fileName === src.name ? profile : { ...profile, fileName: src.name };
-      profiles.push(resolvedProfile);
-      byName.set(src.name, resolvedProfile);
-    } catch (err) {
-      errorsByName.set(src.name, err instanceof Error ? err.message : String(err));
+  for (const outcome of settled) {
+    if (outcome.status !== "fulfilled") continue;
+    if (outcome.value.profile !== undefined) {
+      profiles.push(outcome.value.profile);
+      byName.set(outcome.value.name, outcome.value.profile);
+    } else if (outcome.value.error !== undefined) {
+      errorsByName.set(outcome.value.name, outcome.value.error);
     }
   }
   return { profiles, byName, errorsByName };
@@ -2842,6 +3456,8 @@ interface ValidatedDataCheckSpec {
   links: AppendCheckLink[];
   newClaimLinks: NewClaimForwardedLink[];
   declaredInputs: string[];
+  evidenceSourceKind?: EvidenceSourceKind;
+  inputFileKinds: Record<string, InputFileKind>;
   unitColumn?: string;
   unitKind?: DataUnitKind;
   studyId?: string;
@@ -2853,6 +3469,10 @@ interface ValidatedDataCheckSpec {
   environment?: CheckEnvironmentSpec;
   summary?: string;
   refutesClaimOnFailure?: boolean;
+  supersedesCheckId?: string;
+  supersedesMeta?: CheckSupersedesMeta;
+  expectedSupersededBreakItKind?: V2DeterministicBreakItKind;
+  targetCheckId?: string;
 }
 
 interface ValidatedPassageCheckSpec {
@@ -2871,22 +3491,57 @@ interface ValidatedPassageCheckSpec {
   verdict: Exclude<CheckVerdict, "stale" | "failed">;
   summary: string;
   refutesClaimOnFailure?: boolean;
+  supersedesCheckId?: string;
+  supersedesMeta?: CheckSupersedesMeta;
 }
 
 type ValidatedCheckSpec = ValidatedDataCheckSpec | ValidatedPassageCheckSpec;
 
-export function normalizePassageText(text: string): string {
-  return text
+const SUPERSCRIPT_CHAR_MAP: Readonly<Record<string, string>> = {
+  "\u2070": "0",
+  "\u00b9": "1",
+  "\u00b2": "2",
+  "\u00b3": "3",
+  "\u2074": "4",
+  "\u2075": "5",
+  "\u2076": "6",
+  "\u2077": "7",
+  "\u2078": "8",
+  "\u2079": "9",
+  "\u207a": "+",
+  "\u207b": "-",
+};
+
+function normalizeUnicodeSuperscripts(text: string): string {
+  // Convert Unicode superscript runs (e.g. "10⁵" -> "10^5", "10⁻⁵" -> "10^-5")
+  // BEFORE NFKC normalization so NFKC never collapses "10⁵" into "105".
+  return text.replace(/[\u2070\u00b9\u00b2\u00b3\u2074-\u2079\u207a\u207b]+/g, (run) => {
+    const ascii = Array.from(run, (ch) => SUPERSCRIPT_CHAR_MAP[ch] ?? ch).join("");
+    return `^${ascii}`;
+  });
+}
+
+function normalizePassageCasePreserving(text: string, preserveHyphenWraps = false): string {
+  const withSuperscripts = normalizeUnicodeSuperscripts(text)
     .normalize("NFKC")
-    .replace(/\u00ad\s*\r?\n\s*/g, "")
-    .replace(/(\p{L})[\u2010\u2011-]\s*\r?\n\s*(\p{L})/gu, "$1$2")
+    .replace(/\u00b5/g, "\u03bc") // Unify micro sign (µ) with Greek mu (μ) while keeping M vs m case-sensitive.
+    .replace(/\u00ad\s*\r?\n\s*/g, "");
+  const hyphenHandled = preserveHyphenWraps
+    ? withSuperscripts.replace(/([\p{L}\p{N}])[\u2010\u2011-]\s*\r?\n\s*([\p{L}\p{N}])/gu, "$1-$2")
+    : withSuperscripts
+        .replace(/(\p{L})[\u2010\u2011-]\s*\r?\n\s*(\p{L})/gu, "$1$2")
+        .replace(/([\p{L}\p{N}])[\u2010\u2011-]\s*\r?\n\s*([\p{L}\p{N}])/gu, "$1-$2");
+  return hyphenHandled
     .replace(/\u00ad/g, "")
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/[\u2010\u2011\u2013\u2014\u2212]/g, "-")
     .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
+    .trim();
+}
+
+export function normalizePassageText(text: string): string {
+  return normalizePassageCasePreserving(text, false).toLowerCase();
 }
 
 export function normalizePassageWords(text: string): string {
@@ -2895,49 +3550,1102 @@ export function normalizePassageWords(text: string): string {
     .replace(/\u2265/g, ">=")
     .replace(/(?<=[\p{L}])\.|\.(?!\p{N})/gu, " ")
     .replace(/(?<!\p{N}),|,(?!\p{N})/gu, " ")
-    .replace(/[^\p{L}\p{N}.,+\-\u00b1<>=%]+/gu, " ")
+    .replace(/[^\p{L}\p{N}.,+\-\u00b1<>=%^]+/gu, " ")
     .replace(/(<=|>=|[<>=\u00b1])/g, " $1 ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-const STARTS_WITH_SIGNED_DIGIT = /^[+\-\u00b1]?\d/;
+function collapseSplitNumericSignsAndPercent(text: string): string {
+  // 1. Normalize numeric range dashes ("5 - 10", "0.01 - 0.05") into compact "5-10" BEFORE unary sign
+  //    collapse so a range dash is NEVER misparsed as a unary negative sign ("5 -10").
+  const normalizedRanges = text.replace(/(\d)\s*-\s*(\d)/g, "$1-$2");
+  // 2. Collapse split unary +/- signs ONLY when not preceded by a digit or "%" (e.g. "was - 5" -> "was -5",
+  //    "p = - 0.3" -> "p = -0.3", never "5% - 10%" -> "5% -10%").
+  const collapsedSigns = normalizedRanges.replace(
+    /(^|[\s([{:;=<>±])([+-])\s+(\d)/g,
+    (full, lead: string, sign: string, digit: string, offset: number, src: string) => {
+      let prevIdx = offset + lead.length - 1;
+      while (prevIdx >= 0 && /\s/.test(src[prevIdx]!)) {
+        prevIdx -= 1;
+      }
+      if (prevIdx >= 0 && /[\d%]/.test(src[prevIdx]!)) {
+        return full;
+      }
+      return `${lead}${sign}${digit}`;
+    },
+  );
+  return collapsedSigns.replace(/(\d)\s+%/g, "$1%");
+}
+
+const STARTS_WITH_SIGNED_DIGIT = /^(?:[+\-\u00b1]\s*)?\d/;
+const STARTS_WITH_SIGN = /^[+\-\u00b1]/;
 const ENDS_WITH_DIGIT = /\d$/;
-const NUMERIC_PREFIX_PATTERN = /(?:[\d.]|\d,|\d[eE][+-]?|[+\-\u00b1]\s*)$/;
-const NUMERIC_SUFFIX_PATTERN = /^(?:[\d.]|,\d|[eE][+-]?\d|\s*%)/;
+const NUMERIC_PREFIX_PATTERN = /(?:[\d.^]|\d,|\d[eE][+-]?|[+\-\u00b1]\s*)$/;
+const RANGE_DASH_PREFIX_PATTERN = /[\d%]\s*$/;
+const NUMERIC_SUFFIX_PATTERN = /^(?:[\d.^]|,\d|[eE][+-]?\d|\s*%)/;
 const STARTS_WITH_LETTER = /^\p{L}/u;
 const ENDS_WITH_LETTER = /\p{L}$/u;
 const WORD_CHAR_BEFORE_PATTERN = /[\p{L}\p{N}_]$/u;
 const WORD_CHAR_AFTER_PATTERN = /^[\p{L}\p{N}_]/u;
 
-export function includesWithNumericBoundaries(haystack: string, needle: string): boolean {
-  if (needle.length === 0) return false;
+function findAllBoundaryMatches(haystack: string, needle: string): Array<{ start: number; end: number }> {
+  if (needle.length === 0) return [];
   const checkStart = STARTS_WITH_SIGNED_DIGIT.test(needle);
+  const startsWithExplicitSign = STARTS_WITH_SIGN.test(needle);
   const checkEnd = ENDS_WITH_DIGIT.test(needle);
   const checkAlphaStart = STARTS_WITH_LETTER.test(needle);
   const checkAlphaEnd = ENDS_WITH_LETTER.test(needle);
 
+  const matches: Array<{ start: number; end: number }> = [];
   let fromIndex = 0;
   while (fromIndex <= haystack.length - needle.length) {
     const idx = haystack.indexOf(needle, fromIndex);
-    if (idx === -1) return false;
+    if (idx === -1) break;
 
     const prefix = idx > 0 ? haystack.slice(0, idx) : "";
     const suffix = idx + needle.length < haystack.length ? haystack.slice(idx + needle.length) : "";
 
     const startOk =
-      (!checkStart || prefix.length === 0 || !NUMERIC_PREFIX_PATTERN.test(prefix)) &&
+      (!checkStart ||
+        prefix.length === 0 ||
+        (!NUMERIC_PREFIX_PATTERN.test(prefix) &&
+          (!startsWithExplicitSign || !RANGE_DASH_PREFIX_PATTERN.test(prefix)))) &&
       (!checkAlphaStart || prefix.length === 0 || !WORD_CHAR_BEFORE_PATTERN.test(prefix));
     const endOk =
       (!checkEnd || suffix.length === 0 || !NUMERIC_SUFFIX_PATTERN.test(suffix)) &&
       (!checkAlphaEnd || suffix.length === 0 || !WORD_CHAR_AFTER_PATTERN.test(suffix));
 
     if (startOk && endOk) {
-      return true;
+      matches.push({ start: idx, end: idx + needle.length });
     }
     fromIndex = idx + 1;
   }
+  return matches;
+}
+
+export function includesWithNumericBoundaries(haystack: string, needle: string): boolean {
+  return findAllBoundaryMatches(haystack, needle).length > 0;
+}
+
+const CASE_SENSITIVE_UNIT_LOWER_SET: ReadonlySet<string> = new Set([
+  "mm",
+  "um",
+  "μm",
+  "nm",
+  "pm",
+  "fm",
+  "ml",
+  "ul",
+  "μl",
+  "nl",
+  "dl",
+  "ph",
+  "pka",
+  "pkb",
+  "pi",
+  "kda",
+  "mda",
+  "da",
+  "hz",
+  "mhz",
+  "khz",
+  "ghz",
+  "thz",
+  "ev",
+  "kev",
+  "mev",
+  "gev",
+  "tev",
+  "mv",
+  "kv",
+  "mw",
+  "kw",
+  "gw",
+  "ma",
+  "ua",
+  "μa",
+  "na",
+  "pa",
+  "ms",
+  "us",
+  "μs",
+  "ns",
+  "pf",
+  "nf",
+  "uf",
+  "μf",
+  "mpa",
+  "kpa",
+  "gpa",
+  "kj",
+  "mj",
+  "kcal",
+  "cal",
+  "mbq",
+  "kbq",
+  "gbq",
+  "mgy",
+  "gy",
+  "msv",
+  "sv",
+  "mci",
+  "uci",
+  "μci",
+  "kb",
+  "mb",
+  "gb",
+  "tb",
+  "cfu",
+  "pfu",
+  "iu",
+]);
+
+function extractCaseSensitiveUnitSequence(casePreservingText: string): string[] {
+  const units: string[] = [];
+  // Match multi-letter scientific unit tokens (including slash-separated components like mg/mL)
+  // and single-letter scientific units immediately following a numeric value (e.g. "10 M" vs "10 m").
+  const tokenRe = /(\d(?:\.\d+)?(?:[eE][+-]?\d+)?(?:\^[+-]?\d+)?)\s*([MmLlCcKkWwVvAaJjNnSsTt])(?![A-Za-zμ])|(?<![A-Za-zμ])([A-Za-zμ]{2,5})(?![A-Za-zμ])/g;
+  for (const match of casePreservingText.matchAll(tokenRe)) {
+    if (match[2] !== undefined) {
+      units.push(match[2]);
+    } else if (match[3] !== undefined && CASE_SENSITIVE_UNIT_LOWER_SET.has(match[3].toLowerCase())) {
+      units.push(match[3]);
+    }
+  }
+  return units;
+}
+
+function findCaseSensitiveUnitMismatch(sourceSlice: string, quoteText: string): string | undefined {
+  const quoteUnits = extractCaseSensitiveUnitSequence(quoteText);
+  if (quoteUnits.length === 0) return undefined;
+  const sourceUnits = extractCaseSensitiveUnitSequence(sourceSlice);
+  if (sourceUnits.length !== quoteUnits.length) {
+    // Compare by lowercased sequence when extra surrounding punctuation/words shifted count slightly.
+    const sourceByLower = new Map<string, string[]>();
+    for (const u of sourceUnits) {
+      const k = u.toLowerCase();
+      const arr = sourceByLower.get(k);
+      if (arr) arr.push(u);
+      else sourceByLower.set(k, [u]);
+    }
+    const cursorByLower = new Map<string, number>();
+    for (const qu of quoteUnits) {
+      const k = qu.toLowerCase();
+      const arr = sourceByLower.get(k);
+      const idx = cursorByLower.get(k) ?? 0;
+      cursorByLower.set(k, idx + 1);
+      if (arr && idx < arr.length && arr[idx] !== qu) {
+        return `scientific unit case mismatch ("${qu}" in quote vs "${arr[idx]}" in source)`;
+      }
+    }
+    return undefined;
+  }
+  for (let i = 0; i < quoteUnits.length; i += 1) {
+    const qu = quoteUnits[i]!;
+    const su = sourceUnits[i]!;
+    if (qu.toLowerCase() === su.toLowerCase() && qu !== su) {
+      return `scientific unit case mismatch ("${qu}" in quote vs "${su}" in source)`;
+    }
+  }
+  return undefined;
+}
+
+const BARE_STAT_FRAGMENT_PATTERN =
+  /^(?:[pqrn]|r\^?2|ci|or|hr|rr|auc|auroc|f1|sd|se|sem|iqr|fc|log2fc)\s*(?:<=|>=|<|>|=|\u00b1)\s*[+-]?\d[\d.,eE^+-]*%?$/i;
+
+function validatePassageQuoteLength(
+  quote: string,
+  figureOrTable?: string,
+): { ok: true } | { ok: false; reason: string } {
+  const trimmed = quote.trim();
+  const normalizedWords = normalizePassageWords(trimmed);
+  if (normalizedWords.length === 0) {
+    return { ok: false, reason: "passage quote is empty after normalization" };
+  }
+  if (BARE_STAT_FRAGMENT_PATTERN.test(normalizedWords)) {
+    return {
+      ok: false,
+      reason: `passage quote "${trimmed}" is a bare statistical fragment without scientific context`,
+    };
+  }
+  const substantiveTokens = normalizedWords
+    .split(/\s+/)
+    .filter((tok) => /[\p{L}\p{N}]/u.test(tok) && (tok.length >= 2 || /\d/.test(tok)));
+
+  const hasAnchor = typeof figureOrTable === "string" && figureOrTable.trim().length > 0;
+  if (hasAnchor) {
+    if (substantiveTokens.length >= 2 && trimmed.length >= 6) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      reason: `anchored table/figure quote "${trimmed}" is too short (requires at least 2 substantive tokens and 6 characters)`,
+    };
+  }
+
+  if (substantiveTokens.length >= 3 || trimmed.length >= 16) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    reason: `standalone passage quote "${trimmed}" is too short (requires at least 3 substantive tokens or 16 characters, or a figureOrTable anchor with context)`,
+  };
+}
+
+const FIGURE_OR_TABLE_ANCHOR_RE =
+  /^(?:(extended\s+data|supplementary|supp\.?)\s+)?(fig(?:ure|\.)?|tab(?:le|\.)?|panel|box|scheme|chart|plate)\s*([a-z]?\d+[a-z]?|s\d+[a-z]?|[ivxlcdm]+)\b/i;
+
+function pageContainsFigureOrTableAnchor(pageText: string, figureOrTable: string): boolean {
+  const trimmed = figureOrTable.trim();
+  if (trimmed.length === 0) return false;
+  const normalizedPage = normalizePassageText(pageText);
+  const normalizedAnchor = normalizePassageText(trimmed);
+  if (includesWithNumericBoundaries(normalizedPage, normalizedAnchor)) {
+    return true;
+  }
+  const wordPage = normalizePassageWords(pageText);
+  const wordAnchor = normalizePassageWords(trimmed);
+  if (wordAnchor.length > 0 && includesWithNumericBoundaries(wordPage, wordAnchor)) {
+    return true;
+  }
+  const parsed = FIGURE_OR_TABLE_ANCHOR_RE.exec(normalizedAnchor);
+  if (parsed !== null) {
+    const kindRaw = parsed[2]!.toLowerCase();
+    const idToken = parsed[3]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const kindGroup = kindRaw.startsWith("fig")
+      ? "(?:fig\\.?|figure)"
+      : kindRaw.startsWith("tab")
+        ? "(?:tab\\.?|table)"
+        : kindRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const flexibleRe = new RegExp(`(?<![\\p{L}\\p{N}])${kindGroup}\\s*${idToken}(?![\\p{L}\\p{N}])`, "iu");
+    if (flexibleRe.test(normalizedPage)) {
+      return true;
+    }
+  }
   return false;
+}
+
+const BENIGN_PREPOSITIONAL_WITHOUT_PATTERN =
+  /\bwithout\s+(?:(?:(?:further|additional|prior|previous|extra|covariate|statistical|baseline|formal|manual|explicit)\s+){0,2}(?:(?:adjustment|adjusting|stratification|stratifying|controlling|weighting|calibration|recalibration|normalization|normalizing|standardization)(?:\s+for\s+(?:age|sex|gender|baseline(?:\s+(?:values?|levels?|covariates?))?|covariates?|confounders?|batch|site|multiple\s+(?:testing|comparisons?))(?:\s*(?:,\s*(?:and\s+)?|\band\s+)(?:age|sex|gender|baseline(?:\s+(?:values?|levels?|covariates?))?|covariates?|confounders?|batch|site|multiple\s+(?:testing|comparisons?))){0,2})?|covariates?|filtering|batch\s+correction|imputation|outlier\s+removal|blinding|randomization|pruning|exclusion|transformation|restriction|pre-?training|augmentation|regularization|fine-?tuning|tuning|resampling|smoothing|trimming|scaling|training|pre-?treatment)|(?:prior|previous)\s+(?:treatment|therapy|chemotherapy|exposure|medication|surgery|intervention))\b/gi;
+
+const BENIGN_NON_NEGATION_PHRASE_PATTERN =
+  /\b(?:non-?invasive|non-?parametric|non-?inferior(?:ity)?|no\s+missing\s+(?:data|values)|no\s+(?:serious\s+|treatment-related\s+)?adverse\s+events?|not\s+applicable)\b/gi;
+
+const BENIGN_NULL_HYPOTHESIS_REJECTION_PATTERN =
+  /\b(?:the\s+)?(?:null\s+hypothes(?:is|es)|H\s*0|H0)\s+(?:was|were|is|are|has\s+been|have\s+been)\s+rejected\b/gi;
+
+const DIRECT_VERBAL_EFFECT_NEGATION_PATTERN =
+  /\b(?:did\s+not|does\s+not|do\s+not|was\s+not|were\s+not|is\s+not|are\s+not|has\s+not|have\s+not|had\s+not|will\s+not|would\s+not|should\s+not|could\s+not|cannot|can\s+not|can't|couldn't|wouldn't|shouldn't|didn't|doesn't|don't|wasn't|weren't|isn't|aren't|haven't|hasn't|hadn't|(?:was|were|is|are)\s+unable\s+to|none\s+of|\bnone\b|failed\s+to(?:\s+(?:show|demonstrate|find))?|fails\s+to|failing\s+to|did\s+not\s+support|does\s+not\s+support|not\s+significantly|not\s+(?:statistically\s+)?significant|no\s+significant(?:ly)?|non-?significant(?:ly)?|without\s+significant(?:ly)?|without\s+any|not\s+observed|did\s+not\s+reach\s+(?:statistical\s+)?significance|(?:little|no|insufficient|scant|limited|weak)\s+evidence|lack\s+of\s+evidence|lacked\s+evidence|(?:there\s+(?:was|were|is|are|has\s+been|have\s+been)|found|showed|observed|had|produced|detected|exhibited|demonstrated|revealed|saw|noted|reported|indicated|yielded)\s+no|no\s+(?:clear\s+|statistically\s+significant\s+)?(?:effect|difference|increase|decrease|change|association|correlation|benefit|improvement|reduction|enrichment|signal|gain)|never\s+(?:increased|decreased|showed|observed|reached|improved|reduced|achieved|produced))\b/i;
+
+const SENTENCE_REFUTATION_PATTERN =
+  /\b(?:(?:was|were|is|are|has\s+been|have\s+been|had\s+been)\s+(?:rejected|refuted|disprov(?:ed|en)|ruled\s+out|not\s+supported|not\s+confirmed|not\s+replicated)|ruled\s+out|disprov(?:ed|en)|refut(?:ed|es|ing)|could\s+not\s+be\s+confirmed|did\s+not\s+hold|(?:was|were|is|are|proved)\s+false)\b/i;
+
+const UNCERTAINTY_HEDGING_CUE_PATTERN =
+  /\b(?:(?:it\s+)?(?:remains?|is|are|was|were)\s+(?:unclear|uncertain|unknown|unresolved|unproven|unconfirmed|open\s+to\s+question|to\s+be\s+(?:determined|established|confirmed))|(?:unclear|uncertain|unknown|unresolved)\s+whether|whether|remains\s+to\s+be\s+(?:determined|established|confirmed)|may\s+not|might\s+not|not\s+yet\s+(?:established|confirmed|proven|known))\b/i;
+
+const CONTRAST_SCOPE_CUE_PATTERN =
+  /\b(?:whereas|however|although|though|yet|but|except|only\s+in|restricted\s+to|limited\s+to)\b/i;
+
+const AMBIGUOUS_NEGATION_CUE_PATTERN =
+  /\b(?:not|no|none|neither|nor|never|without|unable\s+to|can't|couldn't|wouldn't|shouldn't|doesn't|don't|didn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|hardly|barely|scarcely|(?:little|insufficient|scant|limited|weak)\s+evidence|lack(?:ed|s|ing)?|absence|absent|contrary\s+to|unlikely|doubtful|refut(?:ed|es|ing)?|contradict(?:ed|es|ing)?|non-?significant(?:ly)?|insignificant|failed|fails)\b/i;
+
+const PRECEDING_CONDITIONAL_FRAME_RE = /(?:^|[,;:]\s*)if\s*$/i;
+
+const SCIENTIFIC_ABBREVIATION_DOT_PATTERN =
+  /(?:^|[^\p{L}\p{N}])(?:approx|ca|cf|est|min|max|avg|std|vol|pp|p|tabs?|suppl?|figs?|eqs?|vs|et\s+al|al|e\.g|i\.e|dr|no|ref)\.$/iu;
+
+// Tier 1: Unambiguous nitric-oxide syntax (safe to strip without extra biochemical context,
+// once English negation-introducer and ALL-CAPS guards have passed).
+const NITRIC_OXIDE_SYNTHASE_AFTER_RE = /^(?:[ \t]+|-)synthase(?:-derived)?\b/i;
+const NITRIC_OXIDE_HYPHENATED_AFTER_RE = /^-(?:mediated|dependent|derived|releasing|induced|producing)\b/i;
+const NITRIC_OXIDE_UNAMBIGUOUS_SPACE_AFTER_RE = /^[ \t]+(?:scavengers?|bioavailability)\b/i;
+
+const NITRIC_OXIDE_SLASH_AFTER_RE = /^\/(?:cGMP|sGC|PKG|NOS|eNOS|iNOS|nNOS|ROS|O2|ONOO)\b/i;
+const NITRIC_OXIDE_SLASH_BEFORE_RE = /\b(?:eNOS|iNOS|nNOS|NOS|cGMP|sGC|PKG|ROS)\/$/i;
+
+// ALL-CAPS guard: uppercase "NO" followed by another ALL-CAPS word (e.g. "NO DONOR CELLS", "NO EFFECT")
+// is treated as English negation rather than nitric oxide (except exact slash/hyphen/synthase tokens).
+const NO_ALL_CAPS_FOLLOWING_RE = /^[ \t]+[A-Z]{2,}\b/;
+
+// Tier 2: Biochemical NO nouns requiring explicit nitric-oxide chemical context (or a direct
+// prenominal physiological/chemical modifier like "Endothelial NO levels"), NEVER at sentence
+// start, NEVER followed by "of" (which quantifies another substance as English negation), and
+// NEVER after a negation introducer or in ALL-CAPS text.
+const NITRIC_OXIDE_BIOCHEMICAL_AFTER_RE =
+  /^(?:[ \t]+|-)(?:levels?|concentrations?|production|synthesis|signaling|signalling|release|pathway|metabolites?|radicals?|generation|accumulation|output|flux|availability|content|oxidation|inhalation)\b(?![ \t]+of\b)/i;
+
+// Unambiguous quantitative measured-change subject ("NO levels increased by 35%"):
+// exclusively plural levels/concentrations immediately followed by a numeric magnitude change.
+const NITRIC_OXIDE_QUANTITATIVE_LEVEL_CHANGE_AFTER_RE =
+  /^[ \t]+(?:levels|concentrations)[ \t]+(?:increased|decreased|rose|fell|dropped|declined)[ \t]+by[ \t]+\d/i;
+
+// Tier 2 donor: requires explicit nitric-oxide chemical evidence in localWindow, NOT at sentence
+// start, NOT preceded by a negation introducer, NOT followed by a hyphen ("NO donor-derived"),
+// EITHER preceded by a determiner/modifier ("the NO donor", "exogenous NO donor") OR immediately
+// followed by a chemical donor compound/acronym, AND NOT followed within 3 words by biological/
+// transplant/recipient nouns ("NO donor T cells", "NO donor stem cells", "NO donor bone marrow").
+const NITRIC_OXIDE_DONOR_AFTER_RE = /^(?:[ \t]+|-)donors?\b(?![ \t]*[-–—])/i;
+const NO_DONOR_DETERMINER_OR_MODIFIER_BEFORE_RE =
+  /\b(?:the|an?|this|that|exogenous|endogenous|chemical|small-molecule|synthetic|direct|organic|pharmacological)\s+$/i;
+const NO_DONOR_CHEMICAL_ACRONYM_AFTER_RE =
+  /^(?:[ \t]+|-)donors?[ \t]+\(?(?:SNAP|DETA(?:-?NONOate)?|NONOate|GSNO|SIN-1|DEA(?:-?NONOate)?|PAPA(?:-?NONOate)?)\b/;
+const NO_DONOR_CHEMICAL_NAME_AFTER_RE =
+  /^(?:[ \t]+|-)donors?[ \t]+\(?(?:nitroglycerin|nitroprusside|sodium[ \t]+nitroprusside|molsidomine)\b/i;
+const NO_DONOR_BIOLOGICAL_WITHIN_3_WORDS_AFTER_RE =
+  /^(?:[ \t]+|-)donors?(?:[ \t]+[A-Za-z0-9+/_-]+){0,2}[ \t]+(?:cells?|tissues?|organs?|grafts?|marrow|blood|patients?|animals?|mice|rats?|recipients?|samples?|subjects?|groups?|cohorts?|lines?|derived|specific|matched|mismatched|chimerism|engraftment|dna|rna|antigens?|hla|lymphocytes?|leukocytes?|macrophages?|monocytes?|neutrophils?|platelets?|splenocytes?|pbmcs?)\b/i;
+
+// Tier 2 qualified ambiguous nouns: strip ONLY with explicit local nitric-oxide chemical evidence,
+// NOT at sentence start, directly preceded by a biochemical modifier (e.g. "exogenous NO treatment"),
+// never followed by "of", and never before outcome nouns.
+const NITRIC_OXIDE_QUALIFIED_AFTER_RE =
+  /^(?:[ \t]+|-)(?:treatment|therapy|binding|expression|activity|exposure|inhibition|inhibitors?|depletion)\b(?![ \t]+of\b)/i;
+const NO_CHEMICAL_MODIFIER_BEFORE_RE =
+  /\b(?:exogenous|endogenous|basal|intracellular|extracellular|vascular|endothelial|neuronal|inducible|constitutive)\s+$/i;
+const NO_TREATMENT_OUTCOME_AFTER_RE =
+  /^(?:[ \t]+|-)(?:treatment|therapy)[ \t]+(?:effects?|benefits?|responses?|differences?|groups?|arms?|was|were)\b/i;
+
+// Explicit nitric-oxide chemical evidence only (tissue/physiology names like "endothelial",
+// "endothelium", "vascular", or "vasodilation" alone NEVER license stripping uppercase "NO").
+const LOCAL_NITRIC_OXIDE_EVIDENCE_RE =
+  /\b(?:nitric\s+oxide|eNOS|iNOS|nNOS|NOS[123]|L-NAME|L-arginine|nitrite|nitrate|cGMP|sGC|S-?nitrosylat\w*|sodium\s+nitroprusside|nitroprusside)\b/i;
+// Only truly unambiguous nitric-oxide chemical agents may self-license local chemical context;
+// ambiguous acronyms like SNP (single nucleotide polymorphism) or SNAP require independent evidence.
+const LOCAL_NITRIC_OXIDE_CHEMICAL_AGENT_RE = /\b(?:NOx|NONOate|GSNO)\b/;
+
+const NO_NEGATION_INTRODUCER_BEFORE_RE =
+  /\b(?:there\s+(?:was|were|is|are|has\s+been|have\s+been)|found|showed|observed|had|with|produced|detected|exhibited|demonstrated|revealed|saw|noted|reported|indicated|yielded)\s+$/i;
+
+const NO_NEGATION_TARGET_FOLLOWING_RE =
+  /^[ \t]+(?:statistically|significant(?:ly)?|difference|effect|change|evidence|association|correlation|benefit|improvement|reduction|increase|decrease|enrichment|signal|gain|clear|detectable|measurable|meaningful|apparent|observed|longer|further|more|other|such|patients|subjects|samples|data|cases|deaths|events|response|survival|toxicity|impact|relation|relationship|link|trend)\b/i;
+
+function isScientificAbbreviationPeriod(text: string, dotIndex: number): boolean {
+  if (dotIndex <= 0) return false;
+  const slice = text.slice(Math.max(0, dotIndex - 14), dotIndex + 1);
+  if (SCIENTIFIC_ABBREVIATION_DOT_PATTERN.test(slice)) {
+    return true;
+  }
+  // Single-letter genus or initial abbreviation followed by whitespace + lowercase species/word
+  // (e.g. "S. aureus", "E. coli", "C. elegans", "D. melanogaster", "H. sapiens").
+  const prevChar = text[dotIndex - 1]!;
+  const beforePrev = dotIndex >= 2 ? text[dotIndex - 2]! : "";
+  if (/^[A-Z]$/.test(prevChar) && (beforePrev === "" || !/[\p{L}\p{N}]/u.test(beforePrev))) {
+    if (/^\s+[a-z]/.test(text.slice(dotIndex + 1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripBenignNonNegationTokens(
+  raw: string,
+  options?: {
+    precedingContext?: string;
+    followingContext?: string;
+    localBiochemicalContext?: string;
+  },
+): string {
+  const precedingContext = options?.precedingContext ?? "";
+  const followingContext = options?.followingContext ?? "";
+  const localBiochemicalContext = options?.localBiochemicalContext ?? "";
+  const hasLocalNitricOxideEvidence =
+    localBiochemicalContext.length > 0 &&
+    (LOCAL_NITRIC_OXIDE_EVIDENCE_RE.test(localBiochemicalContext) ||
+      LOCAL_NITRIC_OXIDE_CHEMICAL_AGENT_RE.test(localBiochemicalContext));
+  return raw
+    .replace(BENIGN_PREPOSITIONAL_WITHOUT_PATTERN, " ")
+    .replace(BENIGN_NON_NEGATION_PHRASE_PATTERN, " ")
+    .replace(BENIGN_NULL_HYPOTHESIS_REJECTION_PATTERN, " ")
+    // Number abbreviations ("Patient No. 4", "No. 5", "Sample no. 12", "NO. 3") are never negation.
+    .replace(/\b(?:No|NO)\.\s*(?=[A-Za-z0-9#])/g, " ")
+    .replace(/\bno\.\s*(?=\d)/g, " ")
+    // Airtight two-tier uppercase "NO" nitric-oxide handling: apply English negation & ALL-CAPS guards
+    // before any Tier 1 or Tier 2 stripping; require explicit nitric-oxide chemical context and enforce
+    // sentence-start, "of", and biological-donor exclusions on every Tier 2 match.
+    .replace(/\bNO\b/g, (match, offset: number, source: string) => {
+      const beforeNo = precedingContext + source.slice(0, offset);
+      const afterNo = source.slice(offset + match.length) + followingContext;
+      if (NO_NEGATION_TARGET_FOLLOWING_RE.test(afterNo)) {
+        return match;
+      }
+      if (NITRIC_OXIDE_SLASH_AFTER_RE.test(afterNo) || NITRIC_OXIDE_SLASH_BEFORE_RE.test(beforeNo)) {
+        return " ";
+      }
+      if (NO_NEGATION_INTRODUCER_BEFORE_RE.test(beforeNo)) {
+        return match;
+      }
+      if (NITRIC_OXIDE_SYNTHASE_AFTER_RE.test(afterNo) || NITRIC_OXIDE_HYPHENATED_AFTER_RE.test(afterNo)) {
+        return " ";
+      }
+      if (NO_ALL_CAPS_FOLLOWING_RE.test(afterNo)) {
+        return match;
+      }
+      if (NITRIC_OXIDE_UNAMBIGUOUS_SPACE_AFTER_RE.test(afterNo)) {
+        return " ";
+      }
+      if (/\(\s*$/.test(beforeNo) && /^\s*\)/.test(afterNo)) {
+        const afterParen = afterNo.replace(/^\s*\)/, "");
+        const hasParenNoContext = /\bnitric\s+oxide\s*\(\s*$/i.test(beforeNo) || hasLocalNitricOxideEvidence;
+        if (hasParenNoContext && !NO_NEGATION_TARGET_FOLLOWING_RE.test(afterParen)) {
+          return " ";
+        }
+      }
+      if (NITRIC_OXIDE_QUANTITATIVE_LEVEL_CHANGE_AFTER_RE.test(afterNo)) {
+        return " ";
+      }
+      const isAtSentenceStart = /(?:^|[.!?]\s+)(?:[\s"'“‘(\[])*$/.test(beforeNo);
+      if (
+        !isAtSentenceStart &&
+        hasLocalNitricOxideEvidence &&
+        NITRIC_OXIDE_DONOR_AFTER_RE.test(afterNo) &&
+        !NO_DONOR_BIOLOGICAL_WITHIN_3_WORDS_AFTER_RE.test(afterNo) &&
+        (NO_DONOR_DETERMINER_OR_MODIFIER_BEFORE_RE.test(beforeNo) ||
+          NO_DONOR_CHEMICAL_ACRONYM_AFTER_RE.test(afterNo) ||
+          NO_DONOR_CHEMICAL_NAME_AFTER_RE.test(afterNo))
+      ) {
+        return " ";
+      }
+      if (
+        !isAtSentenceStart &&
+        NITRIC_OXIDE_BIOCHEMICAL_AFTER_RE.test(afterNo) &&
+        (hasLocalNitricOxideEvidence || NO_CHEMICAL_MODIFIER_BEFORE_RE.test(beforeNo))
+      ) {
+        return " ";
+      }
+      if (
+        !isAtSentenceStart &&
+        hasLocalNitricOxideEvidence &&
+        NO_CHEMICAL_MODIFIER_BEFORE_RE.test(beforeNo) &&
+        NITRIC_OXIDE_QUALIFIED_AFTER_RE.test(afterNo) &&
+        !NO_TREATMENT_OUTCOME_AFTER_RE.test(afterNo)
+      ) {
+        return " ";
+      }
+      return match;
+    });
+}
+
+const POST_DOT_CITATION_SUFFIX_RE =
+  /^(?:\[\d+(?:\s*[,–—-]\s*\d+)*\]|\(\d+(?:\s*[,–—-]\s*\d+)*\)|\d+(?:[,–—-]\d+)*)(?=\s|$)/;
+
+function matchSentenceEndingPeriod(text: string, dotIndex: number): { afterBoundary: number } | null {
+  if (isScientificAbbreviationPeriod(text, dotIndex)) {
+    return null;
+  }
+  const prev = dotIndex > 0 ? text[dotIndex - 1]! : "";
+  const next = dotIndex + 1 < text.length ? text[dotIndex + 1]! : "";
+  if (/\d/.test(prev) && /\d/.test(next)) {
+    return null;
+  }
+  if (dotIndex + 1 >= text.length || /\s/.test(next)) {
+    return { afterBoundary: dotIndex + 1 };
+  }
+  // Treat superscript/bracketed citation numbers right after a sentence-ending period
+  // (e.g. "survival.12 ", "survival.[12] ", "survival.12,13 ") as a sentence boundary.
+  const citationMatch = POST_DOT_CITATION_SUFFIX_RE.exec(text.slice(dotIndex + 1));
+  if (citationMatch !== null && (prev === "" || !/\d/.test(prev) || next === "[" || next === "(")) {
+    return { afterBoundary: dotIndex + 1 + citationMatch[0].length };
+  }
+  return null;
+}
+
+function findPreviousSentenceStart(text: string, fromIndex: number): { sentStart: number; boundaryIdx: number } {
+  for (let i = fromIndex - 1; i >= 0; i -= 1) {
+    const ch = text[i]!;
+    if (ch === "!" || ch === "?") {
+      return { sentStart: i + 1, boundaryIdx: i };
+    }
+    if (ch === ".") {
+      const boundary = matchSentenceEndingPeriod(text, i);
+      if (boundary !== null) {
+        return { sentStart: Math.min(fromIndex, boundary.afterBoundary), boundaryIdx: i };
+      }
+    }
+  }
+  return { sentStart: 0, boundaryIdx: -1 };
+}
+
+function findNextSentenceEnd(text: string, fromIndex: number): { sentEnd: number; afterBoundary: number } {
+  for (let i = fromIndex; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "!" || ch === "?") {
+      return { sentEnd: i, afterBoundary: i + 1 };
+    }
+    if (ch === ".") {
+      const boundary = matchSentenceEndingPeriod(text, i);
+      if (boundary !== null) {
+        return { sentEnd: i, afterBoundary: boundary.afterBoundary };
+      }
+    }
+  }
+  return { sentEnd: text.length, afterBoundary: text.length };
+}
+
+function extractSurroundingSentenceSlices(
+  text: string,
+  start: number,
+  end: number,
+): { before: string; after: string; sentStart: number; sentEnd: number; localWindow: string } {
+  // Walk backwards/forwards to nearest sentence boundaries, skipping decimal dots and scientific abbreviations.
+  const curStart = findPreviousSentenceStart(text, start);
+  const curEnd = findNextSentenceEnd(text, end);
+
+  // Local 2-sentence window around the containing sentence: immediately preceding sentence +
+  // containing sentence + immediately following sentence (never unrelated distant parts of the page).
+  let prevSentStart = curStart.sentStart;
+  if (curStart.boundaryIdx > 0) {
+    let prevCursor = curStart.boundaryIdx - 1;
+    while (prevCursor >= 0 && /[\s.!?]/.test(text[prevCursor]!)) {
+      prevCursor -= 1;
+    }
+    prevSentStart = prevCursor < 0 ? 0 : findPreviousSentenceStart(text, prevCursor + 1).sentStart;
+  }
+
+  let nextSentEnd = curEnd.afterBoundary;
+  if (curEnd.afterBoundary < text.length) {
+    let nextCursor = curEnd.afterBoundary;
+    while (nextCursor < text.length && /[\s.!?]/.test(text[nextCursor]!)) {
+      nextCursor += 1;
+    }
+    if (nextCursor < text.length) {
+      nextSentEnd = findNextSentenceEnd(text, nextCursor).afterBoundary;
+    }
+  }
+
+  return {
+    before: text.slice(curStart.sentStart, start),
+    after: text.slice(end, curEnd.sentEnd),
+    sentStart: curStart.sentStart,
+    sentEnd: curEnd.sentEnd,
+    localWindow: text.slice(prevSentStart, nextSentEnd),
+  };
+}
+
+const MAX_PASSAGE_SURROUNDING_CONTEXT_CHARS = 600;
+const MAX_PASSAGE_INCONCLUSIVE_REASON_CHARS = 300;
+
+function truncateInconclusiveReason(reason: string): string {
+  const normalized = reason.replace(/\s+/g, " ").trim();
+  if (normalized.length <= MAX_PASSAGE_INCONCLUSIVE_REASON_CHARS) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_PASSAGE_INCONCLUSIVE_REASON_CHARS - 1).trimEnd()}…`;
+}
+
+function formatSurroundingContextSnippet(
+  text: string,
+  sentStart: number,
+  sentEnd: number,
+  matchStart: number,
+  matchEnd: number,
+): string {
+  const includeTerminator = sentEnd < text.length && (text[sentEnd] === "." || text[sentEnd] === "!" || text[sentEnd] === "?");
+  const rawEnd = includeTerminator ? sentEnd + 1 : sentEnd;
+  const fullSentence = text.slice(sentStart, rawEnd).replace(/\s+/g, " ").trim();
+  if (fullSentence.length <= MAX_PASSAGE_SURROUNDING_CONTEXT_CHARS) {
+    return fullSentence;
+  }
+  const matchLen = Math.max(0, matchEnd - matchStart);
+  const budget = Math.max(80, Math.floor((MAX_PASSAGE_SURROUNDING_CONTEXT_CHARS - Math.min(matchLen, 360)) / 2));
+  const winStart = Math.max(sentStart, matchStart - budget);
+  const winEnd = Math.min(rawEnd, matchEnd + budget);
+  const snippet = text.slice(winStart, winEnd).replace(/\s+/g, " ").trim();
+  const prefix = winStart > sentStart ? "…" : "";
+  const suffix = winEnd < rawEnd ? "…" : "";
+  return `${prefix}${snippet}${suffix}`.slice(0, MAX_PASSAGE_SURROUNDING_CONTEXT_CHARS);
+}
+
+type OccurrenceContextStatus =
+  | { status: "clean" }
+  | { status: "negated"; reason: string }
+  | { status: "ambiguous"; reason: string };
+
+/**
+ * Single airtight sentence-context rule (Decision 1):
+ * Strip listed benign non-negating phrases from the text in the containing sentence OUTSIDE the
+ * quotation (both preceding and following). If ANY listed negation, refutation, uncertainty/hedging,
+ * or contrast/scope cue remains anywhere outside the quotation — without requiring punctuation before
+ * it and even if the quotation itself contains a negation — mark the occurrence non-clean
+ * (`negated` or `ambiguous`, both returned as `inconclusive` to callers). Quoting the complete
+ * sentence leaves no cue outside the quotation and verifies cleanly.
+ */
+function evaluateSentenceNegationContext(
+  beforeRaw: string,
+  sourceQuoteRaw: string,
+  afterRaw: string,
+  localBiochemicalContext?: string,
+): OccurrenceContextStatus {
+  const localBio = localBiochemicalContext ?? `${beforeRaw}${sourceQuoteRaw}${afterRaw}`;
+  const quoteCleaned = stripBenignNonNegationTokens(sourceQuoteRaw, {
+    precedingContext: beforeRaw,
+    followingContext: afterRaw,
+    localBiochemicalContext: localBio,
+  });
+  const beforeCleaned = stripBenignNonNegationTokens(beforeRaw, {
+    followingContext: `${sourceQuoteRaw}${afterRaw}`,
+    localBiochemicalContext: localBio,
+  }).trim();
+  const afterCleaned = stripBenignNonNegationTokens(afterRaw, {
+    precedingContext: `${beforeRaw}${sourceQuoteRaw}`,
+    localBiochemicalContext: localBio,
+  }).trim();
+
+  // 1. Direct negation or refutation cues preceding the quote (including phrases spanning the before/quote boundary,
+  //    such as "NO " + "SIGNIFICANT EFFECT...", "NO " + "DONOR CELLS...", or "We found no " + "donor cells...").
+  let directBeforeMatch =
+    DIRECT_VERBAL_EFFECT_NEGATION_PATTERN.exec(beforeCleaned) ??
+    SENTENCE_REFUTATION_PATTERN.exec(beforeCleaned);
+  if (directBeforeMatch === null && beforeCleaned.length > 0) {
+    const boundaryProbe = `${beforeCleaned} ${quoteCleaned.trimStart()}`;
+    const boundaryMatch =
+      DIRECT_VERBAL_EFFECT_NEGATION_PATTERN.exec(boundaryProbe) ??
+      SENTENCE_REFUTATION_PATTERN.exec(boundaryProbe);
+    if (boundaryMatch !== null && boundaryMatch.index < beforeCleaned.length) {
+      directBeforeMatch = boundaryMatch;
+    } else if (quoteCleaned.trimStart().length > 0) {
+      directBeforeMatch = /\bno$/i.exec(beforeCleaned) ?? /^no\s+\S+/i.exec(beforeCleaned);
+    }
+  }
+  if (directBeforeMatch !== null) {
+    return {
+      status: "negated",
+      reason: `quote omits preceding negation "${directBeforeMatch[0]}" in the same sentence`,
+    };
+  }
+
+  // 2. Direct negation or refutation cues anywhere after the quote in the same sentence (no comma required).
+  const directAfterMatch =
+    DIRECT_VERBAL_EFFECT_NEGATION_PATTERN.exec(afterCleaned) ??
+    SENTENCE_REFUTATION_PATTERN.exec(afterCleaned);
+  if (directAfterMatch !== null) {
+    return {
+      status: "negated",
+      reason: `quote omits following negation "${directAfterMatch[0].trim()}" in the same sentence`,
+    };
+  }
+
+  // 3. Uncertainty / hedging cues or conditional framing anywhere outside the quote in the same sentence.
+  const uncertaintyBefore = UNCERTAINTY_HEDGING_CUE_PATTERN.exec(beforeCleaned);
+  if (uncertaintyBefore !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous uncertainty/hedging cue ("${uncertaintyBefore[0]}") in surrounding sentence`,
+    };
+  }
+  const uncertaintyAfter = UNCERTAINTY_HEDGING_CUE_PATTERN.exec(afterCleaned);
+  if (uncertaintyAfter !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous uncertainty/hedging cue ("${uncertaintyAfter[0]}") in surrounding sentence`,
+    };
+  }
+  const conditionalFrameBefore = PRECEDING_CONDITIONAL_FRAME_RE.exec(beforeCleaned);
+  if (conditionalFrameBefore !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous framing ("${conditionalFrameBefore[0].trim()}") in surrounding sentence`,
+    };
+  }
+
+  // 4. Contrast / scope cues anywhere outside the quote in the same sentence (no comma required).
+  const contrastBefore = CONTRAST_SCOPE_CUE_PATTERN.exec(beforeCleaned);
+  if (contrastBefore !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous contrast/scope cue ("${contrastBefore[0]}") in surrounding sentence`,
+    };
+  }
+  const contrastAfter = CONTRAST_SCOPE_CUE_PATTERN.exec(afterCleaned);
+  if (contrastAfter !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous contrast/scope cue ("${contrastAfter[0]}") in surrounding sentence`,
+    };
+  }
+
+  // 5. Any remaining negation cue (e.g., standalone "not" in ", not in humans", "lack", "neither", "nor")
+  //    anywhere outside the quote in the same sentence — even if the quote itself contains a negation.
+  const ambiguousBefore = AMBIGUOUS_NEGATION_CUE_PATTERN.exec(beforeCleaned);
+  if (ambiguousBefore !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous preceding negation context ("${ambiguousBefore[0]}") in surrounding sentence`,
+    };
+  }
+  const ambiguousAfter = AMBIGUOUS_NEGATION_CUE_PATTERN.exec(afterCleaned);
+  if (ambiguousAfter !== null) {
+    return {
+      status: "ambiguous",
+      reason: `ambiguous following negation context ("${ambiguousAfter[0]}") in surrounding sentence`,
+    };
+  }
+
+  return { status: "clean" };
+}
+
+function normalizePassageWordsWithOrigOffsets(
+  pageCase: string,
+  collapseSplit: boolean,
+): { text: string; origStarts: number[]; origEnds: number[] } {
+  const chars: string[] = [];
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+
+  const pushSpace = (idx: number): void => {
+    if (chars.length > 0 && chars[chars.length - 1] !== " ") {
+      chars.push(" ");
+      origStarts.push(idx);
+      origEnds.push(idx + 1);
+    }
+  };
+  const pushStr = (s: string, start: number, end: number): void => {
+    for (let k = 0; k < s.length; k += 1) {
+      chars.push(s[k]!);
+      origStarts.push(start);
+      origEnds.push(end);
+    }
+  };
+
+  for (let i = 0; i < pageCase.length; ) {
+    const cp = pageCase.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    const step = ch.length;
+    if (ch === "\u2264" || ch === "\u2265") {
+      pushSpace(i);
+      pushStr(ch === "\u2264" ? "<=" : ">=", i, i + step);
+      pushSpace(i + step);
+      i += step;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && pageCase[i + 1] === "=") {
+      pushSpace(i);
+      pushStr(ch, i, i + 1);
+      pushStr("=", i + 1, i + 2);
+      pushSpace(i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "<" || ch === ">" || ch === "=" || ch === "\u00b1") {
+      pushSpace(i);
+      pushStr(ch, i, i + step);
+      pushSpace(i + step);
+      i += step;
+      continue;
+    }
+    if (ch === ".") {
+      const prevChar = i > 0 ? String.fromCodePoint(pageCase.codePointAt(i - 1)!) : "";
+      const nextChar = i + 1 < pageCase.length ? String.fromCodePoint(pageCase.codePointAt(i + 1)!) : "";
+      if ((prevChar.length > 0 && /\p{L}/u.test(prevChar)) || !/\p{N}/u.test(nextChar)) {
+        pushSpace(i);
+      } else {
+        pushStr(".", i, i + 1);
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === ",") {
+      const prevChar = i > 0 ? String.fromCodePoint(pageCase.codePointAt(i - 1)!) : "";
+      const nextChar = i + 1 < pageCase.length ? String.fromCodePoint(pageCase.codePointAt(i + 1)!) : "";
+      if (!/\p{N}/u.test(prevChar) || !/\p{N}/u.test(nextChar)) {
+        pushSpace(i);
+      } else {
+        pushStr(",", i, i + 1);
+      }
+      i += 1;
+      continue;
+    }
+    if (/[\p{L}\p{N}+\-%^]/u.test(ch)) {
+      pushStr(ch.toLowerCase(), i, i + step);
+    } else {
+      pushSpace(i);
+    }
+    i += step;
+  }
+
+  while (chars.length > 0 && chars[chars.length - 1] === " ") {
+    chars.pop();
+    origStarts.pop();
+    origEnds.pop();
+  }
+
+  if (!collapseSplit) {
+    return { text: chars.join(""), origStarts, origEnds };
+  }
+
+  const collapsedChars: string[] = [];
+  const collapsedStarts: number[] = [];
+  const collapsedEnds: number[] = [];
+  for (let k = 0; k < chars.length; k += 1) {
+    if (chars[k] === " ") {
+      const prev = k >= 1 ? chars[k - 1]! : "";
+      const prev2 = k >= 2 ? chars[k - 2]! : "";
+      const next = k + 1 < chars.length ? chars[k + 1]! : "";
+      const next2 = k + 2 < chars.length ? chars[k + 2]! : "";
+      // Collapse numeric range spacing ("5 - 10" -> "5-10") symmetrically on both sides of "-".
+      const collapseBeforeRangeDash =
+        /\d/.test(prev) &&
+        next === "-" &&
+        (next2 === " " ? k + 3 < chars.length && /\d/.test(chars[k + 3]!) : /\d/.test(next2));
+      const prevNonSpaceIdx = (() => {
+        let j = k - 2;
+        while (j >= 0 && chars[j] === " ") j -= 1;
+        return j;
+      })();
+      const prevNonSpace = prevNonSpaceIdx >= 0 ? chars[prevNonSpaceIdx]! : "";
+      const collapseAfterRangeDash = prev === "-" && /\d/.test(prevNonSpace) && /\d/.test(next);
+      // Collapse split unary sign ("- 5" -> "-5") ONLY when not preceded by a digit or "%"
+      // (so "5% - 10%" is never turned into "5% -10%").
+      const collapseSign =
+        (prev === "+" || prev === "-") &&
+        (k < 2 || /[\s([{:;=<>±]/.test(prev2)) &&
+        !/[\d%]/.test(prevNonSpace) &&
+        /\d/.test(next);
+      const collapsePct = /\d/.test(prev) && next === "%";
+      if (collapseBeforeRangeDash || collapseAfterRangeDash || collapseSign || collapsePct) {
+        continue;
+      }
+    }
+    collapsedChars.push(chars[k]!);
+    collapsedStarts.push(origStarts[k]!);
+    collapsedEnds.push(origEnds[k]!);
+  }
+  return { text: collapsedChars.join(""), origStarts: collapsedStarts, origEnds: collapsedEnds };
+}
+
+export interface PassageVerificationResult {
+  verified: boolean;
+  inconclusive?: boolean;
+  negationDetected?: boolean;
+  reason?: string;
+  surroundingContext?: string;
+}
+
+/**
+ * Verifies a passage quote against page/document text across all match occurrences, enforcing:
+ * - Short-excerpt length / bare-stat guard (requiring named figureOrTable anchor on page when relied on)
+ * - Unicode superscript normalization (`10⁵` -> `10^5`, never `105`)
+ * - De-hyphenated and hyphen-preserved line wraps (`meta-\nanalysis`, `COVID-\n19`, `3-\nfold`)
+ * - Numeric range dash vs unary negative sign separation (`5-10` / `5–10` vs `-5`)
+ * - Split minus/percent normalization (`- 0.5` <-> `-0.5`, `5 %` <-> `5%`)
+ * - Case-sensitive scientific units (`mM` vs `mm`, `nM` vs `nm`, `pH`, `kDa`, `mL`, `MHz`, `eV`, etc.)
+ * - Per-occurrence preceding & following sentence negation context checks
+ */
+export function verifyPassageInText(
+  pageText: string,
+  quote: string,
+  options?: { figureOrTable?: string },
+): PassageVerificationResult {
+  const lengthCheck = validatePassageQuoteLength(quote, options?.figureOrTable);
+  if (!lengthCheck.ok) {
+    return { verified: false, reason: lengthCheck.reason };
+  }
+  const standaloneLengthCheck = validatePassageQuoteLength(quote, undefined);
+  if (
+    !standaloneLengthCheck.ok &&
+    typeof options?.figureOrTable === "string" &&
+    options.figureOrTable.trim().length > 0 &&
+    !pageContainsFigureOrTableAnchor(pageText, options.figureOrTable)
+  ) {
+    return {
+      verified: false,
+      reason: `short quote relies on figureOrTable "${options.figureOrTable.trim()}", which was not found on the cited page`,
+    };
+  }
+
+  let unitMismatchReason: string | undefined;
+  let negationReason: string | undefined;
+  let negationContext: string | undefined;
+  let ambiguousReason: string | undefined;
+  let ambiguousContext: string | undefined;
+
+  const evaluateCandidatePair = (
+    pageCasePreserving: string,
+    quoteCasePreserving: string,
+    collapseSplitTokens: boolean,
+  ): string | undefined => {
+    const pagePrepared = collapseSplitTokens
+      ? collapseSplitNumericSignsAndPercent(pageCasePreserving)
+      : pageCasePreserving;
+    const quotePrepared = collapseSplitTokens
+      ? collapseSplitNumericSignsAndPercent(quoteCasePreserving)
+      : quoteCasePreserving;
+    const pageLower = pagePrepared.toLowerCase();
+    const quoteLower = quotePrepared.toLowerCase();
+    if (quoteLower.length === 0) return undefined;
+
+    const matches = findAllBoundaryMatches(pageLower, quoteLower);
+    for (const m of matches) {
+      // Slice the case-preserving source around the matched span (same length for standard text,
+      // bounded safely if Unicode case-folding ever shifted indices).
+      const clampedEnd = Math.min(pagePrepared.length, m.end);
+      const sourceSlice = pagePrepared.slice(m.start, clampedEnd);
+      const unitMismatch = findCaseSensitiveUnitMismatch(sourceSlice, quotePrepared);
+      if (unitMismatch !== undefined) {
+        unitMismatchReason ??= unitMismatch;
+        continue;
+      }
+
+      const { before, after, sentStart, sentEnd, localWindow } = extractSurroundingSentenceSlices(
+        pagePrepared,
+        m.start,
+        clampedEnd,
+      );
+      const contextSnippet = formatSurroundingContextSnippet(pagePrepared, sentStart, sentEnd, m.start, clampedEnd);
+      const ctx = evaluateSentenceNegationContext(before, sourceSlice, after, localWindow);
+      if (ctx.status === "clean") {
+        return contextSnippet;
+      }
+      if (ctx.status === "negated") {
+        if (negationReason === undefined) {
+          negationReason = ctx.reason;
+          negationContext = contextSnippet;
+        }
+      } else if (ambiguousReason === undefined) {
+        ambiguousReason = ctx.reason;
+        ambiguousContext = contextSnippet;
+      }
+    }
+    return undefined;
+  };
+
+  // Try exact (de-hyphenated & hyphen-preserved) and split-sign/percent variants first.
+  for (const preserveHyphens of [false, true]) {
+    const pageCase = normalizePassageCasePreserving(pageText, preserveHyphens);
+    const quoteCase = normalizePassageCasePreserving(quote, preserveHyphens);
+    const exactCtx = evaluateCandidatePair(pageCase, quoteCase, false);
+    if (exactCtx !== undefined) {
+      return { verified: true, ...(exactCtx.length > 0 ? { surroundingContext: exactCtx } : {}) };
+    }
+    const splitCtx = evaluateCandidatePair(pageCase, quoteCase, true);
+    if (splitCtx !== undefined) {
+      return { verified: true, ...(splitCtx.length > 0 ? { surroundingContext: splitCtx } : {}) };
+    }
+  }
+
+  // Word-normalized fallback (handles punctuation/comparator spacing differences while preserving
+  // signs, comparators, decimals, superscripts, case-sensitive scientific units, and negation context
+  // against the original sentence bounds in `pageCase`).
+  for (const preserveHyphens of [false, true]) {
+    const pageCase = normalizePassageCasePreserving(pageText, preserveHyphens);
+    const quoteCase = normalizePassageCasePreserving(quote, preserveHyphens);
+    const wordQuoteRaw = normalizePassageWords(quoteCase);
+    for (const collapseSplit of [false, true]) {
+      const wordQuote = collapseSplit ? collapseSplitNumericSignsAndPercent(wordQuoteRaw) : wordQuoteRaw;
+      if (wordQuote.length < 8) continue;
+      const mappedPage = normalizePassageWordsWithOrigOffsets(pageCase, collapseSplit);
+      const matches = findAllBoundaryMatches(mappedPage.text, wordQuote);
+      if (matches.length === 0) continue;
+
+      for (const m of matches) {
+        const origStart = mappedPage.origStarts[m.start] ?? 0;
+        const origEnd = Math.min(pageCase.length, mappedPage.origEnds[Math.max(m.start, m.end - 1)] ?? pageCase.length);
+        const sourceSlice = pageCase.slice(origStart, origEnd);
+        const unitMismatch = findCaseSensitiveUnitMismatch(sourceSlice, quoteCase);
+        if (unitMismatch !== undefined) {
+          unitMismatchReason ??= unitMismatch;
+          continue;
+        }
+        // Locate exact surrounding sentence bounds in `pageCase` so sentence boundaries and
+        // clause punctuation (e.g. "Without adjustment,") remain intact for negation checks.
+        const { before, after, sentStart, sentEnd, localWindow } = extractSurroundingSentenceSlices(
+          pageCase,
+          origStart,
+          origEnd,
+        );
+        const contextSnippet = formatSurroundingContextSnippet(pageCase, sentStart, sentEnd, origStart, origEnd);
+        const ctx = evaluateSentenceNegationContext(before, sourceSlice, after, localWindow);
+        if (ctx.status === "clean") {
+          return { verified: true, ...(contextSnippet.length > 0 ? { surroundingContext: contextSnippet } : {}) };
+        }
+        if (ctx.status === "negated") {
+          if (negationReason === undefined) {
+            negationReason = ctx.reason;
+            negationContext = contextSnippet;
+          }
+        } else if (ambiguousReason === undefined) {
+          ambiguousReason = ctx.reason;
+          ambiguousContext = contextSnippet;
+        }
+      }
+    }
+  }
+
+  if (unitMismatchReason !== undefined) {
+    return { verified: false, reason: unitMismatchReason };
+  }
+  if (negationReason !== undefined) {
+    return {
+      verified: false,
+      inconclusive: true,
+      negationDetected: true,
+      reason: negationReason,
+      ...(negationContext !== undefined && negationContext.length > 0 ? { surroundingContext: negationContext } : {}),
+    };
+  }
+  if (ambiguousReason !== undefined) {
+    return {
+      verified: false,
+      inconclusive: true,
+      reason: ambiguousReason,
+      ...(ambiguousContext !== undefined && ambiguousContext.length > 0 ? { surroundingContext: ambiguousContext } : {}),
+    };
+  }
+  return { verified: false };
+}
+
+/**
+ * Evaluates a passage quote across ordered PDF text extractions (e.g. -tsv, -raw, -layout, default),
+ * ensuring a later fallback extraction NEVER silently verifies a quote that an earlier extraction
+ * rejected for negation (returns inconclusive on conflicting extraction readings).
+ */
+export function verifyPassageAcrossExtractions(
+  extractions: readonly string[],
+  quote: string,
+  options?: { figureOrTable?: string; resultCache?: Map<string, PassageVerificationResult> },
+): PassageVerificationResult {
+  let negationDiagnostic: PassageVerificationResult | undefined;
+  let ambiguousDiagnostic: PassageVerificationResult | undefined;
+  let lastDiagnostic: PassageVerificationResult | undefined;
+
+  for (const pageText of extractions) {
+    let res = options?.resultCache?.get(pageText);
+    if (res === undefined) {
+      res = verifyPassageInText(pageText, quote, options);
+      options?.resultCache?.set(pageText, res);
+    }
+    if (res.verified) {
+      if (negationDiagnostic !== undefined) {
+        const ctx = negationDiagnostic.surroundingContext ?? res.surroundingContext;
+        return {
+          verified: false,
+          inconclusive: true,
+          negationDetected: true,
+          reason: `conflicting PDF extraction readings: ${negationDiagnostic.reason ?? "negated in earlier extraction"}`,
+          ...(ctx !== undefined ? { surroundingContext: ctx } : {}),
+        };
+      }
+      if (ambiguousDiagnostic !== undefined) {
+        const ctx = ambiguousDiagnostic.surroundingContext ?? res.surroundingContext;
+        return {
+          verified: false,
+          inconclusive: true,
+          reason: `conflicting PDF extraction readings: ${ambiguousDiagnostic.reason ?? "ambiguous negation context in earlier extraction"}`,
+          ...(ctx !== undefined ? { surroundingContext: ctx } : {}),
+        };
+      }
+      return res;
+    }
+    if (res.negationDetected === true) {
+      negationDiagnostic ??= res;
+    } else if (res.inconclusive === true) {
+      ambiguousDiagnostic ??= res;
+    }
+    if (res.reason !== undefined && (lastDiagnostic === undefined || (res.inconclusive && !lastDiagnostic.inconclusive))) {
+      lastDiagnostic = res;
+    }
+  }
+
+  return negationDiagnostic ?? ambiguousDiagnostic ?? lastDiagnostic ?? { verified: false };
 }
 
 function resolvePdfToolBinary(tool: "pdfinfo" | "pdftotext", pdfToolsFolder?: string): string {
@@ -3015,26 +4723,29 @@ export function parsePdftotextTsvVariants(tsvOutput: string): { spaceJoined: str
   };
 }
 
-function matchesNormalizedPassage(pageText: string, quote: string): boolean {
-  const normPage = normalizePassageText(pageText);
-  const normQuote = normalizePassageText(quote);
-  if (normQuote.length === 0) {
-    return false;
-  }
-  if (includesWithNumericBoundaries(normPage, normQuote)) {
-    return true;
-  }
-  const wordPage = normalizePassageWords(pageText);
-  const wordQuote = normalizePassageWords(quote);
-  return wordQuote.length >= 8 && includesWithNumericBoundaries(wordPage, wordQuote);
-}
-
 async function verifyPdfPassage(
   pdfFullPath: string,
   page: number,
   quote: string,
-  options?: { pdfToolsFolder?: string; signal?: AbortSignal },
-): Promise<{ verified: boolean; reason?: string }> {
+  options?: { pdfToolsFolder?: string; signal?: AbortSignal; figureOrTable?: string },
+): Promise<PassageVerificationResult> {
+  const lengthCheck = validatePassageQuoteLength(quote, options?.figureOrTable);
+  if (!lengthCheck.ok) {
+    return { verified: false, reason: lengthCheck.reason };
+  }
+  if (options?.signal?.aborted) {
+    throw new CheckAbortedError("PDF passage verification aborted");
+  }
+
+  let pdfStatKey: string | undefined;
+  try {
+    const resolvedPdfPath = await realpath(pdfFullPath);
+    const pdfStat = await stat(resolvedPdfPath);
+    pdfStatKey = `${resolvedPdfPath}\0${pdfStat.size}\0${pdfStat.mtimeMs}\0${options?.pdfToolsFolder ?? ""}`;
+  } catch {
+    pdfStatKey = undefined;
+  }
+
   const execOpts = {
     encoding: "utf8" as const,
     timeout: PDF_VERIFY_TIMEOUT_MS,
@@ -3042,21 +4753,32 @@ async function verifyPdfPassage(
     ...(options?.signal !== undefined ? { signal: options.signal } : {}),
   };
 
-  let pageCount: number | undefined;
-  try {
-    const { stdout } = await execFileAsync(resolvePdfToolBinary("pdfinfo", options?.pdfToolsFolder), [pdfFullPath], execOpts);
-    const match = /^Pages:\s+(\d+)$/m.exec(stdout);
-    if (match !== null) {
-      pageCount = Number(match[1]);
+  let pageCount: number | undefined =
+    pdfStatKey !== undefined ? getBoundedCacheEntry(pdfInfoPageCountCache, pdfStatKey) : undefined;
+  if (pageCount === undefined) {
+    try {
+      const { stdout } = await execFileAsync(resolvePdfToolBinary("pdfinfo", options?.pdfToolsFolder), [pdfFullPath], execOpts);
+      const match = /^Pages:\s+(\d+)$/m.exec(stdout);
+      if (match !== null) {
+        pageCount = Number(match[1]);
+        if (
+          pdfStatKey !== undefined &&
+          !options?.signal?.aborted &&
+          Number.isInteger(pageCount) &&
+          pageCount >= 1
+        ) {
+          putBoundedCacheEntry(pdfInfoPageCountCache, pdfStatKey, pageCount, MAX_PDF_INFO_CACHE_ENTRIES);
+        }
+      }
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw new CheckAbortedError("PDF passage verification aborted");
+      }
+      return {
+        verified: false,
+        reason: `pdfinfo could not parse PDF: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
-  } catch (err) {
-    if (options?.signal?.aborted) {
-      throw new CheckAbortedError("PDF passage verification aborted");
-    }
-    return {
-      verified: false,
-      reason: `pdfinfo could not parse PDF: ${err instanceof Error ? err.message : String(err)}`,
-    };
   }
 
   if (pageCount === undefined || !Number.isInteger(pageCount) || pageCount < 1) {
@@ -3066,60 +4788,128 @@ async function verifyPdfPassage(
     return { verified: false, reason: `cited page ${page} exceeds PDF page count (${pageCount})` };
   }
 
-  let candidatePageTexts: string[];
   const pdftotextBin = resolvePdfToolBinary("pdftotext", options?.pdfToolsFolder);
-  try {
-    // Use -tsv to preserve visual reading order without Poppler's default end-of-line hyphen deletion
-    // (which otherwise drops a trailing minus sign before a wrapped number like "-\n5").
-    const { stdout } = await execFileAsync(
-      pdftotextBin,
-      ["-tsv", "-f", String(page), "-l", String(page), pdfFullPath, "-"],
-      execOpts,
-    );
-    const parsed = parsePdftotextTsvVariants(stdout);
-    candidatePageTexts =
-      parsed.touchingGlued !== parsed.spaceJoined
-        ? [parsed.spaceJoined, parsed.touchingGlued]
-        : [parsed.spaceJoined];
-  } catch (tsvErr) {
+  let anyExtractionSucceeded = false;
+  let lastExecError: string | undefined;
+
+  const extractPdfPageText = async (
+    mode: "tsv" | "raw" | "layout" | "default",
+    args: readonly string[],
+  ): Promise<string> => {
     if (options?.signal?.aborted) {
       throw new CheckAbortedError("PDF passage verification aborted");
     }
+    const modeCacheKey = pdfStatKey !== undefined ? `${pdfStatKey}\0${page}\0${mode}` : undefined;
+    if (modeCacheKey !== undefined) {
+      const cached = getBoundedCacheEntry(pdfPageTextCache, modeCacheKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+    }
+    const { stdout } = await execFileAsync(pdftotextBin, [...args], execOpts);
+    if (modeCacheKey !== undefined && !options?.signal?.aborted) {
+      putBoundedCacheEntry(pdfPageTextCache, modeCacheKey, stdout, MAX_PDF_TEXT_CACHE_ENTRIES);
+    }
+    return stdout;
+  };
+
+  const collectedTexts: string[] = [];
+  const extractionResultCache = new Map<string, PassageVerificationResult>();
+  const tryTexts = (texts: readonly string[]): PassageVerificationResult | undefined => {
+    collectedTexts.push(...texts);
+    const res = verifyPassageAcrossExtractions(collectedTexts, quote, {
+      ...(options?.figureOrTable !== undefined ? { figureOrTable: options.figureOrTable } : {}),
+      resultCache: extractionResultCache,
+    });
+    if (res.verified || (res.inconclusive === true && res.reason?.startsWith("conflicting PDF extraction readings:"))) {
+      return res;
+    }
+    return undefined;
+  };
+
+  // 1. Primary extraction: -tsv preserves visual reading order without Poppler's end-of-line hyphen deletion.
+  let tsvExtractedText = false;
+  try {
+    const stdout = await extractPdfPageText("tsv", ["-tsv", "-f", String(page), "-l", String(page), pdfFullPath, "-"]);
+    anyExtractionSucceeded = true;
+    const parsed = parsePdftotextTsvVariants(stdout);
+    tsvExtractedText = parsed.spaceJoined.trim().length > 0 || parsed.touchingGlued.trim().length > 0;
+    const candidateTexts =
+      parsed.touchingGlued !== parsed.spaceJoined
+        ? [parsed.spaceJoined, parsed.touchingGlued]
+        : [parsed.spaceJoined];
+    const hit = tryTexts(candidateTexts);
+    if (hit !== undefined) return hit;
+  } catch (err) {
+    if (err instanceof CheckAbortedError || options?.signal?.aborted) {
+      throw new CheckAbortedError("PDF passage verification aborted");
+    }
+    lastExecError = err instanceof Error ? err.message : String(err);
+  }
+
+  // 2. Fallback: -raw content-stream extraction (preserves end-of-line minus signs and hyphens).
+  try {
+    const stdout = await extractPdfPageText("raw", ["-raw", "-f", String(page), "-l", String(page), pdfFullPath, "-"]);
+    anyExtractionSucceeded = true;
+    const hit = tryTexts([stdout]);
+    if (hit !== undefined) return hit;
+  } catch (err) {
+    if (err instanceof CheckAbortedError || options?.signal?.aborted) {
+      throw new CheckAbortedError("PDF passage verification aborted");
+    }
+    lastExecError ??= err instanceof Error ? err.message : String(err);
+  }
+
+  // 3. Fallback: -layout extraction (preserves multi-column visual alignment and end-of-line minus signs/hyphens).
+  try {
+    const stdout = await extractPdfPageText("layout", ["-layout", "-f", String(page), "-l", String(page), pdfFullPath, "-"]);
+    anyExtractionSucceeded = true;
+    const hit = tryTexts([stdout]);
+    if (hit !== undefined) return hit;
+  } catch (err) {
+    if (err instanceof CheckAbortedError || options?.signal?.aborted) {
+      throw new CheckAbortedError("PDF passage verification aborted");
+    }
+    lastExecError ??= err instanceof Error ? err.message : String(err);
+  }
+
+  // 4. Last-resort fallback: default pdftotext ONLY when -tsv failed or produced empty output, because
+  //    Poppler's default de-hyphenation strips line-ending minus signs before digits (e.g. "-\n5" -> "5").
+  if (!tsvExtractedText) {
     try {
-      const { stdout } = await execFileAsync(
-        pdftotextBin,
-        ["-raw", "-f", String(page), "-l", String(page), pdfFullPath, "-"],
-        execOpts,
-      );
-      candidatePageTexts = [stdout];
+      const stdout = await extractPdfPageText("default", ["-f", String(page), "-l", String(page), pdfFullPath, "-"]);
+      anyExtractionSucceeded = true;
+      const hit = tryTexts([stdout]);
+      if (hit !== undefined) return hit;
     } catch (err) {
-      if (options?.signal?.aborted) {
+      if (err instanceof CheckAbortedError || options?.signal?.aborted) {
         throw new CheckAbortedError("PDF passage verification aborted");
       }
-      const errDetail = err instanceof Error ? err.message : String(tsvErr);
-      return {
-        verified: false,
-        reason: `pdftotext failed on page ${page}: ${errDetail}`,
-      };
+      lastExecError ??= err instanceof Error ? err.message : String(err);
     }
   }
 
-  if (normalizePassageText(quote).length === 0) {
-    return { verified: false, reason: "passage quote is empty after normalization" };
+  if (!anyExtractionSucceeded) {
+    return {
+      verified: false,
+      reason: `pdftotext failed on page ${page}: ${lastExecError ?? "unknown error"}`,
+    };
   }
-  for (const pageText of candidatePageTexts) {
-    if (matchesNormalizedPassage(pageText, quote)) {
-      return { verified: true };
-    }
+  const finalResult = verifyPassageAcrossExtractions(collectedTexts, quote, {
+    ...(options?.figureOrTable !== undefined ? { figureOrTable: options.figureOrTable } : {}),
+    resultCache: extractionResultCache,
+  });
+  if (finalResult.negationDetected === true || finalResult.inconclusive === true || finalResult.reason !== undefined) {
+    return finalResult;
   }
-
   return { verified: false, reason: `quote not found on page ${page}` };
 }
 
 async function verifyTextPassage(
   sourceFullPath: string,
   quote: string,
-): Promise<{ verified: boolean; reason?: string }> {
+  options?: { figureOrTable?: string },
+): Promise<PassageVerificationResult> {
   let fileStat;
   try {
     fileStat = await stat(sourceFullPath);
@@ -3150,22 +4940,17 @@ async function verifyTextPassage(
   }
 
   const fileText = rawBuffer.toString("utf8");
-  const normFile = normalizePassageText(fileText);
-  const normQuote = normalizePassageText(quote);
-  if (normQuote.length === 0) {
-    return { verified: false, reason: "passage quote is empty after normalization" };
+  const result = verifyPassageInText(fileText, quote, options);
+  if (result.verified) {
+    return result;
   }
-  if (includesWithNumericBoundaries(normFile, normQuote)) {
-    return { verified: true };
-  }
-
-  const wordFile = normalizePassageWords(fileText);
-  const wordQuote = normalizePassageWords(quote);
-  if (wordQuote.length >= 8 && includesWithNumericBoundaries(wordFile, wordQuote)) {
-    return { verified: true };
-  }
-
-  return { verified: false, reason: `quote not found in "${path.basename(sourceFullPath)}"` };
+  return {
+    verified: false,
+    ...(result.inconclusive ? { inconclusive: true } : {}),
+    ...(result.negationDetected ? { negationDetected: true } : {}),
+    ...(result.surroundingContext !== undefined ? { surroundingContext: result.surroundingContext } : {}),
+    reason: result.reason ?? `quote not found in "${path.basename(sourceFullPath)}"`,
+  };
 }
 
 /**
@@ -3289,15 +5074,28 @@ async function copySourcesToDisposableWorkspace(projectDir: string, disposableWo
   if (sourcesReal === undefined) return;
 
   const collected = await walkSafeSourcesDir(sourcesReal);
-  for (const { relPath: entryRel, fullPath } of collected) {
-    const destFile = path.join(destSourcesDir, ...entryRel.split("/"));
-    await mkdir(path.dirname(destFile), { recursive: true });
-    await copyFileClone(fullPath, destFile);
+  const createdDirs = new Set<string>([destSourcesDir]);
+  for (const { relPath: entryRel } of collected) {
+    const parent = path.dirname(path.join(destSourcesDir, ...entryRel.split("/")));
+    if (!createdDirs.has(parent)) {
+      await mkdir(parent, { recursive: true });
+      createdDirs.add(parent);
+    }
   }
+  await runWithConcurrency(collected, MAX_CONCURRENT_WORKERS, async ({ relPath: entryRel, fullPath }) => {
+    const destFile = path.join(destSourcesDir, ...entryRel.split("/"));
+    await copyFileClone(fullPath, destFile);
+  });
 }
 
-async function populateDisposableWorkspace(projectDir: string, disposableWorkDir: string): Promise<void> {
-  await copySourcesToDisposableWorkspace(projectDir, disposableWorkDir);
+async function populateDisposableWorkspace(
+  projectDir: string,
+  disposableWorkDir: string,
+  options?: { includeSources?: boolean },
+): Promise<void> {
+  if (options?.includeSources !== false) {
+    await copySourcesToDisposableWorkspace(projectDir, disposableWorkDir);
+  }
   const draftDest = path.join(disposableWorkDir, DRAFT_MD_FILE);
   try {
     const draftSrc = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
@@ -3339,6 +5137,12 @@ function collectDesignColumnsFromDesign(design: CheckDesign | undefined, out: Se
   if (design.unit_column !== undefined) {
     out.add(design.unit_column);
   }
+  if (design.visit_column !== undefined) {
+    out.add(design.visit_column);
+  }
+  if (design.block_column !== undefined) {
+    out.add(design.block_column);
+  }
   for (const col of design.group_columns ?? []) {
     out.add(col);
   }
@@ -3350,6 +5154,7 @@ function parseAndValidateCheckDesign(
   declaredInputs: readonly string[],
   csvProfilesByName: ReadonlyMap<string, CsvProfile>,
   csvProfileErrors: ReadonlyMap<string, string>,
+  checkParams?: Readonly<Record<string, unknown>>,
 ): CheckDesign {
   if (!isPlainObject(rawDesign)) {
     throw new Error(`${label} must be an object`);
@@ -3387,10 +5192,23 @@ function parseAndValidateCheckDesign(
     if (typeof rawComp.cutoff !== "number" || !Number.isFinite(rawComp.cutoff)) {
       throw new Error(`${label}.comparison.cutoff must be a finite number`);
     }
+    let cutoffParam: string | undefined;
+    if (rawComp.cutoff_param !== undefined) {
+      const candidateParam = assertNonEmptyString(rawComp.cutoff_param, `${label}.comparison.cutoff_param`);
+      if (
+        checkParams === undefined ||
+        (Object.hasOwn(checkParams, candidateParam) &&
+          typeof checkParams[candidateParam] === "number" &&
+          Number.isFinite(checkParams[candidateParam]))
+      ) {
+        cutoffParam = candidateParam;
+      }
+    }
     comparison = {
       kind: "threshold",
       threshold_column: thresholdColumn,
       cutoff: rawComp.cutoff,
+      ...(cutoffParam !== undefined ? { cutoff_param: cutoffParam } : {}),
     };
   } else {
     throw new Error(`Invalid ${label}.comparison.kind: "${String(rawComp.kind)}"`);
@@ -3408,6 +5226,35 @@ function parseAndValidateCheckDesign(
     }
     groupColumns = rawGroups.map((col, idx) => assertNonEmptyString(col, `${label}.group_columns[${idx}]`));
   }
+  let estimand: CheckDesignEstimand | undefined;
+  if (rawDesign.estimand !== undefined) {
+    if (typeof rawDesign.estimand !== "string" || !VALID_DESIGN_ESTIMANDS.has(rawDesign.estimand)) {
+      throw new Error(`Invalid ${label}.estimand: "${String(rawDesign.estimand)}"`);
+    }
+    estimand = rawDesign.estimand as CheckDesignEstimand;
+  }
+  let claimAssertion: CheckDesignClaimAssertion | undefined;
+  if (rawDesign.claimAssertion !== undefined) {
+    if (typeof rawDesign.claimAssertion !== "string" || !VALID_DESIGN_CLAIM_ASSERTIONS.has(rawDesign.claimAssertion)) {
+      throw new Error(`Invalid ${label}.claimAssertion: "${String(rawDesign.claimAssertion)}"`);
+    }
+    claimAssertion = rawDesign.claimAssertion as CheckDesignClaimAssertion;
+  }
+  let visitColumn: string | undefined;
+  if (rawDesign.visit_column !== undefined) {
+    visitColumn = assertNonEmptyString(rawDesign.visit_column, `${label}.visit_column`);
+  }
+  let blockColumn: string | undefined;
+  if (rawDesign.block_column !== undefined) {
+    blockColumn = assertNonEmptyString(rawDesign.block_column, `${label}.block_column`);
+  }
+  let lowOperator: CheckDesignLowOperator | undefined;
+  if (rawDesign.low_operator !== undefined) {
+    if (typeof rawDesign.low_operator !== "string" || !VALID_DESIGN_LOW_OPERATORS.has(rawDesign.low_operator)) {
+      throw new Error(`Invalid ${label}.low_operator: "${String(rawDesign.low_operator)}"`);
+    }
+    lowOperator = rawDesign.low_operator as CheckDesignLowOperator;
+  }
 
   const design: CheckDesign = {
     input_csv: inputCsv,
@@ -3415,6 +5262,11 @@ function parseAndValidateCheckDesign(
     comparison,
     ...(unitColumn !== undefined ? { unit_column: unitColumn } : {}),
     ...(groupColumns !== undefined ? { group_columns: groupColumns } : {}),
+    ...(estimand !== undefined ? { estimand } : {}),
+    ...(claimAssertion !== undefined ? { claimAssertion } : {}),
+    ...(visitColumn !== undefined ? { visit_column: visitColumn } : {}),
+    ...(blockColumn !== undefined ? { block_column: blockColumn } : {}),
+    ...(lowOperator !== undefined ? { low_operator: lowOperator } : {}),
   };
 
   const profile = csvProfilesByName.get(inputCsv);
@@ -3427,6 +5279,12 @@ function parseAndValidateCheckDesign(
     );
   }
   validateCheckDesignAgainstCsv(design, profile);
+  if (visitColumn !== undefined && !profile.columns.some((c) => c.name === visitColumn)) {
+    throw new Error(`${label}.visit_column ("${visitColumn}") not found in table "${inputCsv}"`);
+  }
+  if (blockColumn !== undefined && !profile.columns.some((c) => c.name === blockColumn)) {
+    throw new Error(`${label}.block_column ("${blockColumn}") not found in table "${inputCsv}"`);
+  }
   return design;
 }
 
@@ -3484,6 +5342,7 @@ interface ValidateProposalOptions {
   allowedExistingClaimIds?: ReadonlySet<string>;
   allowPublishedValueDataChecks?: boolean;
   stagedFetchedSources?: ReadonlyMap<string, StagedFetchedSourceEntry>;
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>;
 }
 
 async function validateProposalDocument(
@@ -3498,6 +5357,7 @@ async function validateProposalDocument(
     allowedExistingClaimIds,
     allowPublishedValueDataChecks = false,
     stagedFetchedSources,
+    checkFreshness,
   } = options;
   if (!isPlainObject(rawDoc)) {
     return {
@@ -3524,13 +5384,22 @@ async function validateProposalDocument(
     };
   }
 
-  const { byName: csvProfilesByName, errorsByName: csvProfileErrors } = await profileProjectCsvSources(sourcesRootDir);
-  const quickSources = await inspectSourcesQuick(sourcesRootDir);
+  const quickSources = await inspectSourcesQuick(sourcesRootDir, {
+    fetchedSources: project.fetchedSources ?? [],
+  });
+  const { byName: csvProfilesByName, errorsByName: csvProfileErrors } = await profileProjectCsvSources(
+    sourcesRootDir,
+    quickSources,
+  );
+  const quickSourceFileKindByName = new Map<string, InputFileKind>();
+  for (const s of quickSources) {
+    if (s.fileKind !== undefined) {
+      quickSourceFileKindByName.set(s.name, s.fileKind);
+    }
+  }
   const hasAnyLocalDataSource =
-    csvProfilesByName.size > 0 ||
-    csvProfileErrors.size > 0 ||
-    quickSources.some((s) => s.kind !== "pdf") ||
-    Array.from(stagedFetchedSources?.keys() ?? []).some((rel) => !rel.toLowerCase().endsWith(".pdf"));
+    quickSources.some((s) => s.fileKind === "tabular" || s.fileKind === "binary-data") ||
+    Array.from(stagedFetchedSources?.values() ?? []).some((entry) => entry.record.kind === "table");
   const allCsvHeaders = new Set<string>();
   for (const profile of csvProfilesByName.values()) {
     for (const col of profile.columns) {
@@ -3780,8 +5649,19 @@ async function validateProposalDocument(
       }
 
       const declaredInputs = assertOptionalStringArray(raw.declaredInputs, `proposal.checks[${i}].declaredInputs`);
+      const inputFileKinds: Record<string, InputFileKind> = {};
       for (const input of declaredInputs) {
-        await verifySourceRegularFile(sourcesRootDir, input, `proposal.checks[${i}].declaredInputs`);
+        const inputFullPath = await verifySourceRegularFile(
+          sourcesRootDir,
+          input,
+          `proposal.checks[${i}].declaredInputs`,
+        );
+        const cachedKind = quickSourceFileKindByName.get(input);
+        if (cachedKind !== undefined) {
+          inputFileKinds[input] = cachedKind;
+        } else {
+          inputFileKinds[input] = await classifyInputFileFromPath(inputFullPath, input);
+        }
       }
 
       let unitKind: DataUnitKind | undefined;
@@ -3811,10 +5691,124 @@ async function validateProposalDocument(
       if (raw.refutesClaimOnFailure !== undefined && typeof raw.refutesClaimOnFailure !== "boolean") {
         throw new Error(`proposal.checks[${i}].refutesClaimOnFailure must be a boolean`);
       }
-      const refutesClaimOnFailure = raw.refutesClaimOnFailure as boolean | undefined;
+      // Agent-generated checks are never permitted to set refutesClaimOnFailure: true (scientist-only).
+      const refutesClaimOnFailure = raw.refutesClaimOnFailure === false ? false : undefined;
+
+      let supersedesCheckId: string | undefined;
+      let supersedesMeta: CheckSupersedesMeta | undefined;
+      let expectedSupersededBreakItKind: V2DeterministicBreakItKind | undefined;
+      let inheritedTargetCheckId: string | undefined;
+      if (raw.supersedesCheckId !== undefined) {
+        const candidateOldId = assertValidId(raw.supersedesCheckId, `proposal.checks[${i}].supersedesCheckId`);
+        if (candidateOldId === id) {
+          throw new Error(`proposal.checks[${i}].supersedesCheckId cannot reference itself ("${id}")`);
+        }
+        const olderCheck = Object.hasOwn(project.checks, candidateOldId) ? project.checks[candidateOldId] : undefined;
+        if (!olderCheck) {
+          throw new Error(`proposal.checks[${i}].supersedesCheckId "${candidateOldId}" does not exist in project`);
+        }
+        if (olderCheck.kind !== raw.kind) {
+          throw new Error(
+            `proposal.checks[${i}].supersedesCheckId "${candidateOldId}" has kind "${olderCheck.kind}", expected "${raw.kind}"`,
+          );
+        }
+        const olderFreshness =
+          checkFreshness !== undefined && Object.hasOwn(checkFreshness, candidateOldId)
+            ? checkFreshness[candidateOldId]
+            : undefined;
+        const olderIsStale = olderFreshness ? olderFreshness.isStale : olderCheck.verdict === "stale";
+        const olderIsFailed = olderCheck.verdict === "failed";
+        const olderIsSourceRemoved =
+          olderCheck.sourceRemovedFiles !== undefined && olderCheck.sourceRemovedFiles.length > 0;
+        const hasMatchingCoreLink = links.some((link) => {
+          const existingClaim = existingClaimsById.get(link.claimId);
+          if (!existingClaim || existingClaim.retiredAt !== undefined) return false;
+          const olderLink = existingClaim.evidence.find((e) => e.checkId === candidateOldId);
+          if (!olderLink) return false;
+          const effectiveLinkRole: CheckRole = link.role ?? role;
+          return (
+            (effectiveLinkRole === "primary" || effectiveLinkRole === "replication") &&
+            (olderLink.role === "primary" || olderLink.role === "replication")
+          );
+        });
+        const olderIsDesignLessPrimaryRestored =
+          raw.kind === "data" &&
+          olderCheck.kind === "data" &&
+          olderCheck.design === undefined &&
+          isPlainObject(raw.design) &&
+          (role === "primary" || role === "replication" || hasMatchingCoreLink);
+        if (!olderIsFailed && !olderIsStale && !olderIsSourceRemoved && !olderIsDesignLessPrimaryRestored) {
+          throw new Error(
+            `proposal.checks[${i}].supersedesCheckId "${candidateOldId}" can only supersede a failed, stale, source-removed, or design-less primary check (current verdict: "${olderCheck.verdict}")`,
+          );
+        }
+        const isCompatibleSupersedeRole = (baseRole: CheckRole, nextRole: CheckRole): boolean => {
+          if (baseRole === nextRole) return true;
+          const isCore = (r: CheckRole) => r === "primary" || r === "replication";
+          return isCore(baseRole) && isCore(nextRole);
+        };
+        let matchedRole: CheckRole | undefined;
+        const matchedClaimIds: string[] = [];
+        const matchedClaimRoles: Record<string, CheckRole> = {};
+        for (const link of links) {
+          const existingClaim = existingClaimsById.get(link.claimId);
+          if (!existingClaim || existingClaim.retiredAt !== undefined) continue;
+          const olderLink = existingClaim.evidence.find((e) => e.checkId === candidateOldId);
+          const effectiveLinkRole: CheckRole = link.role ?? role;
+          if (!olderLink || !isCompatibleSupersedeRole(olderLink.role, effectiveLinkRole)) continue;
+          if (matchedRole === undefined) {
+            matchedRole = effectiveLinkRole;
+          }
+          if (!matchedClaimIds.includes(existingClaim.id)) {
+            matchedClaimIds.push(existingClaim.id);
+            matchedClaimRoles[existingClaim.id] = effectiveLinkRole;
+          }
+        }
+        if (matchedRole === undefined || matchedClaimIds.length === 0) {
+          throw new Error(
+            `proposal.checks[${i}].supersedesCheckId "${candidateOldId}" must match a linked claim and role of this replacement check`,
+          );
+        }
+        const allMatchedRolesAreCore = Object.values(matchedClaimRoles).every(
+          (r) => r === "primary" || r === "replication",
+        );
+        if (!olderIsFailed && !olderIsStale && !olderIsSourceRemoved && !allMatchedRolesAreCore) {
+          throw new Error(
+            `proposal.checks[${i}].supersedesCheckId "${candidateOldId}" can only supersede a healthy design-less check on a primary or replication link`,
+          );
+        }
+        const olderBreakItKind = detectKnownBreakItKind(olderCheck);
+        if (olderBreakItKind !== undefined && raw.kind === "data") {
+          expectedSupersededBreakItKind = olderBreakItKind;
+        }
+        const hasDistinctClaimRoles = matchedClaimIds.some((cid) => matchedClaimRoles[cid] !== matchedRole);
+        supersedesCheckId = candidateOldId;
+        supersedesMeta = {
+          claimId: matchedClaimIds[0]!,
+          ...(matchedClaimIds.length > 1 ? { claimIds: matchedClaimIds } : {}),
+          ...(hasDistinctClaimRoles || matchedClaimIds.length > 1 ? { claimRoles: matchedClaimRoles } : {}),
+          role: matchedRole,
+          // Do NOT stamp a deterministic break-it kind onto supersedesMeta before execution verifies
+          // result.details.break_it_kind matches the superseded check's exact kind.
+          kind: olderBreakItKind !== undefined ? olderCheck.kind : (olderCheck.supersedesMeta?.kind ?? olderCheck.kind),
+        };
+        if (raw.kind === "data" && olderCheck.targetCheckId !== undefined) {
+          inheritedTargetCheckId = olderCheck.targetCheckId;
+        }
+      }
 
       if (raw.kind === "data") {
-        if (!hasAnyLocalDataSource && !allowPublishedValueDataChecks) {
+        let evidenceSourceKind: EvidenceSourceKind | undefined;
+        if (raw.evidenceSourceKind !== undefined) {
+          if (typeof raw.evidenceSourceKind !== "string" || !VALID_EVIDENCE_SOURCE_KINDS.has(raw.evidenceSourceKind)) {
+            throw new Error(
+              `Invalid proposal.checks[${i}].evidenceSourceKind: "${String(raw.evidenceSourceKind)}"`,
+            );
+          }
+          evidenceSourceKind = raw.evidenceSourceKind as EvidenceSourceKind;
+        }
+
+        if (!hasAnyLocalDataSource && !allowPublishedValueDataChecks && evidenceSourceKind !== "simulation") {
           throw new Error(
             "Papers-only projects cannot run quantitative Python checks without a local data file unless published-value comparison is explicitly requested.",
           );
@@ -3825,6 +5819,26 @@ async function validateProposalDocument(
             `Data check "${id}" cannot declare fetched PDF "${fetchedPdfInput}" unless published-value comparison is explicitly requested; cite the paper with a separate verified passage check.`,
           );
         }
+        const hasVerifiedMeasuredDataInput = declaredInputs.some(
+          (inp) => inputFileKinds[inp] === "tabular" || inputFileKinds[inp] === "binary-data",
+        );
+        const hasPdfInput = declaredInputs.some((inp) => inputFileKinds[inp] === "pdf");
+        if (evidenceSourceKind === "measured" && !hasVerifiedMeasuredDataInput) {
+          throw new Error(
+            `Data check "${id}" sets evidenceSourceKind="measured" without any verified tabular or binary data file in declaredInputs; declare a measured data file or set evidenceSourceKind to "simulation" or "published-values".`,
+          );
+        }
+        if (evidenceSourceKind === undefined) {
+          if (hasVerifiedMeasuredDataInput) {
+            evidenceSourceKind = allowPublishedValueDataChecks && hasPdfInput ? "published-values" : "measured";
+          } else if (allowPublishedValueDataChecks) {
+            evidenceSourceKind = "published-values";
+          } else {
+            throw new Error(
+              `Data check "${id}" has no verified tabular or binary data file in declaredInputs (${declaredInputs.length === 0 ? "empty" : declaredInputs.map((d) => `${d}:${inputFileKinds[d]}`).join(", ")}); declare a measured data file or explicitly set evidenceSourceKind to "simulation" or "published-values".`,
+            );
+          }
+        }
         if (raw.scriptFile === undefined) {
           throw new Error(`proposal.checks[${i}] ("${id}") of kind "data" requires scriptFile`);
         }
@@ -3834,12 +5848,17 @@ async function validateProposalDocument(
           if (!isPlainObject(raw.params)) {
             throw new Error(`proposal.checks[${i}].params must be a plain object`);
           }
-          params = raw.params;
+          params = { ...raw.params };
+          // Agent-proposed checks must NEVER smuggle scientist-only refutes_claim_on_failure in params.
+          delete params.refutes_claim_on_failure;
         }
         let unitColumn: string | undefined;
         if (raw.unitColumn !== undefined) {
           unitColumn = assertNonEmptyString(raw.unitColumn, `proposal.checks[${i}].unitColumn`);
-          if (declaredInputs.length === 1 && isTabularSourceFile(declaredInputs[0]!)) {
+          if (
+            declaredInputs.length === 1 &&
+            (inputFileKinds[declaredInputs[0]!] === "tabular" || isTabularSourceFile(declaredInputs[0]!))
+          ) {
             const csvProf = csvProfilesByName.get(declaredInputs[0]!);
             if (csvProf && !csvProf.columns.some((c) => c.name === unitColumn)) {
               throw new Error(
@@ -3856,6 +5875,7 @@ async function validateProposalDocument(
             declaredInputs,
             csvProfilesByName,
             csvProfileErrors,
+            params,
           );
         }
         let environment: CheckEnvironmentSpec | undefined;
@@ -3872,6 +5892,40 @@ async function validateProposalDocument(
             environment = validatedEnv;
           }
         }
+        let explicitTargetCheckId: string | undefined;
+        if (raw.targetCheckId !== undefined) {
+          const candidateTargetId = assertValidId(raw.targetCheckId, `proposal.checks[${i}].targetCheckId`);
+          if (inheritedTargetCheckId !== undefined && candidateTargetId !== inheritedTargetCheckId) {
+            throw new Error(
+              `proposal.checks[${i}] ("${id}"): targetCheckId "${candidateTargetId}" does not match superseded check target "${inheritedTargetCheckId}"`,
+            );
+          }
+          const targetObj = Object.hasOwn(project.checks, candidateTargetId) ? project.checks[candidateTargetId] : undefined;
+          if (targetObj === undefined) {
+            throw new Error(`proposal.checks[${i}] ("${id}"): targetCheckId "${candidateTargetId}" not found in project`);
+          }
+          explicitTargetCheckId = candidateTargetId;
+        }
+        const resolvedTargetCheckId = inheritedTargetCheckId ?? explicitTargetCheckId;
+        if (resolvedTargetCheckId !== undefined) {
+          const targetObj = Object.hasOwn(project.checks, resolvedTargetCheckId)
+            ? project.checks[resolvedTargetCheckId]
+            : undefined;
+          if (targetObj !== undefined) {
+            const declaredMeasuredHashes = await computeDeclaredMeasuredFileHashes(
+              sourcesRootDir,
+              declaredInputs,
+              inputFileKinds,
+              evidenceSourceKind,
+              `proposal.checks[${i}].declaredInputs`,
+            );
+            if (!sharesVerifiedMeasuredFileWithTarget(declaredMeasuredHashes, targetObj)) {
+              throw new Error(
+                `proposal.checks[${i}] ("${id}"): stress test did not run on any verified measured input file of targetCheckId "${resolvedTargetCheckId}"`,
+              );
+            }
+          }
+        }
         const summary = typeof raw.summary === "string" && raw.summary.trim().length > 0 ? raw.summary.trim() : undefined;
 
         seenNewCheckIds.add(id);
@@ -3883,6 +5937,8 @@ async function validateProposalDocument(
           links,
           newClaimLinks,
           declaredInputs,
+          evidenceSourceKind,
+          inputFileKinds,
           ...(unitColumn !== undefined ? { unitColumn } : {}),
           ...(unitKind !== undefined ? { unitKind } : {}),
           ...(studyId !== undefined ? { studyId } : {}),
@@ -3894,6 +5950,10 @@ async function validateProposalDocument(
           ...(environment !== undefined ? { environment } : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure } : {}),
+          ...(supersedesCheckId !== undefined ? { supersedesCheckId } : {}),
+          ...(supersedesMeta !== undefined ? { supersedesMeta } : {}),
+          ...(expectedSupersededBreakItKind !== undefined ? { expectedSupersededBreakItKind } : {}),
+          ...(resolvedTargetCheckId !== undefined ? { targetCheckId: resolvedTargetCheckId } : {}),
         });
       } else {
         if (raw.design !== undefined) {
@@ -3970,6 +6030,8 @@ async function validateProposalDocument(
           verdict,
           summary,
           ...(refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure } : {}),
+          ...(supersedesCheckId !== undefined ? { supersedesCheckId } : {}),
+          ...(supersedesMeta !== undefined ? { supersedesMeta } : {}),
         });
       }
     } catch (err) {
@@ -4404,6 +6466,32 @@ async function validateProposalDocument(
       }
       return merged;
     };
+
+    // 2b. Direct measurement add-claim rule: when a new add-claim proposes a direct measurement finding
+    // backed by kind: "data" checks (not an untested hypothesis with proposedNeedsData), require at least
+    // one "primary" or "replication" link so auxiliary-only direct findings trigger an actionable repair.
+    for (const ch of [...validChanges]) {
+      if (ch.kind !== "add-claim") continue;
+      if (ch.proposedNeedsData !== undefined && ch.proposedNeedsData.trim().length > 0) continue;
+      const claimLinks = collectLinksForClaim(ch.claimId, ch);
+      if (claimLinks.length === 0) continue;
+      const dataLinks = claimLinks.filter((link) => {
+        const proposedChk = validCheckMap.get(link.checkId);
+        if (proposedChk !== undefined) return proposedChk.kind === "data";
+        const existingChk = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+        return existingChk?.kind === "data";
+      });
+      if (dataLinks.length === 0) continue;
+      const hasCoreRole = claimLinks.some((link) => link.role === "primary" || link.role === "replication");
+      if (!hasCoreRole) {
+        const rolesList = Array.from(new Set(dataLinks.map((l) => `"${l.role}"`))).join(", ");
+        dropChange(
+          ch,
+          `Claim "${ch.claimId}" proposes a direct measurement finding with data check(s) linked only as auxiliary role(s) (${rolesList}); at least one check directly measuring this finding must be linked with role "primary" or "replication"`,
+        );
+      }
+    }
+    if (removedAny) continue;
 
     // 3. Enforce causal rival validation rules 1-8 and relatedClaimIds existence on add-claim and reword-claim entries.
     for (const ch of [...validChanges]) {
@@ -4874,6 +6962,8 @@ async function preflightValidateProposal(
   }
 
   const projectBefore = await readProject(projectDir);
+  const preflightHashes = await readOnDiskCheckHashes(projectDir, projectBefore);
+  const preflightEval = evaluateProject(projectBefore, preflightHashes);
   const { validChecks, validChanges, itemErrors, overviewSummary, suggestedQuestions, answerSummary } =
     await validateProposalDocument(
       options.sourcesRootDir ?? projectDir,
@@ -4889,6 +6979,7 @@ async function preflightValidateProposal(
           ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
           : {}),
         ...(options.stagedFetchedSources !== undefined ? { stagedFetchedSources: options.stagedFetchedSources } : {}),
+        checkFreshness: preflightEval.checkFreshness,
       },
     );
   const combinedErrors: ProposalItemError[] = [...itemErrors];
@@ -4918,7 +7009,40 @@ async function preflightValidateProposal(
   };
 }
 
-async function buildDataUnitForInputs(
+async function computeDeclaredMeasuredFileHashes(
+  sourcesRootDir: string,
+  declaredInputs: readonly string[],
+  inputFileKinds: Readonly<Record<string, InputFileKind>>,
+  evidenceSourceKind: EvidenceSourceKind | undefined,
+  label: string,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (evidenceSourceKind === "simulation" || evidenceSourceKind === "published-values") {
+    return out;
+  }
+  for (const input of declaredInputs) {
+    const kind = Object.hasOwn(inputFileKinds, input) ? inputFileKinds[input] : undefined;
+    if (kind !== "tabular" && kind !== "binary-data") continue;
+    const absPath = await verifySourceRegularFile(sourcesRootDir, input, label);
+    const hash = (await sha256File(absPath)).trim().toLowerCase();
+    const normPath = normalizeMeasuredInputPath(input);
+    if (normPath.length > 0 && hash.length > 0) {
+      out.set(normPath, hash);
+    }
+  }
+  return out;
+}
+
+export interface CachedTabularExtraction {
+  inputHashes: string[];
+  unitColumn?: string;
+  unitIds: string[];
+  rowFingerprintCounts: Record<string, number>;
+  rowFingerprintsTruncated?: boolean;
+  hasMissingUnitIds?: boolean;
+}
+
+export async function buildDataUnitForInputs(
   sourcesRootDir: string,
   declaredInputs: readonly string[],
   options: {
@@ -4927,50 +7051,268 @@ async function buildDataUnitForInputs(
     studyId?: string;
     cohortIds: readonly string[];
     derivedFromHashes: readonly string[];
+    inputFileKinds?: Readonly<Record<string, InputFileKind>>;
+    sourceSamplingRecords?: Readonly<Record<string, SourceSamplingRecord>>;
+    fileHashCache?: Map<string, string>;
+    tabularExtractionCache?: Map<string, CachedTabularExtraction>;
+    /** When true (e.g. sampling-record ID refresh), propagate tabular parse/IO errors instead of returning empty unitIds. */
+    strictTabularErrors?: boolean;
   },
 ): Promise<DataUnit> {
-  if (declaredInputs.length === 1 && isTabularSourceFile(declaredInputs[0]!)) {
-    const csvFull = await verifySourceRegularFile(sourcesRootDir, declaredInputs[0]!, "declaredInputs[0]");
+  const hashFileCached = async (absPath: string): Promise<string> => {
+    const cached = options.fileHashCache?.get(absPath);
+    if (cached !== undefined) return cached;
+    const h = await sha256File(absPath);
+    options.fileHashCache?.set(absPath, h);
+    return h;
+  };
+
+  const resolveInputFileKind = async (input: string, absPath: string): Promise<InputFileKind> => {
+    if (options.inputFileKinds !== undefined && Object.hasOwn(options.inputFileKinds, input)) {
+      return options.inputFileKinds[input]!;
+    }
+    return classifyInputFileFromPath(absPath, input);
+  };
+
+  const resolveConfirmedSampleIdColumn = async (input: string, absPath: string): Promise<string | undefined> => {
+    const rec =
+      options.sourceSamplingRecords !== undefined && Object.hasOwn(options.sourceSamplingRecords, input)
+        ? options.sourceSamplingRecords[input]
+        : undefined;
+    if (
+      rec !== undefined &&
+      rec.confirmedBy === "scientist" &&
+      typeof rec.sampleIdColumn === "string" &&
+      rec.sampleIdColumn.trim().length > 0
+    ) {
+      const actualHash = await hashFileCached(absPath);
+      if (rec.sourceHash === actualHash) {
+        return rec.sampleIdColumn.trim();
+      }
+    }
+    return undefined;
+  };
+
+  const resolvedFiles: Array<{
+    relPath: string;
+    absPath: string;
+    isTabular: boolean;
+    fileKind: InputFileKind;
+    confirmedSampleIdColumn?: string;
+  }> = [];
+  const sampleIdColumnByInput: Record<string, string> = {};
+  for (let i = 0; i < declaredInputs.length; i += 1) {
+    const input = declaredInputs[i]!;
+    const absPath = await verifySourceRegularFile(sourcesRootDir, input, `declaredInputs[${i}]`);
+    const fileKind = await resolveInputFileKind(input, absPath);
+    const isTabular = fileKind === "tabular";
+    const confirmedSampleIdColumn = isTabular ? await resolveConfirmedSampleIdColumn(input, absPath) : undefined;
+    if (confirmedSampleIdColumn !== undefined) {
+      sampleIdColumnByInput[input] = confirmedSampleIdColumn;
+    }
+    resolvedFiles.push({
+      relPath: input,
+      absPath,
+      isTabular,
+      fileKind,
+      ...(confirmedSampleIdColumn !== undefined ? { confirmedSampleIdColumn } : {}),
+    });
+  }
+
+  // Delegate directly to store.ts extractMultiFileTabularDataUnit / extractCsvDataUnit when no
+  // cross-check extraction cache is supplied and strict tabular error propagation is not requested.
+  if (options.tabularExtractionCache === undefined && options.strictTabularErrors !== true) {
+    return extractMultiFileTabularDataUnit(resolvedFiles, {
+      ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+      ...(Object.keys(sampleIdColumnByInput).length > 0 ? { sampleIdColumnByInput } : {}),
+      ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+      ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
+      cohortIds: options.cohortIds,
+      derivedFromHashes: options.derivedFromHashes,
+    });
+  }
+
+  const extractTabularFileCached = async (
+    absPath: string,
+    relPath: string,
+    confirmedSampleIdColumn: string | undefined,
+    fallbackUnitColumn: string | undefined,
+  ): Promise<CachedTabularExtraction> => {
+    const cacheKey = `${absPath}\0${confirmedSampleIdColumn ?? ""}\0${fallbackUnitColumn ?? ""}\0${relPath}`;
+    const cached = options.tabularExtractionCache?.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    let extracted: DataUnit;
     try {
-      return await extractCsvDataUnit(csvFull, {
-        ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+      extracted = await extractCsvDataUnit(absPath, {
+        ...(fallbackUnitColumn !== undefined ? { unitColumn: fallbackUnitColumn } : {}),
+        ...(confirmedSampleIdColumn !== undefined ? { sampleIdColumn: confirmedSampleIdColumn } : {}),
+        sourceFile: relPath,
         ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
         ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
         cohortIds: [...options.cohortIds],
         derivedFromHashes: [...options.derivedFromHashes],
       });
     } catch (err) {
-      // Real-world unfiltered tables can contain blank cells in a proposed unit column;
-      // drop unitIds rather than failing intake so independence remains conservatively unknown.
-      if (options.unitColumn !== undefined && err instanceof Error && err.message.includes("blank identifier")) {
-        return extractCsvDataUnit(csvFull, {
+      if (
+        (confirmedSampleIdColumn !== undefined || fallbackUnitColumn !== undefined) &&
+        err instanceof Error &&
+        (err.message.includes("blank identifier") || err.message.includes("not found"))
+      ) {
+        extracted = await extractCsvDataUnit(absPath, {
           ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
           cohortIds: [...options.cohortIds],
           derivedFromHashes: [...options.derivedFromHashes],
         });
+      } else {
+        throw err;
       }
-      throw err;
+    }
+    const record: CachedTabularExtraction = {
+      inputHashes: [...extracted.inputHashes],
+      ...(extracted.unitColumn !== undefined ? { unitColumn: extracted.unitColumn } : {}),
+      unitIds: [...extracted.unitIds],
+      rowFingerprintCounts: extracted.rowFingerprintCounts,
+      ...(extracted.rowFingerprintsTruncated === true ? { rowFingerprintsTruncated: true } : {}),
+      ...(extracted.hasMissingUnitIds === true ? { hasMissingUnitIds: true } : {}),
+    };
+    options.tabularExtractionCache?.set(cacheKey, record);
+    return record;
+  };
+
+  if (resolvedFiles.length === 1 && resolvedFiles[0]!.isTabular) {
+    const single = resolvedFiles[0]!;
+    const extracted = await extractTabularFileCached(
+      single.absPath,
+      single.relPath,
+      single.confirmedSampleIdColumn,
+      options.unitColumn,
+    );
+    return {
+      ...(extracted.unitColumn !== undefined ? { unitColumn: extracted.unitColumn } : {}),
+      ...(extracted.unitColumn !== undefined ? { unitColumnByInput: { [single.relPath]: extracted.unitColumn } } : {}),
+      ...(extracted.unitColumn !== undefined && options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+      ...(options.studyId !== undefined && options.studyId.trim().length > 0 ? { studyId: options.studyId.trim() } : {}),
+      unitIds: [...extracted.unitIds],
+      inputHashes: [...extracted.inputHashes],
+      derivedFromHashes: Array.from(new Set(options.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
+      cohortIds: Array.from(new Set(options.cohortIds.map((c) => c.trim()).filter(Boolean))),
+      rowFingerprintCounts: { ...extracted.rowFingerprintCounts },
+      ...(extracted.rowFingerprintsTruncated === true ? { rowFingerprintsTruncated: true } : {}),
+      ...(extracted.hasMissingUnitIds === true ? { hasMissingUnitIds: true } : {}),
+    };
+  }
+
+  const tabularFiles = resolvedFiles.filter((f) => f.isTabular);
+  const hasNonTabularBinaryData = resolvedFiles.some((f) => !f.isTabular && f.fileKind === "binary-data");
+  const allTabularConfirmedByInput =
+    tabularFiles.length > 0 && tabularFiles.every((f) => f.confirmedSampleIdColumn !== undefined);
+  const inputHashes: string[] = [];
+  const unitIdSet = new Set<string>();
+  const unitIds: string[] = [];
+  const unitColumnByInput: Record<string, string> = {};
+  const rowFingerprintCounts: Record<string, number> = {};
+  let distinctFingerprintCount = 0;
+  let rowFingerprintsTruncated = false;
+  let hasMissingUnitIds = false;
+  // Match store.ts extractMultiFileTabularDataUnit exactly: ignore non-binary non-tabular files
+  // (e.g. protocol PDFs/notes) when checking whether tabular unit IDs are complete.
+  let allTablesHaveCompleteUnitIds =
+    tabularFiles.length > 0 &&
+    ((allTabularConfirmedByInput && !hasNonTabularBinaryData) ||
+      (options.unitColumn !== undefined && !hasNonTabularBinaryData));
+  let anyTableEmptyUnitIds = false;
+
+  for (const file of resolvedFiles) {
+    if (!file.isTabular) {
+      inputHashes.push(await hashFileCached(file.absPath));
+      continue;
+    }
+    let extracted: CachedTabularExtraction | undefined;
+    try {
+      extracted = await extractTabularFileCached(
+        file.absPath,
+        file.relPath,
+        allTablesHaveCompleteUnitIds ? file.confirmedSampleIdColumn : undefined,
+        allTablesHaveCompleteUnitIds ? options.unitColumn : undefined,
+      );
+    } catch (firstErr) {
+      if (options.strictTabularErrors === true) {
+        throw firstErr;
+      }
+      allTablesHaveCompleteUnitIds = false;
+      try {
+        extracted = await extractTabularFileCached(file.absPath, file.relPath, undefined, undefined);
+      } catch {
+        extracted = undefined;
+      }
+    }
+
+    if (extracted === undefined) {
+      inputHashes.push(await hashFileCached(file.absPath));
+      rowFingerprintsTruncated = true;
+      continue;
+    }
+
+    inputHashes.push(...extracted.inputHashes);
+    if (allTablesHaveCompleteUnitIds) {
+      if (extracted.unitColumn === undefined) {
+        allTablesHaveCompleteUnitIds = false;
+      } else {
+        unitColumnByInput[file.relPath] = extracted.unitColumn;
+        if (extracted.hasMissingUnitIds === true) {
+          hasMissingUnitIds = true;
+        }
+        if (extracted.unitIds.length === 0) {
+          anyTableEmptyUnitIds = true;
+          hasMissingUnitIds = true;
+        } else {
+          for (const uid of extracted.unitIds) {
+            if (!unitIdSet.has(uid)) {
+              unitIdSet.add(uid);
+              unitIds.push(uid);
+            }
+          }
+        }
+      }
+    }
+    if (extracted.rowFingerprintsTruncated === true) {
+      rowFingerprintsTruncated = true;
+    }
+    for (const [hash, count] of Object.entries(extracted.rowFingerprintCounts)) {
+      if (Object.hasOwn(rowFingerprintCounts, hash)) {
+        rowFingerprintCounts[hash] = rowFingerprintCounts[hash]! + count;
+      } else if (distinctFingerprintCount < ROW_FINGERPRINT_CAP) {
+        rowFingerprintCounts[hash] = count;
+        distinctFingerprintCount += 1;
+      } else {
+        rowFingerprintsTruncated = true;
+      }
     }
   }
 
-  const resolvedFiles: Array<{ relPath: string; absPath: string; isTabular: boolean }> = [];
-  for (let i = 0; i < declaredInputs.length; i += 1) {
-    const input = declaredInputs[i]!;
-    const absPath = await verifySourceRegularFile(sourcesRootDir, input, `declaredInputs[${i}]`);
-    resolvedFiles.push({
-      relPath: input,
-      absPath,
-      isTabular: isTabularSourceFile(input),
-    });
-  }
+  const preserveUnitColumns = allTablesHaveCompleteUnitIds && Object.keys(unitColumnByInput).length > 0;
+  // Retain all non-empty unitIds even when another row/table had blank IDs so known ID overlaps
+  // still classify as "overlapping", while `hasMissingUnitIds: true` prevents claiming "disjoint".
+  const preserveUnitIds = preserveUnitColumns && unitIds.length > 0;
+  const effectiveMissingUnitIds = hasMissingUnitIds || anyTableEmptyUnitIds;
+  const uniqueUnitCols = preserveUnitColumns ? Array.from(new Set(Object.values(unitColumnByInput))) : [];
+  const sharedResolvedUnitColumn = uniqueUnitCols.length === 1 ? uniqueUnitCols[0] : options.unitColumn;
 
-  return extractMultiFileTabularDataUnit(resolvedFiles, {
-    ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
-    ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
-    ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
-    cohortIds: options.cohortIds,
-    derivedFromHashes: options.derivedFromHashes,
-  });
+  return {
+    ...(preserveUnitColumns && sharedResolvedUnitColumn !== undefined ? { unitColumn: sharedResolvedUnitColumn } : {}),
+    ...(preserveUnitIds && options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+    ...(preserveUnitColumns ? { unitColumnByInput } : {}),
+    ...(options.studyId !== undefined && options.studyId.trim().length > 0 ? { studyId: options.studyId.trim() } : {}),
+    unitIds: preserveUnitIds ? unitIds : [],
+    inputHashes: Array.from(new Set(inputHashes)).sort(),
+    derivedFromHashes: Array.from(new Set(options.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
+    cohortIds: Array.from(new Set(options.cohortIds.map((c) => c.trim()).filter(Boolean))),
+    rowFingerprintCounts,
+    ...(rowFingerprintsTruncated ? { rowFingerprintsTruncated: true } : {}),
+    ...(preserveUnitColumns && effectiveMissingUnitIds ? { hasMissingUnitIds: true } : {}),
+  };
 }
 
 function mergeFetchedRecords(
@@ -5012,7 +7354,18 @@ function remapCheckRelPaths(check: Check, promotedByOriginalRelPath: ReadonlyMap
     for (const [k, v] of Object.entries(lastRun.inputHashes)) {
       remappedHashes[mapPath(k)] = v;
     }
-    lastRun = { ...lastRun, inputHashes: remappedHashes };
+    let remappedFileKinds: Record<string, InputFileKind> | undefined;
+    if (lastRun.inputFileKinds !== undefined) {
+      remappedFileKinds = {};
+      for (const [k, v] of Object.entries(lastRun.inputFileKinds)) {
+        remappedFileKinds[mapPath(k)] = v;
+      }
+    }
+    lastRun = {
+      ...lastRun,
+      inputHashes: remappedHashes,
+      ...(remappedFileKinds !== undefined ? { inputFileKinds: remappedFileKinds } : {}),
+    };
   }
   if (!changed) return check;
   return {
@@ -5124,6 +7477,7 @@ export async function ingestAgentProposal(
         ? { allowPublishedValueDataChecks: options.allowPublishedValueDataChecks }
         : {}),
       ...(stagedFetchedSources !== undefined ? { stagedFetchedSources } : {}),
+      checkFreshness: before.checkFreshness,
     },
   );
   const rejectedItems: ProposalItemError[] = [...itemErrors];
@@ -5199,6 +7553,140 @@ export async function ingestAgentProposal(
     verified: boolean;
   }> = [];
 
+  type PreparedPassageOutcome =
+    | { ok: true; check: Check; verified: boolean }
+    | { ok: false; aborted: CheckAbortedError }
+    | { ok: false; error: unknown };
+
+  const passageSpecs = validChecks.filter((spec): spec is ValidatedPassageCheckSpec => spec.kind === "passage");
+  const precomputedPassages = new Map<string, PreparedPassageOutcome>();
+  if (passageSpecs.length > 0) {
+    const passageSettled = await runWithConcurrency(
+      passageSpecs,
+      4,
+      async (spec): Promise<[string, PreparedPassageOutcome]> => {
+        try {
+          if (options.signal?.aborted) {
+            throw new CheckAbortedError("Passage verification aborted");
+          }
+          const inputHashPairs = await Promise.all(
+            spec.declaredInputs.map(async (input) => [input, await hashSourceFile(sourcesRootDir, input)] as const),
+          );
+          const sourceHash =
+            inputHashPairs.find(([input]) => input === spec.passage.sourceFile)?.[1] ??
+            (await hashSourceFile(sourcesRootDir, spec.passage.sourceFile));
+          const allInputHashes = Array.from(new Set([sourceHash, ...inputHashPairs.map(([, h]) => h)])).sort();
+
+          const fetchedInfo = collectFetchedAccessions([spec.passage.sourceFile, ...spec.declaredInputs]);
+          const isFetchedPassage =
+            isFetchedSourcePath(spec.passage.sourceFile) ||
+            fetchedMetaByLowerRelPath.has(spec.passage.sourceFile.toLowerCase());
+
+          let verdict = spec.verdict;
+          let summary = spec.summary;
+          let verified = true;
+          const sourceFullPath = await verifySourceRegularFile(
+            sourcesRootDir,
+            spec.passage.sourceFile,
+            `passage("${spec.id}").sourceFile`,
+          );
+          const isPdfPassage = spec.passage.sourceFile.toLowerCase().endsWith(".pdf");
+          const verification = isPdfPassage
+            ? await verifyPdfPassage(sourceFullPath, spec.passage.page, spec.passage.quote, {
+                ...(options.pdfToolsFolder !== undefined ? { pdfToolsFolder: options.pdfToolsFolder } : {}),
+                ...(options.signal !== undefined ? { signal: options.signal } : {}),
+                ...(spec.passage.figureOrTable !== undefined ? { figureOrTable: spec.passage.figureOrTable } : {}),
+              })
+            : await verifyTextPassage(sourceFullPath, spec.passage.quote, {
+                ...(spec.passage.figureOrTable !== undefined ? { figureOrTable: spec.passage.figureOrTable } : {}),
+              });
+          let inconclusiveReason: string | undefined;
+          if (!verification.verified) {
+            if (verification.inconclusive === true && verification.negationDetected !== true) {
+              verified = false;
+              verdict = "inconclusive";
+              const ambiguityNote = truncateInconclusiveReason(verification.reason ?? "ambiguous negation context");
+              inconclusiveReason = ambiguityNote;
+              if (!summary.includes(ambiguityNote)) {
+                summary = `${summary} (inconclusive: ${ambiguityNote})`;
+              }
+            } else {
+              if (isFetchedPassage) {
+                throw new Error(
+                  `Unverified passage in ${isPdfPassage ? "fetched PDF" : "fetched source"} "${spec.passage.sourceFile}" (page ${spec.passage.page}): ${verification.reason ?? "quote not found"}`,
+                );
+              }
+              verified = false;
+              verdict = "inconclusive";
+              inconclusiveReason = truncateInconclusiveReason(verification.reason ?? "quote not found on cited page");
+              if (!summary.endsWith(" (unverified passage)")) {
+                summary = `${summary} (unverified passage)`;
+              }
+            }
+          }
+
+          // Never trust agent-supplied cohortIds on fetched checks; use backend-extracted dataset accessions only.
+          const resolvedCohortIds = fetchedInfo.isFetched
+            ? [...fetchedInfo.accessions]
+            : Array.from(new Set(spec.cohortIds.map((c) => c.trim()).filter(Boolean)));
+
+          const dataUnit: DataUnit = {
+            ...(spec.unitKind !== undefined ? { unitKind: spec.unitKind } : {}),
+            ...(spec.studyId !== undefined ? { studyId: spec.studyId } : {}),
+            unitIds: [],
+            inputHashes: allInputHashes,
+            derivedFromHashes: Array.from(new Set(spec.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
+            cohortIds: resolvedCohortIds,
+            rowFingerprintCounts: {},
+          };
+
+          const surroundingContext =
+            verification.surroundingContext !== undefined && verification.surroundingContext.trim().length > 0
+              ? verification.surroundingContext.trim()
+              : undefined;
+
+          const check: Check = {
+            id: spec.id,
+            kind: "passage",
+            title: spec.title,
+            role: spec.role,
+            verdict,
+            summary,
+            ...(spec.refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure: spec.refutesClaimOnFailure } : {}),
+            ...(spec.supersedesCheckId !== undefined ? { supersedesCheckId: spec.supersedesCheckId } : {}),
+            ...(spec.supersedesMeta !== undefined ? { supersedesMeta: spec.supersedesMeta } : {}),
+            dataUnit,
+            declaredInputs: [...spec.declaredInputs],
+            ...(fetchedInfo.isFetched ? { origin: "fetched" as const } : {}),
+            passage: {
+              sourceFile: spec.passage.sourceFile,
+              sourceHash,
+              page: spec.passage.page,
+              ...(spec.passage.figureOrTable !== undefined ? { figureOrTable: spec.passage.figureOrTable } : {}),
+              quote: spec.passage.quote,
+              ...(surroundingContext !== undefined ? { surroundingContext } : {}),
+              ...(verdict === "inconclusive" && inconclusiveReason !== undefined ? { inconclusiveReason } : {}),
+            },
+            authoredBy: agentStamp,
+            createdAt: now,
+          };
+          return [spec.id, { ok: true, check, verified }];
+        } catch (err) {
+          if (err instanceof CheckAbortedError) {
+            return [spec.id, { ok: false, aborted: err }];
+          }
+          return [spec.id, { ok: false, error: err }];
+        }
+      },
+    );
+    for (const settled of passageSettled) {
+      if (settled.status === "fulfilled") {
+        const [id, outcome] = settled.value;
+        precomputedPassages.set(id, outcome);
+      }
+    }
+  }
+
   let dryRunProject = projectBefore;
   const droppedDryCheckIds = new Set<string>();
   for (const spec of validChecks) {
@@ -5247,8 +7735,44 @@ export async function ingestAgentProposal(
             ...(spec.studyId !== undefined ? { studyId: spec.studyId } : {}),
             cohortIds: resolvedCohortIds,
             derivedFromHashes: spec.derivedFromHashes,
+            inputFileKinds: spec.inputFileKinds,
+            ...(projectBefore.sourceSamplingRecords !== undefined
+              ? { sourceSamplingRecords: projectBefore.sourceSamplingRecords }
+              : {}),
           }),
         ]);
+
+        let resolvedTargetCheckRunHash: string | undefined;
+        if (spec.targetCheckId !== undefined) {
+          const auditTargetCheck = Object.hasOwn(projectBefore.checks, spec.targetCheckId)
+            ? projectBefore.checks[spec.targetCheckId]
+            : undefined;
+          const auditTargetParams =
+            auditTargetCheck !== undefined
+              ? await readCheckParams(projectDir, spec.targetCheckId).catch(() => undefined)
+              : undefined;
+          const specMeasuredFileHashes = await computeDeclaredMeasuredFileHashes(
+            sourcesRootDir,
+            spec.declaredInputs,
+            spec.inputFileKinds,
+            spec.evidenceSourceKind,
+            `check(${spec.id}).declaredInputs`,
+          );
+          const designMismatches = findTargetDesignMismatches(spec.params, auditTargetCheck, auditTargetParams, {
+            isCutoffSweep:
+              spec.expectedSupersededBreakItKind === "cutoff-sweep" || spec.supersedesMeta?.kind === "cutoff-sweep",
+            ...(spec.expectedSupersededBreakItKind !== undefined
+              ? { builtInBreakItKind: spec.expectedSupersededBreakItKind }
+              : {}),
+            checkMeasuredFileHashes: specMeasuredFileHashes,
+          });
+          if (designMismatches.length > 0) {
+            throw new Error(
+              `Check "${spec.id}" does not match target check "${spec.targetCheckId}" (${designMismatches.join("; ")})`,
+            );
+          }
+          resolvedTargetCheckRunHash = computeTargetCheckRunHash(auditTargetCheck);
+        }
 
         const check: Check = {
           id: spec.id,
@@ -5257,9 +7781,14 @@ export async function ingestAgentProposal(
           role: spec.role,
           verdict: "inconclusive",
           summary: spec.summary ?? spec.title,
-          ...(spec.refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure: spec.refutesClaimOnFailure } : {}),
+          ...(spec.refutesClaimOnFailure === false ? { refutesClaimOnFailure: false } : {}),
+          ...(spec.targetCheckId !== undefined ? { targetCheckId: spec.targetCheckId } : {}),
+          ...(resolvedTargetCheckRunHash !== undefined ? { targetCheckRunHash: resolvedTargetCheckRunHash } : {}),
+          ...(spec.supersedesCheckId !== undefined ? { supersedesCheckId: spec.supersedesCheckId } : {}),
+          ...(spec.supersedesMeta !== undefined ? { supersedesMeta: spec.supersedesMeta } : {}),
           dataUnit,
           declaredInputs: [...spec.declaredInputs],
+          ...(spec.evidenceSourceKind !== undefined ? { evidenceSourceKind: spec.evidenceSourceKind } : {}),
           ...(fetchedInfo.isFetched ? { origin: "fetched" as const } : {}),
           scriptPath: `${CHECKS_DIR}/${spec.id}/script.py`,
           paramsPath: `${CHECKS_DIR}/${spec.id}/params.json`,
@@ -5273,86 +7802,18 @@ export async function ingestAgentProposal(
         dryRunProject = appendAgentCheck(dryRunProject, check, spec.links, now);
         preparedDataSpecs.push({ spec, check: dryRunProject.checks[spec.id]!, script: scriptText, params: spec.params });
       } else {
-        const inputHashPairs = await Promise.all(
-          spec.declaredInputs.map(async (input) => [input, await hashSourceFile(sourcesRootDir, input)] as const),
-        );
-        const sourceHash =
-          inputHashPairs.find(([input]) => input === spec.passage.sourceFile)?.[1] ??
-          (await hashSourceFile(sourcesRootDir, spec.passage.sourceFile));
-        const allInputHashes = Array.from(new Set([sourceHash, ...inputHashPairs.map(([, h]) => h)])).sort();
-
-        const fetchedInfo = collectFetchedAccessions([spec.passage.sourceFile, ...spec.declaredInputs]);
-        const isFetchedPassage =
-          isFetchedSourcePath(spec.passage.sourceFile) ||
-          fetchedMetaByLowerRelPath.has(spec.passage.sourceFile.toLowerCase());
-
-        let verdict = spec.verdict;
-        let summary = spec.summary;
-        let verified = true;
-        const sourceFullPath = await verifySourceRegularFile(
-          sourcesRootDir,
-          spec.passage.sourceFile,
-          `passage("${spec.id}").sourceFile`,
-        );
-        const isPdfPassage = spec.passage.sourceFile.toLowerCase().endsWith(".pdf");
-        const verification = isPdfPassage
-          ? await verifyPdfPassage(sourceFullPath, spec.passage.page, spec.passage.quote, {
-              ...(options.pdfToolsFolder !== undefined ? { pdfToolsFolder: options.pdfToolsFolder } : {}),
-              ...(options.signal !== undefined ? { signal: options.signal } : {}),
-            })
-          : await verifyTextPassage(sourceFullPath, spec.passage.quote);
-        if (!verification.verified) {
-          if (isFetchedPassage) {
-            throw new Error(
-              `Unverified passage in ${isPdfPassage ? "fetched PDF" : "fetched source"} "${spec.passage.sourceFile}" (page ${spec.passage.page}): ${verification.reason ?? "quote not found"}`,
-            );
-          }
-          verified = false;
-          verdict = "inconclusive";
-          if (!summary.endsWith(" (unverified passage)")) {
-            summary = `${summary} (unverified passage)`;
-          }
+        const outcome = precomputedPassages.get(spec.id);
+        if (outcome === undefined) {
+          throw new Error(`Passage check "${spec.id}" did not produce a verification outcome`);
         }
-
-        // Never trust agent-supplied cohortIds on fetched checks; use backend-extracted dataset accessions only.
-        const resolvedCohortIds = fetchedInfo.isFetched
-          ? [...fetchedInfo.accessions]
-          : Array.from(new Set(spec.cohortIds.map((c) => c.trim()).filter(Boolean)));
-
-        const dataUnit: DataUnit = {
-          ...(spec.unitKind !== undefined ? { unitKind: spec.unitKind } : {}),
-          ...(spec.studyId !== undefined ? { studyId: spec.studyId } : {}),
-          unitIds: [],
-          inputHashes: allInputHashes,
-          derivedFromHashes: Array.from(new Set(spec.derivedFromHashes.map((h) => h.trim()).filter(Boolean))),
-          cohortIds: resolvedCohortIds,
-          rowFingerprintCounts: {},
-        };
-
-        const check: Check = {
-          id: spec.id,
-          kind: "passage",
-          title: spec.title,
-          role: spec.role,
-          verdict,
-          summary,
-          ...(spec.refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure: spec.refutesClaimOnFailure } : {}),
-          dataUnit,
-          declaredInputs: [...spec.declaredInputs],
-          ...(fetchedInfo.isFetched ? { origin: "fetched" as const } : {}),
-          passage: {
-            sourceFile: spec.passage.sourceFile,
-            sourceHash,
-            page: spec.passage.page,
-            ...(spec.passage.figureOrTable !== undefined ? { figureOrTable: spec.passage.figureOrTable } : {}),
-            quote: spec.passage.quote,
-          },
-          authoredBy: agentStamp,
-          createdAt: now,
-        };
-
-        dryRunProject = appendAgentCheck(dryRunProject, check, spec.links, now);
-        preparedPassageSpecs.push({ spec, check: dryRunProject.checks[spec.id]!, verified });
+        if (!outcome.ok) {
+          if ("aborted" in outcome) {
+            throw outcome.aborted;
+          }
+          throw outcome.error;
+        }
+        dryRunProject = appendAgentCheck(dryRunProject, outcome.check, spec.links, now);
+        preparedPassageSpecs.push({ spec, check: dryRunProject.checks[spec.id]!, verified: outcome.verified });
       }
     } catch (err) {
       if (err instanceof CheckAbortedError) {
@@ -5586,6 +8047,27 @@ export async function ingestAgentProposal(
     }
 
     const isFailed = execResult.updatedCheck.verdict === "failed";
+    // MF #7a: When an agent check supersedes a break-it check of a known deterministic kind,
+    // verify the executed script's actual result.details.break_it_kind matches that exact kind
+    // before committing or stamping supersedesMeta.kind.
+    let verifiedSupersededBreakItKind: V2DeterministicBreakItKind | undefined;
+    if (item.spec.expectedSupersededBreakItKind !== undefined) {
+      const actualBreakItKind =
+        typeof execResult.updatedCheck.result?.details?.break_it_kind === "string"
+          ? execResult.updatedCheck.result.details.break_it_kind.trim()
+          : undefined;
+      if (isFailed || actualBreakItKind !== item.spec.expectedSupersededBreakItKind) {
+        failedCheckIds.add(item.spec.id);
+        rejectedItems.push({
+          itemRef: `check:${item.spec.id}`,
+          error: `Check "${item.spec.id}" supersedes "${item.spec.supersedesCheckId}" (break-it kind "${item.spec.expectedSupersededBreakItKind}"), but executed result.details.break_it_kind was ${actualBreakItKind !== undefined ? `"${actualBreakItKind}"` : "missing"}`,
+        });
+        executedCheckCount += 1;
+        continue;
+      }
+      verifiedSupersededBreakItKind = item.spec.expectedSupersededBreakItKind;
+    }
+
     const usesStagedFetched =
       stagedFetchedSources !== undefined && item.spec.declaredInputs.some((inp) => stagedFetchedSources.has(inp));
     if (isFailed) {
@@ -5602,7 +8084,51 @@ export async function ingestAgentProposal(
     } else {
       succeededDataCheckCount += 1;
     }
-    const linksToAttach = isFailed ? [] : item.spec.links;
+    // Failed local agent data checks targeting existing claims retain their links with verdict: "failed".
+    const linksToAttach = item.spec.links;
+    const baseUpdatedCheck: Check =
+      verifiedSupersededBreakItKind !== undefined && execResult.updatedCheck.supersedesMeta !== undefined
+        ? {
+            ...execResult.updatedCheck,
+            supersedesMeta: {
+              ...execResult.updatedCheck.supersedesMeta,
+              kind: verifiedSupersededBreakItKind,
+            },
+          }
+        : execResult.updatedCheck;
+    const updatedCheckWithKinds: Check =
+      baseUpdatedCheck.lastRun !== undefined &&
+      baseUpdatedCheck.lastRun.inputFileKinds === undefined &&
+      Object.keys(item.spec.inputFileKinds).length > 0
+        ? {
+            ...baseUpdatedCheck,
+            lastRun: {
+              ...baseUpdatedCheck.lastRun,
+              inputFileKinds: { ...item.spec.inputFileKinds },
+            },
+          }
+        : baseUpdatedCheck;
+
+    if (!isFailed && updatedCheckWithKinds.targetCheckId !== undefined) {
+      const targetBeforeCommit = Object.hasOwn(projectBefore.checks, updatedCheckWithKinds.targetCheckId)
+        ? projectBefore.checks[updatedCheckWithKinds.targetCheckId]
+        : undefined;
+      if (
+        targetBeforeCommit === undefined ||
+        !sharesVerifiedMeasuredFileWithTarget(
+          extractVerifiedMeasuredFileHashes(updatedCheckWithKinds),
+          targetBeforeCommit,
+        )
+      ) {
+        failedCheckIds.add(item.spec.id);
+        rejectedItems.push({
+          itemRef: `check:${item.spec.id}`,
+          error: `Check "${item.spec.id}" did not run on any verified measured input file of targetCheckId "${updatedCheckWithKinds.targetCheckId}"`,
+        });
+        executedCheckCount += 1;
+        continue;
+      }
+    }
 
     after = await withProjectLock(projectDir, async () => {
       if (options.signal?.aborted) {
@@ -5612,7 +8138,7 @@ export async function ingestAgentProposal(
         });
       }
       const newlyPromoted = !isFailed ? await promoteUsedStagedSources(item.spec.declaredInputs, "table") : [];
-      const finalCheckToCommit = remapCheckRelPaths(execResult.updatedCheck, promotedByOriginalRelPath);
+      const finalCheckToCommit = remapCheckRelPaths(updatedCheckWithKinds, promotedByOriginalRelPath);
       let latestProject = await readProject(projectDir);
       if (newlyPromoted.length > 0) {
         latestProject = updateProjectMeta(
@@ -5778,10 +8304,10 @@ export async function ingestAgentProposal(
       : undefined;
 
   const succeededCheckCount = succeededDataCheckCount + verifiedPassageCount;
-  // Do not persist answerSummary when checks were proposed and zero verified/succeeded checks completed,
-  // or when it binds a live value from a check that failed or did not execute.
+  // Do not persist answerSummary when suppressed for parallel workers, when checks were proposed and
+  // zero verified/succeeded checks completed, or when it binds a live value from a failed/unexecuted check.
   const effectiveAnswerSummary =
-    rawChecksCount > 0 && succeededCheckCount === 0
+    options.suppressAnswerSummary === true || (rawChecksCount > 0 && succeededCheckCount === 0)
       ? undefined
       : filterSummaryUnsucceededRef(answerSummary, `${PROPOSAL_FILE}.answerSummary`);
   let persistedAnswerSummary = questionMatchesBefore ? effectiveAnswerSummary : undefined;
@@ -5871,11 +8397,11 @@ export async function ingestAgentProposal(
         const basis = computeQuestionAnswerBasis(postEval, targetQuestionId);
         const currentQs = getNormalizedProjectQuestions(nextProject);
         if (currentQs.some((q) => q.id === targetQuestionId)) {
-          const nextQuestions = currentQs.map((q) =>
-            q.id === targetQuestionId
-              ? { ...q, answerSummary: answerSummaryToPersist, answerBasis: basis, updatedAt: now }
-              : q,
-          );
+          const nextQuestions = currentQs.map((q) => {
+            if (q.id !== targetQuestionId) return q;
+            const { answerStaleReason: _clearedStale, ...restQ } = q;
+            return { ...restQ, answerSummary: answerSummaryToPersist, answerBasis: basis, updatedAt: now };
+          });
           nextProject = syncPrimaryQuestionMirrors({
             ...nextProject,
             questions: nextQuestions,
@@ -5989,6 +8515,18 @@ function buildValidatedDeterministicBreakItParams(
           declaredInputs.push(controlCsv.sourceRel);
         }
       }
+      if (merged.max_control_abs !== undefined) {
+        if (typeof merged.max_control_abs !== "number" || !Number.isFinite(merged.max_control_abs) || merged.max_control_abs < 0) {
+          throw new Error('Break-It parameter "max_control_abs" must be a finite number >= 0.');
+        }
+        if (merged.max_control_abs_effect !== undefined && merged.max_control_abs_effect !== merged.max_control_abs) {
+          throw new Error(
+            'Break-It parameters "max_control_abs_effect" and "max_control_abs" cannot specify conflicting values.',
+          );
+        }
+        merged.max_control_abs_effect = merged.max_control_abs;
+        delete merged.max_control_abs;
+      }
       const built = buildNegativeControlParams(merged as unknown as NegativeControlParams);
       return {
         params: { ...built },
@@ -6005,6 +8543,576 @@ function buildValidatedDeterministicBreakItParams(
       };
     }
   }
+}
+
+const PRESERVED_DETERMINISTIC_BREAK_IT_KEYS_BY_KIND: Readonly<
+  Record<V2DeterministicBreakItKind, readonly string[]>
+> = {
+  "leave-one-group-out": [
+    "expected_sign",
+    "ci_method",
+    "n_bootstrap",
+    "pair_column",
+    "seed",
+    "min_survival_fraction",
+    "delimiter",
+    "table_delimiter",
+    "table_skip_lines",
+    "table_has_r_row_names",
+    "table_headers",
+  ],
+  "cutoff-sweep": [
+    "expected_sign",
+    "subgroup_column",
+    "omit_group_column",
+    "alpha",
+    "min_survival_fraction",
+    "low_operator",
+    "delimiter",
+    "table_delimiter",
+    "table_skip_lines",
+    "table_has_r_row_names",
+    "table_headers",
+  ],
+  "duplicate-rows": [
+    "max_duplicate_fraction",
+    "visit_column",
+    "condition_column",
+    "delimiter",
+    "table_delimiter",
+    "table_skip_lines",
+    "table_has_r_row_names",
+    "table_headers",
+  ],
+  "label-permutation": [
+    "alpha",
+    "n_permutations",
+    "seed",
+    "block_column",
+    "claim_assertion",
+    "estimand",
+    "delimiter",
+    "table_delimiter",
+    "table_skip_lines",
+    "table_has_r_row_names",
+    "table_headers",
+  ],
+  "negative-control": [
+    "max_control_ratio",
+    "max_control_abs_effect",
+    "min_active_abs_effect",
+    "min_practical_floor",
+    "alpha",
+    "control_csv",
+    "control_delimiter",
+    "control_baseline_label",
+    "delimiter",
+    "table_delimiter",
+    "table_skip_lines",
+    "table_has_r_row_names",
+    "table_headers",
+  ],
+  "subgroup-reversal": [
+    "reversal_verdict",
+    "min_opposing_fraction",
+    "delimiter",
+    "table_delimiter",
+    "table_skip_lines",
+    "table_has_r_row_names",
+    "table_headers",
+  ],
+};
+
+const DESIGN_GOVERNED_WHEN_CHANGED_KEYS = new Set([
+  "delimiter",
+  "table_delimiter",
+  "table_skip_lines",
+  "table_has_r_row_names",
+  "table_headers",
+  "visit_column",
+  "block_column",
+  "claim_assertion",
+  "estimand",
+  "unit_column",
+  "factor_columns",
+]);
+
+function readNonEmptyTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Returns the slot discriminator distinguishing sibling deterministic stress tests of the same
+ * `(kind, targetCheckId)` (e.g. `group_column`, `stratum_column`, or `control_label`).
+ */
+export function getDeterministicBreakItSlotDiscriminator(
+  kind: V2DeterministicBreakItKind,
+  params?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  if (params === undefined) return undefined;
+  switch (kind) {
+    case "leave-one-group-out":
+      return readNonEmptyTrimmedString(params.group_column);
+    case "subgroup-reversal":
+      return readNonEmptyTrimmedString(params.stratum_column);
+    case "negative-control":
+      return readNonEmptyTrimmedString(params.control_label);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Extracts the slot discriminator of an existing deterministic Break-It check from its saved
+ * params, result details, or canonical title.
+ */
+export function extractCheckSlotDiscriminator(
+  check: Check,
+  kind: V2DeterministicBreakItKind,
+  checkParams?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const fromParams = getDeterministicBreakItSlotDiscriminator(kind, checkParams);
+  if (fromParams !== undefined) return fromParams;
+  const fromDetails = getDeterministicBreakItSlotDiscriminator(kind, check.result?.details);
+  if (fromDetails !== undefined) return fromDetails;
+  switch (kind) {
+    case "leave-one-group-out": {
+      const m = /^Leave-one-group-out \((.+)\)$/.exec(check.title);
+      return m ? readNonEmptyTrimmedString(m[1]) : undefined;
+    }
+    case "subgroup-reversal": {
+      const m = /^Subgroup reversal \((.+)\)$/.exec(check.title);
+      return m ? readNonEmptyTrimmedString(m[1]) : undefined;
+    }
+    case "negative-control": {
+      const m = /^Negative control \((.+)\)$/.exec(check.title);
+      return m ? readNonEmptyTrimmedString(m[1]) : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function detectKnownBreakItKind(check: Check): V2DeterministicBreakItKind | undefined {
+  if (check.builtInBreakItKind !== undefined && VALID_DETERMINISTIC_BREAK_IT_KINDS.has(check.builtInBreakItKind)) {
+    return check.builtInBreakItKind as V2DeterministicBreakItKind;
+  }
+  if (check.supersedesMeta?.kind !== undefined && VALID_DETERMINISTIC_BREAK_IT_KINDS.has(check.supersedesMeta.kind)) {
+    return check.supersedesMeta.kind as V2DeterministicBreakItKind;
+  }
+  if (
+    typeof check.result?.details?.break_it_kind === "string" &&
+    VALID_DETERMINISTIC_BREAK_IT_KINDS.has(check.result.details.break_it_kind)
+  ) {
+    return check.result.details.break_it_kind as V2DeterministicBreakItKind;
+  }
+  if (check.lastRun?.scriptHash !== undefined) {
+    for (const k of VALID_DETERMINISTIC_BREAK_IT_KINDS) {
+      if (check.lastRun.scriptHash === sha256Text(createBreakItScript(k as V2DeterministicBreakItKind))) {
+        return k as V2DeterministicBreakItKind;
+      }
+    }
+  }
+  for (const k of VALID_DETERMINISTIC_BREAK_IT_KINDS) {
+    if (check.id.startsWith(`breakit-${k}-`)) {
+      return k as V2DeterministicBreakItKind;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Shared helper preserving scientist-configured deterministic Break-It settings across Rerun,
+ * automatic post-run stress tests, and Full Auto replacements. Never copies `refutes_claim_on_failure`
+ * (handled strictly via scientist-only `Check.refutesClaimOnFailure`).
+ */
+export function mergePreservedDeterministicBreakItParams(
+  kind: V2DeterministicBreakItKind,
+  oldParams: Readonly<Record<string, unknown>> | undefined,
+  plannedParams: Readonly<Record<string, unknown>>,
+  targetDesignChanged = false,
+  profile?: CsvProfile,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...plannedParams };
+  if (kind === "negative-control") {
+    if (merged.max_control_abs_effect === undefined && merged.max_control_abs !== undefined) {
+      merged.max_control_abs_effect = merged.max_control_abs;
+    }
+    delete merged.max_control_abs;
+  }
+  delete merged.refutes_claim_on_failure;
+
+  if (oldParams === undefined) {
+    return merged;
+  }
+
+  const normalizedOld: Record<string, unknown> = { ...oldParams };
+  delete normalizedOld.refutes_claim_on_failure;
+  if (kind === "negative-control") {
+    if (normalizedOld.max_control_abs_effect === undefined && normalizedOld.max_control_abs !== undefined) {
+      normalizedOld.max_control_abs_effect = normalizedOld.max_control_abs;
+    }
+    delete normalizedOld.max_control_abs;
+  }
+
+  const allowedKeys = PRESERVED_DETERMINISTIC_BREAK_IT_KEYS_BY_KIND[kind] ?? [];
+  for (const key of allowedKeys) {
+    if (normalizedOld[key] === undefined) continue;
+    // low_operator is strictly validated against targetCheck.design.low_operator; keep planned when present.
+    if (key === "low_operator" && merged.low_operator !== undefined) continue;
+    // Design-governed fields derived from the current targetCheck.design or refreshed profile must never be overwritten by stale oldParams.
+    if (
+      (DESIGN_GOVERNED_WHEN_CHANGED_KEYS.has(key) && (targetDesignChanged || merged[key] !== undefined)) ||
+      (key === "delimiter" && merged.table_delimiter !== undefined)
+    ) {
+      continue;
+    }
+    merged[key] = normalizedOld[key];
+  }
+
+  // MF #6: Preserve scientist-configured grouping/stratum column (e.g. Quick Confound on "batch"
+  // when design.group_columns only declared "site") as long as it still exists in the source table.
+  if (kind === "leave-one-group-out" || kind === "subgroup-reversal") {
+    const groupColKey = kind === "leave-one-group-out" ? "group_column" : "stratum_column";
+    const oldGroupCol = readNonEmptyTrimmedString(normalizedOld[groupColKey]);
+    if (oldGroupCol !== undefined) {
+      if (profile !== undefined && !profile.columns.some((c) => c.name === oldGroupCol)) {
+        throw new DeterministicBreakItConflictError(
+          "target-design-mismatch",
+          `Cannot rerun "${kind}" check: previously configured ${groupColKey} "${oldGroupCol}" no longer exists in "${profile.fileName}" (available: ${profile.columns.map((c) => c.name).join(", ")}).`,
+        );
+      }
+      merged[groupColKey] = oldGroupCol;
+    }
+  }
+
+  if (
+    kind === "cutoff-sweep" &&
+    typeof normalizedOld.baseline_cutoff === "number" &&
+    Number.isFinite(normalizedOld.baseline_cutoff) &&
+    Array.isArray(normalizedOld.cutoffs) &&
+    typeof merged.baseline_cutoff === "number" &&
+    Number.isFinite(merged.baseline_cutoff)
+  ) {
+    const oldBase = normalizedOld.baseline_cutoff;
+    const newBase = merged.baseline_cutoff;
+    const oldCutoffs = normalizedOld.cutoffs.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    if (oldCutoffs.length > 0) {
+      // If baseline_cutoff did NOT change, keep the scientist's exact cutoff grid untouched.
+      if (Math.abs(newBase - oldBase) <= 1e-9) {
+        merged.cutoffs = [...oldCutoffs];
+      } else {
+        // Only replan or shift cutoffs when baseline_cutoff actually changed.
+        const thresholdColName = typeof merged.threshold_column === "string" ? merged.threshold_column : undefined;
+        const thresholdCol =
+          profile !== undefined && thresholdColName !== undefined
+            ? profile.columns.find((c) => c.name === thresholdColName)
+            : undefined;
+        const defaultOldCutoffs = thresholdCol?.quantiles
+          ? Array.from(
+              new Set(
+                [
+                  thresholdCol.quantiles.q20,
+                  thresholdCol.quantiles.q35,
+                  thresholdCol.quantiles.q50,
+                  thresholdCol.quantiles.q65,
+                  thresholdCol.quantiles.q80,
+                  oldBase,
+                ].filter((v) => Number.isFinite(v)),
+              ),
+            ).sort((a, b) => a - b)
+          : undefined;
+        const sortedOld = Array.from(new Set(oldCutoffs)).sort((a, b) => a - b);
+        const matchesDefaultQuantiles =
+          defaultOldCutoffs !== undefined &&
+          defaultOldCutoffs.length === sortedOld.length &&
+          defaultOldCutoffs.every((v, idx) => Math.abs(v - sortedOld[idx]!) <= 1e-9);
+        if (!matchesDefaultQuantiles) {
+          const shifted = Array.from(
+            new Set(sortedOld.map((v) => Number((newBase + (v - oldBase)).toPrecision(12)))),
+          ).sort((a, b) => a - b);
+          if (!shifted.some((v) => Math.abs(v - newBase) <= 1e-9)) {
+            shifted.push(newBase);
+            shifted.sort((a, b) => a - b);
+          }
+          merged.cutoffs = shifted;
+        }
+      }
+    }
+  }
+
+  return merged;
+}
+
+function deterministicCheckMatchesKind(check: Check, kind: V2DeterministicBreakItKind): boolean {
+  if (check.builtInBreakItKind === kind) return true;
+  if (check.supersedesMeta?.kind === kind) return true;
+  if (check.result?.details?.break_it_kind === kind) return true;
+  if (check.lastRun?.scriptHash === sha256Text(createBreakItScript(kind))) return true;
+  return check.id.startsWith(`breakit-${kind}-`);
+}
+
+function findMatchingSupersedableCheckId(
+  project: DraftProject,
+  claim: Claim,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+  params: {
+    role: CheckRole;
+    kind: V2DeterministicBreakItKind;
+    targetCheckId?: string;
+    explicitSupersedesCheckId?: string;
+    slotDiscriminator?: string;
+    paramsByCheckId?: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+  },
+): string | undefined {
+  const alreadySuperseded = computeSupersededCheckIdsForClaim(claim, project.checks, checkFreshness);
+  const matchesSupersedeTarget = (checkId: string, enforceSlot: boolean): boolean => {
+    const link = claim.evidence.find((e) => e.checkId === checkId);
+    if (!link || link.role !== params.role) return false;
+    const older = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
+    if (!older || older.kind !== "data") return false;
+    if ((older.targetCheckId ?? undefined) !== (params.targetCheckId ?? undefined)) return false;
+    if (!deterministicCheckMatchesKind(older, params.kind)) return false;
+    const freshness = Object.hasOwn(checkFreshness, older.id) ? checkFreshness[older.id] : undefined;
+    const isStale = freshness ? freshness.isStale : older.verdict === "stale";
+    const isFailed = older.verdict === "failed";
+    const isSourceRemoved = older.sourceRemovedFiles !== undefined && older.sourceRemovedFiles.length > 0;
+    if (!isFailed && !isStale && !isSourceRemoved) return false;
+    if (enforceSlot && params.slotDiscriminator !== undefined) {
+      const olderSlot = extractCheckSlotDiscriminator(older, params.kind, params.paramsByCheckId?.get(older.id));
+      if (olderSlot !== params.slotDiscriminator) return false;
+    }
+    return true;
+  };
+  const isEligibleOlder = (checkId: string): boolean =>
+    !alreadySuperseded.has(checkId) && matchesSupersedeTarget(checkId, true);
+
+  if (params.explicitSupersedesCheckId !== undefined) {
+    if (!matchesSupersedeTarget(params.explicitSupersedesCheckId, false)) {
+      return undefined;
+    }
+    // Traverse forward across ALL failed/stale retry links (including intermediate failed nodes
+    // superseded by a later failed attempt, e.g. stale A <- failed B <- failed C) so a passing
+    // retry points to the latest un-superseded head (C) and clears the entire chain transitively.
+    const reachable = new Set<string>([params.explicitSupersedesCheckId]);
+    const queue: string[] = [params.explicitSupersedesCheckId];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const link of claim.evidence) {
+        const candidateId = link.checkId;
+        if (reachable.has(candidateId) || !matchesSupersedeTarget(candidateId, false)) continue;
+        const candidate = Object.hasOwn(project.checks, candidateId) ? project.checks[candidateId] : undefined;
+        if (candidate?.supersedesCheckId === current) {
+          reachable.add(candidateId);
+          queue.push(candidateId);
+        }
+      }
+    }
+    for (let i = claim.evidence.length - 1; i >= 0; i -= 1) {
+      const candidateId = claim.evidence[i]!.checkId;
+      if (reachable.has(candidateId) && !alreadySuperseded.has(candidateId)) {
+        return candidateId;
+      }
+    }
+    return undefined;
+  }
+
+  // Pick the most recently linked matching failed/stale/source-removed check for this (claimId, role, kind, targetCheckId, slotDiscriminator).
+  for (let i = claim.evidence.length - 1; i >= 0; i -= 1) {
+    const candidateId = claim.evidence[i]!.checkId;
+    if (isEligibleOlder(candidateId)) {
+      return candidateId;
+    }
+  }
+  return undefined;
+}
+
+function normalizeRelInputCsvForCompare(raw: unknown, fallbackSourceFile?: string): string | undefined {
+  const chosen = readNonEmptyTrimmedString(raw) ?? readNonEmptyTrimmedString(fallbackSourceFile);
+  if (chosen === undefined) return undefined;
+  const cleaned = chosen.replace(/\\/g, "/");
+  return cleaned.startsWith(`${SOURCES_DIR}/`) ? cleaned.slice(SOURCES_DIR.length + 1) : cleaned;
+}
+
+/**
+ * MF #5: Validates explicit clears/conflicts against `targetCheck.design` and derives omitted
+ * design-governed fields (`estimand`, `unit_column`, `claim_assertion`, `block_column`,
+ * `visit_column`, `id_column`, `low_operator`) when the stress test targets the same input table.
+ */
+function applyAndValidateTargetDesignParams(
+  kind: V2DeterministicBreakItKind,
+  rawParams: Readonly<Record<string, unknown>>,
+  sourceFile: string | undefined,
+  targetCheck: Check,
+): Record<string, unknown> {
+  const design = targetCheck.design;
+  if (design === undefined) {
+    return { ...rawParams };
+  }
+  const out: Record<string, unknown> = { ...rawParams };
+
+  const assertFieldNotClearedOrConflicting = (key: string, expected: string, label = key): void => {
+    if (!Object.hasOwn(rawParams, key)) return;
+    const rawVal = rawParams[key];
+    const trimmed = readNonEmptyTrimmedString(rawVal);
+    if (trimmed === undefined) {
+      throw new DeterministicBreakItConflictError(
+        "target-design-mismatch",
+        `Stress test explicitly cleared required ${label} "${expected}" from target check "${targetCheck.id}".`,
+      );
+    }
+    if (trimmed !== expected) {
+      throw new DeterministicBreakItConflictError(
+        "target-design-mismatch",
+        `Stress test ${label} "${trimmed}" conflicts with target check "${targetCheck.id}" design (${label} "${expected}").`,
+      );
+    }
+  };
+
+  if (design.unit_column !== undefined) {
+    assertFieldNotClearedOrConflicting("unit_column", design.unit_column);
+    assertFieldNotClearedOrConflicting("id_column", design.unit_column);
+    assertFieldNotClearedOrConflicting("pair_column", design.unit_column);
+  }
+  if (design.estimand !== undefined) {
+    assertFieldNotClearedOrConflicting("estimand", design.estimand);
+  }
+  if (design.claimAssertion !== undefined) {
+    assertFieldNotClearedOrConflicting("claim_assertion", design.claimAssertion);
+    assertFieldNotClearedOrConflicting("claimAssertion", design.claimAssertion, "claim_assertion");
+  }
+  if (design.block_column !== undefined) {
+    assertFieldNotClearedOrConflicting("block_column", design.block_column);
+  }
+  if (design.visit_column !== undefined) {
+    assertFieldNotClearedOrConflicting("visit_column", design.visit_column);
+  }
+  if (design.low_operator !== undefined) {
+    assertFieldNotClearedOrConflicting("low_operator", design.low_operator);
+  }
+
+  if (
+    design.comparison.kind === "threshold" &&
+    (kind === "label-permutation" ||
+      kind === "leave-one-group-out" ||
+      kind === "subgroup-reversal" ||
+      kind === "negative-control")
+  ) {
+    throw new DeterministicBreakItConflictError(
+      "target-design-mismatch",
+      `Target check "${targetCheck.id}" uses a threshold design (threshold_column "${design.comparison.threshold_column}") and does not support two-group "${kind}" stress tests.`,
+    );
+  }
+  if (design.comparison.kind !== "threshold" && kind === "cutoff-sweep") {
+    throw new DeterministicBreakItConflictError(
+      "target-design-mismatch",
+      `Target check "${targetCheck.id}" uses a ${design.comparison.kind} design (condition_column "${design.comparison.condition_column}") without a declared cutoff and does not support "cutoff-sweep" stress tests.`,
+    );
+  }
+  if (kind === "duplicate-rows") {
+    const requiredFactorCols = deriveRequiredFactorColumnsFromDesign(design);
+    if (requiredFactorCols.length > 0 && Object.hasOwn(rawParams, "factor_columns")) {
+      const rawFactors = rawParams.factor_columns;
+      if (!Array.isArray(rawFactors)) {
+        throw new DeterministicBreakItConflictError(
+          "target-design-mismatch",
+          `Stress test factor_columns must be an array including target check "${targetCheck.id}" factor columns (${requiredFactorCols.join(", ")}).`,
+        );
+      }
+      const presentFactors = new Set(
+        rawFactors
+          .filter((col): col is string => typeof col === "string")
+          .map((col) => col.trim())
+          .filter((col) => col.length > 0),
+      );
+      const missingFactors = requiredFactorCols.filter((col) => !presentFactors.has(col));
+      if (missingFactors.length > 0) {
+        throw new DeterministicBreakItConflictError(
+          "target-design-mismatch",
+          `Stress test explicitly cleared or omitted required factor_columns (${missingFactors.join(", ")}) from target check "${targetCheck.id}".`,
+        );
+      }
+    }
+  }
+
+  const effectiveInput = normalizeRelInputCsvForCompare(rawParams.input_csv, sourceFile);
+  const designInput = normalizeRelInputCsvForCompare(design.input_csv);
+  const sameInputFile = effectiveInput !== undefined && designInput !== undefined && effectiveInput === designInput;
+
+  if (sameInputFile) {
+    if (kind === "label-permutation") {
+      if (!Object.hasOwn(out, "estimand") && design.estimand !== undefined) {
+        out.estimand = design.estimand;
+      }
+      if (
+        !Object.hasOwn(out, "claim_assertion") &&
+        !Object.hasOwn(out, "claimAssertion") &&
+        design.claimAssertion !== undefined
+      ) {
+        out.claim_assertion = design.claimAssertion;
+      }
+      if (!Object.hasOwn(out, "block_column") && design.block_column !== undefined) {
+        out.block_column = design.block_column;
+      }
+      if (!Object.hasOwn(out, "unit_column") && design.unit_column !== undefined) {
+        out.unit_column = design.unit_column;
+      }
+    } else if (kind === "negative-control") {
+      const controlInput = normalizeRelInputCsvForCompare(rawParams.control_csv);
+      const controlOnSameFile = controlInput === undefined || controlInput === designInput;
+      if (!Object.hasOwn(out, "unit_column") && design.unit_column !== undefined && controlOnSameFile) {
+        out.unit_column = design.unit_column;
+      }
+    } else if (kind === "duplicate-rows") {
+      if (!Object.hasOwn(out, "id_column") && design.unit_column !== undefined) {
+        out.id_column = design.unit_column;
+      }
+      if (!Object.hasOwn(out, "visit_column") && design.visit_column !== undefined) {
+        out.visit_column = design.visit_column;
+      }
+      if (!Object.hasOwn(out, "factor_columns")) {
+        const requiredFactorCols = deriveRequiredFactorColumnsFromDesign(design);
+        if (requiredFactorCols.length > 0) {
+          out.factor_columns = requiredFactorCols;
+        }
+      }
+    } else if (kind === "cutoff-sweep") {
+      if (!Object.hasOwn(out, "low_operator") && design.low_operator !== undefined) {
+        out.low_operator = design.low_operator;
+      }
+    }
+  }
+
+  return out;
+}
+
+async function loadCandidateDeterministicCheckParams(
+  projectDir: string,
+  project: DraftProject,
+  claim: Claim,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+  criteria: { role: CheckRole; kind: V2DeterministicBreakItKind; targetCheckId?: string },
+): Promise<Map<string, Readonly<Record<string, unknown>>>> {
+  const map = new Map<string, Readonly<Record<string, unknown>>>();
+  for (const link of claim.evidence) {
+    if (link.role !== criteria.role) continue;
+    const check = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+    if (!check || check.kind !== "data") continue;
+    if (!deterministicCheckMatchesKind(check, criteria.kind)) continue;
+    if (criteria.targetCheckId !== undefined && (check.targetCheckId ?? undefined) !== criteria.targetCheckId) continue;
+    const freshness = Object.hasOwn(checkFreshness, check.id) ? checkFreshness[check.id] : undefined;
+    const isStale = freshness ? freshness.isStale : check.verdict === "stale";
+    const isFailed = check.verdict === "failed";
+    const isSourceRemoved = check.sourceRemovedFiles !== undefined && check.sourceRemovedFiles.length > 0;
+    if (!isFailed && !isStale && !isSourceRemoved) continue;
+    const saved = await readCheckParams(projectDir, check.id).catch(() => undefined);
+    if (saved !== undefined) {
+      map.set(check.id, saved);
+    }
+  }
+  return map;
 }
 
 /**
@@ -6027,6 +9135,10 @@ export async function runDeterministicBreakIt(
   if (!isPlainObject(rawParams)) {
     throw new Error("Break-It params must be a plain object");
   }
+  const targetCheckId =
+    request.targetCheckId !== undefined ? assertValidId(request.targetCheckId, "targetCheckId") : undefined;
+  const explicitSupersedesCheckId =
+    request.supersedesCheckId !== undefined ? assertValidId(request.supersedesCheckId, "supersedesCheckId") : undefined;
 
   const projectBefore = await readProject(projectDir);
   const targetClaim = projectBefore.claims.find((c) => c.id === safeClaimId);
@@ -6037,17 +9149,147 @@ export async function runDeterministicBreakIt(
     throw new Error(`Cannot run Break-It on retired claim "${safeClaimId}"`);
   }
 
-  const { params, declaredInputs, title } = buildValidatedDeterministicBreakItParams(
-    kind,
-    rawParams,
-    request.sourceFile,
-  );
-  for (const input of declaredInputs) {
-    await verifySourceRegularFile(projectDir, input, "Break-It input CSV");
-  }
-
   const beforeHashes = await readOnDiskCheckHashes(projectDir, projectBefore);
   const before = evaluateProject(projectBefore, beforeHashes);
+
+  // Deterministic negative-control checks always attach with role "control" (never "break-it").
+  const checkRole: CheckRole = kind === "negative-control" ? "control" : "break-it";
+  const targetCheck =
+    targetCheckId !== undefined && Object.hasOwn(projectBefore.checks, targetCheckId)
+      ? projectBefore.checks[targetCheckId]
+      : undefined;
+  const targetCheckRunHash = computeTargetCheckRunHash(targetCheck);
+
+  if (targetCheckId !== undefined) {
+    if (targetCheck === undefined) {
+      throw new DeterministicBreakItConflictError(
+        "target-check-changed",
+        `Target check "${targetCheckId}" does not exist. Reload and retry.`,
+      );
+    }
+    // MF #2: targetCheckId MUST be linked as an active (non-superseded) primary or replication check on THIS SAME finding.
+    const supersededOnClaim = computeSupersededCheckIdsForClaim(
+      targetClaim,
+      projectBefore.checks,
+      before.checkFreshness,
+    );
+    const targetLink = targetClaim.evidence.find((e) => e.checkId === targetCheckId);
+    if (
+      targetLink === undefined ||
+      (targetLink.role !== "primary" && targetLink.role !== "replication") ||
+      supersededOnClaim.has(targetCheckId)
+    ) {
+      throw new DeterministicBreakItConflictError(
+        "target-check-changed",
+        `Target check "${targetCheckId}" is no longer an active primary/replication check on finding "${safeClaimId}". Accept the proposed wording update via Use this first (to update any live value references), then click Use this to accept removal of the obsolete stress test and run fresh stress tests on the current primary check.`,
+      );
+    }
+    if (
+      options.expectedTargetRunHash !== undefined &&
+      targetCheckRunHash !== options.expectedTargetRunHash
+    ) {
+      throw new DeterministicBreakItConflictError(
+        "target-check-changed",
+        `Target check "${targetCheckId}" changed between Break-It planning and execution. Reload and retry.`,
+      );
+    }
+    if (targetCheckRunHash === undefined) {
+      throw new DeterministicBreakItConflictError(
+        "target-check-changed",
+        `Target check "${targetCheckId}" has not been executed yet; run the target check before running a stress test against it.`,
+      );
+    }
+  }
+
+  // MF #5: Reject explicit clearing/conflicts and derive omitted design-governed fields from targetCheck.design.
+  const effectiveRawParams =
+    targetCheck !== undefined
+      ? applyAndValidateTargetDesignParams(kind, rawParams, request.sourceFile, targetCheck)
+      : rawParams;
+
+  const { params, declaredInputs, title } = buildValidatedDeterministicBreakItParams(
+    kind,
+    effectiveRawParams,
+    request.sourceFile,
+  );
+  const inputFileKinds: Record<string, InputFileKind> = {};
+  for (const input of declaredInputs) {
+    const fullInputPath = await verifySourceRegularFile(projectDir, input, "Break-It input CSV");
+    inputFileKinds[input] = await classifyInputFileFromPath(fullInputPath, input);
+  }
+
+  const now = options.nowIso ?? new Date().toISOString();
+  const actor: ActorKind = options.actor ?? "scientist";
+  const allowRefutesOnFailure =
+    actor === "scientist" && kind === "negative-control" && request.refutesClaimOnFailure === true;
+  const finalParams: Record<string, unknown> = { ...params };
+  delete finalParams.max_control_abs;
+  delete finalParams.refutes_claim_on_failure;
+  if (allowRefutesOnFailure) {
+    finalParams.refutes_claim_on_failure = true;
+  } else if (actor === "scientist" && request.refutesClaimOnFailure === false) {
+    finalParams.refutes_claim_on_failure = false;
+  }
+
+  const slotDiscriminator = getDeterministicBreakItSlotDiscriminator(kind, finalParams);
+  const candidateParamsByCheckId =
+    slotDiscriminator !== undefined && explicitSupersedesCheckId === undefined
+      ? await loadCandidateDeterministicCheckParams(projectDir, projectBefore, targetClaim, before.checkFreshness, {
+          role: checkRole,
+          kind,
+          ...(targetCheckId !== undefined ? { targetCheckId } : {}),
+        })
+      : undefined;
+  const supersedesCheckId = findMatchingSupersedableCheckId(projectBefore, targetClaim, before.checkFreshness, {
+    role: checkRole,
+    kind,
+    ...(targetCheckId !== undefined ? { targetCheckId } : {}),
+    ...(explicitSupersedesCheckId !== undefined ? { explicitSupersedesCheckId } : {}),
+    ...(slotDiscriminator !== undefined ? { slotDiscriminator } : {}),
+    ...(candidateParamsByCheckId !== undefined ? { paramsByCheckId: candidateParamsByCheckId } : {}),
+  });
+  const supersedesMeta: CheckSupersedesMeta | undefined =
+    supersedesCheckId !== undefined ? { claimId: safeClaimId, role: checkRole, kind } : undefined;
+  const oldSupersededParams =
+    supersedesCheckId !== undefined
+      ? candidateParamsByCheckId?.get(supersedesCheckId) ??
+        (await readCheckParams(projectDir, supersedesCheckId).catch(() => undefined))
+      : undefined;
+
+  if (targetCheckId !== undefined && targetCheck !== undefined) {
+    const targetParamsOnDisk = await readCheckParams(projectDir, targetCheckId).catch(() => undefined);
+    const detMeasuredFileHashes = await computeDeclaredMeasuredFileHashes(
+      projectDir,
+      declaredInputs,
+      inputFileKinds,
+      "measured",
+      "Break-It input CSV",
+    );
+    const rawMismatches = findTargetDesignMismatches(finalParams, targetCheck, targetParamsOnDisk, {
+      isCutoffSweep: kind === "cutoff-sweep",
+      builtInBreakItKind: kind,
+      ...(oldSupersededParams !== undefined ? { previousCheckParams: oldSupersededParams } : {}),
+      checkMeasuredFileHashes: detMeasuredFileHashes,
+    });
+    const designMismatches = options.allowCustomGroupColumn
+      ? rawMismatches.filter(
+          (m) =>
+            !m.includes("not in target group_columns"),
+        )
+      : rawMismatches;
+    if (designMismatches.length > 0) {
+      const onlyMeasuredFileMismatch = designMismatches.every((m) =>
+        m.includes("did not run on any verified measured input file"),
+      );
+      const message =
+        onlyMeasuredFileMismatch
+          ? `Break-It check cannot target "${targetCheckId}" (${designMismatches.join("; ")}).`
+          : targetCheck.design === undefined
+            ? `Target check "${targetCheckId}" changed structure and no longer has a matching design (${designMismatches.join("; ")}). Run a new analysis on this finding, accept the proposed removal of the obsolete check and stress test via Use this (after clicking Use this on the proposed wording update first to update any live value references), and run fresh stress tests.`
+            : `Break-It parameters do not match current target check "${targetCheckId}" (${designMismatches.join("; ")}). Replan against the updated target design.`;
+      throw new DeterministicBreakItConflictError("target-design-mismatch", message);
+    }
+  }
 
   let checkId = generateValidId(`breakit-${kind}`);
   while (Object.hasOwn(projectBefore.checks, checkId)) {
@@ -6058,19 +9300,28 @@ export async function runDeterministicBreakIt(
   const dataUnit = await buildDataUnitForInputs(projectDir, declaredInputs, {
     cohortIds: [],
     derivedFromHashes: [],
+    inputFileKinds,
+    ...(projectBefore.sourceSamplingRecords !== undefined
+      ? { sourceSamplingRecords: projectBefore.sourceSamplingRecords }
+      : {}),
   });
-  const now = options.nowIso ?? new Date().toISOString();
-  const actor: ActorKind = options.actor ?? "scientist";
 
   const check: Check = {
     id: checkId,
     kind: "data",
     title,
-    role: "break-it",
+    role: checkRole,
     verdict: "inconclusive",
     summary: `Deterministic Break-It check: ${title}`,
+    ...(allowRefutesOnFailure ? { refutesClaimOnFailure: true } : {}),
     dataUnit,
     declaredInputs,
+    evidenceSourceKind: "measured",
+    builtInBreakItKind: kind,
+    ...(targetCheckId !== undefined ? { targetCheckId } : {}),
+    ...(targetCheckRunHash !== undefined ? { targetCheckRunHash } : {}),
+    ...(supersedesCheckId !== undefined ? { supersedesCheckId } : {}),
+    ...(supersedesMeta !== undefined ? { supersedesMeta } : {}),
     scriptPath: `${CHECKS_DIR}/${checkId}/script.py`,
     paramsPath: `${CHECKS_DIR}/${checkId}/params.json`,
     outDir: `${CHECKS_DIR}/${checkId}/out`,
@@ -6104,9 +9355,21 @@ export async function runDeterministicBreakIt(
   const execResult = await executeSandboxedStagedDataCheck(
     projectDir,
     check,
-    { script: scriptText, params },
+    { script: scriptText, params: finalParams },
     execOptions,
   );
+  const executedCheckWithKinds: Check =
+    execResult.updatedCheck.lastRun !== undefined &&
+    execResult.updatedCheck.lastRun.inputFileKinds === undefined &&
+    Object.keys(inputFileKinds).length > 0
+      ? {
+          ...execResult.updatedCheck,
+          lastRun: {
+            ...execResult.updatedCheck.lastRun,
+            inputFileKinds: { ...inputFileKinds },
+          },
+        }
+      : execResult.updatedCheck;
 
   const { evaluated: after, check: committedCheck } = await withProjectLock(projectDir, async () => {
     const latestProject = await readProject(projectDir);
@@ -6117,12 +9380,41 @@ export async function runDeterministicBreakIt(
     if (latestClaim.retiredAt !== undefined) {
       throw new Error(`Cannot run Break-It on retired claim "${safeClaimId}"`);
     }
+    if (targetCheckId !== undefined && targetCheckRunHash !== undefined) {
+      const latestTargetCheck = Object.hasOwn(latestProject.checks, targetCheckId)
+        ? latestProject.checks[targetCheckId]
+        : undefined;
+      if (computeTargetCheckRunHash(latestTargetCheck) !== targetCheckRunHash) {
+        throw new DeterministicBreakItConflictError(
+          "target-check-changed",
+          `Target check "${targetCheckId}" changed while Break-It check was running. Reload and retry.`,
+        );
+      }
+      const latestHashesForLock = await readOnDiskCheckHashes(projectDir, latestProject);
+      const latestEvalForLock = evaluateProject(latestProject, latestHashesForLock);
+      const latestSupersededOnClaim = computeSupersededCheckIdsForClaim(
+        latestClaim,
+        latestProject.checks,
+        latestEvalForLock.checkFreshness,
+      );
+      const latestTargetLink = latestClaim.evidence.find((e) => e.checkId === targetCheckId);
+      if (
+        latestTargetLink === undefined ||
+        (latestTargetLink.role !== "primary" && latestTargetLink.role !== "replication") ||
+        latestSupersededOnClaim.has(targetCheckId)
+      ) {
+        throw new DeterministicBreakItConflictError(
+          "target-check-changed",
+          `Target check "${targetCheckId}" is no longer an active primary/replication check on finding "${safeClaimId}".`,
+        );
+      }
+    }
     let nextProject: DraftProject;
     if (actor === "agent") {
       nextProject = appendAgentCheck(
         latestProject,
-        execResult.updatedCheck,
-        [{ claimId: safeClaimId, role: "break-it" }],
+        executedCheckWithKinds,
+        [{ claimId: safeClaimId, role: checkRole }],
         now,
       );
     } else {
@@ -6130,13 +9422,13 @@ export async function runDeterministicBreakIt(
         ...latestProject,
         checks: {
           ...latestProject.checks,
-          [checkId]: execResult.updatedCheck,
+          [checkId]: executedCheckWithKinds,
         },
         claims: latestProject.claims.map((c) =>
           c.id === safeClaimId
             ? {
                 ...c,
-                evidence: [...c.evidence, { checkId, role: "break-it" as const }],
+                evidence: [...c.evidence, { checkId, role: checkRole }],
                 updatedAt: now,
               }
             : c,
@@ -6155,15 +9447,23 @@ export async function runDeterministicBreakIt(
     let createdCheckDir = false;
     let writeProjectStarted = false;
     try {
-      await writeCheckFiles(projectDir, finalCheck, { script: execResult.scriptText, params });
+      const preExisting = await lstat(checkDirFull).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+        throw err;
+      });
+      if (preExisting !== undefined) {
+        throw new Error(`Cannot write Break-It check "${checkId}": "${CHECKS_DIR}/${checkId}" already exists on disk`);
+      }
       createdCheckDir = true;
+      await writeCheckFiles(projectDir, finalCheck, { script: execResult.scriptText, params: finalParams });
       await publishStagedOutputDir(outFull, execResult.outputFiles);
       writeProjectStarted = true;
       await writeProject(projectDir, nextProject);
     } catch (err) {
       if (createdCheckDir) {
         const keepCommittedDir =
-          writeProjectStarted && (await isCheckReferencedInClaimsOnDisk(projectDir, checkId));
+          writeProjectStarted &&
+          (await isCheckReferencedInClaimsOnDisk(projectDir, checkId, { failClosed: false }));
         if (!keepCommittedDir) {
           await rm(checkDirFull, { recursive: true, force: true }).catch(() => {});
         }
@@ -6524,6 +9824,7 @@ export class V2AgentRunner extends EventEmitter {
   private readonly requireFigure: boolean;
   private readonly sandboxMode: V2SandboxMode;
   private readonly scratchRootFolder: string | undefined;
+  private readonly boardsFolder: string | undefined;
   private readonly activeRuns = new Map<string, Map<string, TrackedActiveRun>>();
   private readonly pdfPreviewCache = new Map<string, PdfPreviewSummary>();
   private isClosed = false;
@@ -6540,6 +9841,139 @@ export class V2AgentRunner extends EventEmitter {
     this.requireFigure = options.requireFigure ?? false;
     this.sandboxMode = options.sandboxMode ?? "os";
     this.scratchRootFolder = options.scratchRootFolder;
+    this.boardsFolder = options.boardsFolder;
+  }
+
+  private async resolveWebDiscoveryScratchRoot(projectDir: string): Promise<string> {
+    const isInside = (parent: string, child: string): boolean => {
+      const rel = path.relative(parent, child);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    };
+    const resolveRealOrAbs = async (rawPath: string): Promise<string> => {
+      const resolved = path.resolve(rawPath);
+      return await realpath(resolved).catch(() => resolved);
+    };
+    const resolvedProject = await resolveRealOrAbs(projectDir);
+    const resolvedBoards = this.boardsFolder !== undefined ? await resolveRealOrAbs(this.boardsFolder) : undefined;
+    const resolvedPrivateScratch =
+      this.scratchRootFolder !== undefined ? await resolveRealOrAbs(this.scratchRootFolder) : undefined;
+
+    const candidateFitsOutsidePrivate = async (candidate: string): Promise<boolean> => {
+      const parentReal = await resolveRealOrAbs(path.dirname(candidate));
+      const effectiveCandidate = await realpath(candidate).catch(() => path.join(parentReal, path.basename(candidate)));
+      return (
+        !isInside(resolvedProject, effectiveCandidate) &&
+        (resolvedBoards === undefined || !isInside(resolvedBoards, effectiveCandidate)) &&
+        (resolvedPrivateScratch === undefined ||
+          (!isInside(resolvedPrivateScratch, effectiveCandidate) && !isInside(effectiveCandidate, resolvedPrivateScratch)))
+      );
+    };
+
+    let candidateRoot = path.join(tmpdir(), "v2-web-discovery-workspaces");
+    if (resolvedPrivateScratch !== undefined) {
+      const siblingWebRoot = path.join(path.dirname(resolvedPrivateScratch), "v2-web-discovery-workspaces");
+      if (await candidateFitsOutsidePrivate(siblingWebRoot)) {
+        candidateRoot = siblingWebRoot;
+      }
+    }
+    if (!(await candidateFitsOutsidePrivate(candidateRoot))) {
+      throw new Error(
+        `Refusing to start web discovery: scratch root "${candidateRoot}" resolves inside a private project or scratch folder.`,
+      );
+    }
+    await mkdir(candidateRoot, { recursive: true });
+    if (!(await candidateFitsOutsidePrivate(candidateRoot))) {
+      throw new Error(
+        `Refusing to start web discovery: created scratch root "${candidateRoot}" resolves inside a private project or scratch folder.`,
+      );
+    }
+    return candidateRoot;
+  }
+
+  private async buildWebDiscoveryDenyReadFolders(projectDir: string, turnAWorkDir: string): Promise<string[]> {
+    const workReal = await realpath(turnAWorkDir).catch(() => path.resolve(turnAWorkDir));
+    const isAncestorOrSame = (candidate: string, target: string): boolean => {
+      const rel = path.relative(candidate, target);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    };
+
+    const deny = new Set<string>();
+    const addCandidate = async (rawPath: string | undefined): Promise<void> => {
+      if (!rawPath || rawPath.trim().length === 0) return;
+      const resolved = path.resolve(rawPath);
+      const real = await realpath(resolved).catch(() => resolved);
+      for (const p of [resolved, real]) {
+        if (isAncestorOrSame(p, workReal)) {
+          throw new Error(
+            `Refusing to start web discovery: workspace "${turnAWorkDir}" resolves to "${workReal}", which lies inside private denied folder "${p}".`,
+          );
+        }
+        deny.add(p);
+      }
+    };
+
+    await addCandidate(projectDir);
+    await addCandidate(this.boardsFolder);
+    await addCandidate(this.scratchRootFolder);
+    const checkRunsRoot = await ensureV2CheckRunsRoot().catch(() => undefined);
+    await addCandidate(checkRunsRoot);
+
+    const userHome = homedir();
+    const sensitiveHomeEntries = [
+      ".ssh",
+      ".aws",
+      ".gnupg",
+      ".kube",
+      ".docker",
+      path.join(".config", "gcloud"),
+      ".azure",
+      ".npmrc",
+      ".pypirc",
+      ".netrc",
+      ".git-credentials",
+    ];
+    for (const rel of sensitiveHomeEntries) {
+      const candidate = path.join(userHome, rel);
+      const realCandidate = await realpath(candidate).catch(() => candidate);
+      for (const p of [candidate, realCandidate]) {
+        if (isAncestorOrSame(p, workReal)) {
+          throw new Error(
+            `Refusing to start web discovery: workspace "${turnAWorkDir}" resolves to "${workReal}", which lies inside sensitive folder "${p}".`,
+          );
+        }
+        deny.add(p);
+      }
+    }
+    return Array.from(deny);
+  }
+
+  private async markQuestionAnswerStale(
+    projectDir: string,
+    questionId: string,
+    reason: QuestionAnswerStaleReason,
+  ): Promise<void> {
+    await withProjectLock(projectDir, async () => {
+      const current = await readProject(projectDir);
+      const normalized = getNormalizedProjectQuestions(current);
+      if (normalized.length === 0) return;
+      const now = new Date().toISOString();
+      let changed = false;
+      const nextQuestions = normalized.map((q) => {
+        if (q.id !== questionId) return q;
+        if (q.answerSummary === undefined || q.answerSummary.trim().length === 0) return q;
+        if (q.answerStaleReason === reason) return q;
+        changed = true;
+        return { ...q, answerStaleReason: reason, updatedAt: now };
+      });
+      if (!changed) return;
+      const updated = syncPrimaryQuestionMirrors({
+        ...current,
+        questions: nextQuestions,
+        updatedAt: now,
+      });
+      await writeProject(projectDir, updated);
+      await regenerateDraftMarkdownBestEffort(projectDir, updated, now);
+    });
   }
 
   listAgentPrograms(): readonly AgentProgram[] {
@@ -6649,9 +10083,9 @@ export class V2AgentRunner extends EventEmitter {
     }
 
     const project = await readProject(projectDir);
-    const sources = await inspectSourcesQuick(projectDir);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
     const [{ profiles: csvProfiles }, pdfPreviews] = await Promise.all([
-      profileProjectCsvSources(projectDir),
+      profileProjectCsvSources(projectDir, sources),
       extractProjectPdfPreviews(projectDir, sources, {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
@@ -6719,6 +10153,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [disposableStagingDir],
         webAccess: false,
+        disableHotSpare: true,
       };
 
       currentAgentRun = program.startRun(request, (message: string) => {
@@ -6884,6 +10319,7 @@ export class V2AgentRunner extends EventEmitter {
                 ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
                 extraWritableFolders: [disposableStagingDir],
                 webAccess: false,
+                disableHotSpare: true,
               };
               const repairRun = program.startRun(repairRequest, (message: string) => {
                 const cleaned = cleanWorkerProgress(message, report.kind);
@@ -7140,10 +10576,8 @@ export class V2AgentRunner extends EventEmitter {
     const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
     const beforeEval = evaluateProject(project, beforeHashes);
     const qCtx = resolveRunQuestionContext(project, beforeEval, options?.questionId);
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     const sourceNames = sources.map((s) => s.name);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
@@ -7218,10 +10652,8 @@ export class V2AgentRunner extends EventEmitter {
     }
 
     const project = await readProject(projectDir);
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
 
     if (options?.signal?.aborted || (options?.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
       throw new CheckAbortedError("Orchestrated intake run aborted before launch");
@@ -7257,7 +10689,11 @@ export class V2AgentRunner extends EventEmitter {
     const liveAgentRuns = new Set<AgentRun>();
     const waveAbortController = new AbortController();
 
-    const createSubWorkspace = async (prefix: string, subRunId: string): Promise<{
+    const createSubWorkspace = async (
+      prefix: string,
+      subRunId: string,
+      wsOptions?: { includeSources?: boolean },
+    ): Promise<{
       workDir: string;
       stagingDir: string;
       stagingRelDir: string;
@@ -7268,7 +10704,7 @@ export class V2AgentRunner extends EventEmitter {
       const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
       const stagingDir = path.join(workDir, WORK_RUNS_REL_DIR, subRunId);
       const runLogFile = path.join(stagingDir, RUN_LOG_FILE);
-      await populateDisposableWorkspace(projectDir, workDir);
+      await populateDisposableWorkspace(projectDir, workDir, wsOptions);
       await mkdir(path.join(stagingDir, SCRIPTS_SUBDIR), { recursive: true });
       await initVerifiedRunLogFile(stagingDir, runLogFile);
       return { workDir, stagingDir, stagingRelDir, runLogFile };
@@ -7324,6 +10760,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [plannerWs.stagingDir],
         webAccess: false,
+        disableHotSpare: true,
       };
 
       plannerAgentRun = program.startRun(plannerRequest, (message: string) => {
@@ -7472,6 +10909,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [fallbackWs.stagingDir],
         webAccess: false,
+        disableHotSpare: true,
       };
 
       const fallbackRun = program.startRun(fallbackRequest, (message: string) => {
@@ -7811,6 +11249,7 @@ export class V2AgentRunner extends EventEmitter {
               stagingDir: workerWs.stagingDir,
               requireFigure: workerRequireFigure,
               sharedCheckBudget,
+              suppressAnswerSummary: true,
             });
             totalExecutedChecks += workerIngestion.executedCheckCount;
 
@@ -7903,9 +11342,6 @@ export class V2AgentRunner extends EventEmitter {
           if (mergedOverviewSummary === undefined && outcome.ingestion.overviewSummary !== undefined) {
             mergedOverviewSummary = outcome.ingestion.overviewSummary;
           }
-          if (outcome.ingestion.answerSummary !== undefined) {
-            mergedAnswerSummary = outcome.ingestion.answerSummary;
-          }
           if (mergedSuggestedQuestions === undefined && outcome.ingestion.suggestedQuestions !== undefined) {
             mergedSuggestedQuestions = outcome.ingestion.suggestedQuestions;
           }
@@ -7976,8 +11412,15 @@ export class V2AgentRunner extends EventEmitter {
           if (synthResult.synthesisError !== undefined) {
             synthesisError = synthResult.synthesisError;
           }
+          if (synthResult.answerSummary === undefined && !tracked.stopped && !waveAbortController.signal.aborted) {
+            await this.markQuestionAnswerStale(projectDir, qCtx.activeQuestionId, "synthesis-failed");
+          }
           allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
+      } else if (!tracked.stopped && !waveAbortController.signal.aborted) {
+        // Synthesis skipped after partial/single worker completion: never substitute a worker summary;
+        // keep any prior Answer visibly marked out of date.
+        await this.markQuestionAnswerStale(projectDir, qCtx.activeQuestionId, "synthesis-failed");
       }
 
       if (tracked.stopped || waveAbortController.signal.aborted) {
@@ -8069,10 +11512,8 @@ export class V2AgentRunner extends EventEmitter {
     const project = await readProject(projectDir);
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
@@ -8167,8 +11608,11 @@ export class V2AgentRunner extends EventEmitter {
   /**
    * Best-effort automatic deterministic robustness pass run BEFORE Answer synthesis so that
    * synthesized Answers reflect final robustness statuses (`fragile` / `observed` / `contradicted`)
-   * rather than pre-robustness snapshots (`H7`). Deduplicates by `(scriptHash, paramsHash)` so
-   * post-run hooks never execute duplicate checks.
+   * rather than pre-robustness snapshots (`H7`).
+   * - Deduplicates on exact `(scriptHash, paramsHash, inputHashes, targetCheckRunHash, !isStale, verdict !== "failed")`.
+   * - Bounds automatic retries to max 2 attempts per `(claimId, kind)`.
+   * - Distributes the robustness check budget fairly (round-robin) across touched claims.
+   * - Re-evaluates claim status before each check inside the loop.
    */
   private async runAutoRobustnessBeforeSynthesis(
     projectDir: string,
@@ -8203,25 +11647,53 @@ export class V2AgentRunner extends EventEmitter {
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
     const profileCache = new Map<string, CsvProfile | null>();
+    const inputHashCache = new Map<string, string>();
     const MAX_AUTO_ROBUSTNESS_CHECKS = 6;
-    let executedCount = 0;
-    let notifiedStart = false;
+    const MAX_RETRIES_PER_CLAIM_KIND = 2;
 
+    const inputHashesEqual = (
+      a: Readonly<Record<string, string>>,
+      b: Readonly<Record<string, string>>,
+    ): boolean => {
+      const aKeys = Object.keys(a);
+      const bKeys = Object.keys(b);
+      if (aKeys.length !== bKeys.length) return false;
+      for (const k of aKeys) {
+        if (!Object.hasOwn(b, k) || a[k] !== b[k]) return false;
+      }
+      return true;
+    };
+
+    interface PlannedRobustnessTask {
+      claimId: string;
+      targetCheckId: string;
+      expectedTargetRunHash: string;
+      kind: V2DeterministicBreakItKind;
+      sourceFile: string;
+      params: Record<string, unknown>;
+      profile: CsvProfile;
+    }
+
+    const perClaimQueues: Array<{ claimId: string; tasks: PlannedRobustnessTask[]; cursor: number }> = [];
     for (const evalClaim of evaluated.claims) {
-      if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
-      if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
       if (!touchedClaimIds.has(evalClaim.claim.id)) continue;
       if (evalClaim.claim.retiredAt !== undefined || evalClaim.claim.needsData !== undefined) continue;
-      if (evalClaim.primaryStatus !== "observed" && evalClaim.primaryStatus !== "replicated") continue;
+      const eligibleStatus =
+        evalClaim.primaryStatus === "observed" ||
+        evalClaim.primaryStatus === "replicated" ||
+        (evalClaim.primaryStatus === "stale" && evalClaim.predicates.S && !evalClaim.predicates.D);
+      if (!eligibleStatus) continue;
 
+      const claimTasks: PlannedRobustnessTask[] = [];
       const seenChecks = new Set<string>();
       for (const checkId of evalClaim.supportingCheckIds) {
-        if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
-        if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
         if (seenChecks.has(checkId)) continue;
         seenChecks.add(checkId);
+        if (evaluated.checkFreshness[checkId]?.isStale === true) continue;
         const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
         if (!check || check.kind !== "data" || check.design === undefined) continue;
+        const plannedTargetRunHash = computeTargetCheckRunHash(check);
+        if (plannedTargetRunHash === undefined) continue;
 
         const design = check.design;
         let profile = profileCache.get(design.input_csv);
@@ -8229,7 +11701,11 @@ export class V2AgentRunner extends EventEmitter {
           try {
             const safeRel = assertSafeRelativePath(design.input_csv, "design.input_csv");
             const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, "design.input_csv");
-            profile = await profileCsvFile(fullPath, safeRel);
+            const st = await stat(fullPath);
+            profile =
+              st.size <= MAX_CSV_PROFILE_FULL_BYTES
+                ? await profileCsvFile(fullPath, safeRel)
+                : await profileCsvFileStreaming(fullPath, safeRel);
           } catch {
             profile = null;
           }
@@ -8239,58 +11715,250 @@ export class V2AgentRunner extends EventEmitter {
 
         const plannedList = planDeterministicBreakIts(design, profile);
         for (const planned of plannedList) {
-          if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
-          if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
+          claimTasks.push({
+            claimId: evalClaim.claim.id,
+            targetCheckId: check.id,
+            expectedTargetRunHash: plannedTargetRunHash,
+            kind: planned.kind,
+            sourceFile: planned.sourceFile,
+            params: planned.params,
+            profile,
+          });
+        }
+      }
+
+      if (claimTasks.length > 0) {
+        perClaimQueues.push({ claimId: evalClaim.claim.id, tasks: claimTasks, cursor: 0 });
+      }
+    }
+
+    if (perClaimQueues.length === 0) return;
+
+    const getSourceHashCached = async (relInput: string): Promise<string | undefined> => {
+      const cached = inputHashCache.get(relInput);
+      if (cached !== undefined) return cached;
+      try {
+        const h = await hashSourceFile(projectDir, relInput);
+        inputHashCache.set(relInput, h);
+        return h;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const runAttemptsByClaimKind = new Map<string, number>();
+    let executedCount = 0;
+    let notifiedStart = false;
+
+    // Distribute robustness budget fairly round-robin across touched claims (1 check per claim per round).
+    let madeProgress = true;
+    while (executedCount < MAX_AUTO_ROBUSTNESS_CHECKS && madeProgress) {
+      madeProgress = false;
+      if (options.signal?.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+        break;
+      }
+
+      for (const queue of perClaimQueues) {
+        if (executedCount >= MAX_AUTO_ROBUSTNESS_CHECKS || options.signal?.aborted) break;
+        if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) break;
+        if (queue.cursor >= queue.tasks.length) continue;
+
+        let executedForClaimThisRound = false;
+        while (queue.cursor < queue.tasks.length && !executedForClaimThisRound) {
+          if (options.signal?.aborted || (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)) {
+            break;
+          }
+          const task = queue.tasks[queue.cursor]!;
+          queue.cursor += 1;
+
+          // Re-check latest project and evaluated claim status inside the loop before executing.
+          const latestProject = await readProject(projectDir);
+          const latestHashes = await readOnDiskCheckHashes(projectDir, latestProject);
+          const latestEval = evaluateProject(latestProject, latestHashes);
+          const latestEvalClaim = latestEval.claims.find((c) => c.claim.id === queue.claimId);
+          if (
+            !latestEvalClaim ||
+            latestEvalClaim.claim.retiredAt !== undefined ||
+            latestEvalClaim.claim.needsData !== undefined ||
+            (latestEvalClaim.primaryStatus !== "observed" &&
+              latestEvalClaim.primaryStatus !== "replicated" &&
+              !(latestEvalClaim.primaryStatus === "stale" && latestEvalClaim.predicates.S && !latestEvalClaim.predicates.D))
+          ) {
+            queue.cursor = queue.tasks.length;
+            break;
+          }
+          const latestClaim = latestEvalClaim.claim;
+          const targetCheck = Object.hasOwn(latestProject.checks, task.targetCheckId)
+            ? latestProject.checks[task.targetCheckId]
+            : undefined;
+          const latestTargetRunHash = computeTargetCheckRunHash(targetCheck);
+          if (latestTargetRunHash === undefined || latestTargetRunHash !== task.expectedTargetRunHash) {
+            continue;
+          }
+
+          const checkRole: CheckRole = task.kind === "negative-control" ? "control" : "break-it";
+          const taskSlotDiscriminator = getDeterministicBreakItSlotDiscriminator(task.kind, task.params);
+          const candidateParamsByCheckId = await loadCandidateDeterministicCheckParams(
+            projectDir,
+            latestProject,
+            latestClaim,
+            latestEval.checkFreshness,
+            {
+              role: checkRole,
+              kind: task.kind,
+              targetCheckId: task.targetCheckId,
+            },
+          );
+          const supersedesCheckId = findMatchingSupersedableCheckId(
+            latestProject,
+            latestClaim,
+            latestEval.checkFreshness,
+            {
+              role: checkRole,
+              kind: task.kind,
+              targetCheckId: task.targetCheckId,
+              ...(taskSlotDiscriminator !== undefined ? { slotDiscriminator: taskSlotDiscriminator } : {}),
+              paramsByCheckId: candidateParamsByCheckId,
+            },
+          );
+          const oldCheck =
+            supersedesCheckId !== undefined && Object.hasOwn(latestProject.checks, supersedesCheckId)
+              ? latestProject.checks[supersedesCheckId]
+              : undefined;
+          const oldParams =
+            supersedesCheckId !== undefined
+              ? candidateParamsByCheckId.get(supersedesCheckId) ??
+                (await readCheckParams(projectDir, supersedesCheckId).catch(() => undefined))
+              : undefined;
+          const targetDesignChanged =
+            oldCheck?.targetCheckRunHash !== undefined && oldCheck.targetCheckRunHash !== task.expectedTargetRunHash;
+          let effectiveParams: Record<string, unknown>;
+          try {
+            effectiveParams = mergePreservedDeterministicBreakItParams(
+              task.kind,
+              oldParams,
+              task.params,
+              targetDesignChanged,
+              task.profile,
+            );
+          } catch (mergeErr) {
+            console.warn(
+              `[auto-robustness] skipping ${task.kind} on ${queue.claimId} (target ${task.targetCheckId}): ${mergeErr instanceof Error ? mergeErr.message : String(mergeErr)}`,
+            );
+            continue;
+          }
+          let built: { params: Record<string, unknown>; declaredInputs: string[]; title: string };
           let scriptHash: string;
           let paramsHash: string;
           try {
-            const built = buildValidatedDeterministicBreakItParams(planned.kind, planned.params, planned.sourceFile);
-            scriptHash = sha256Text(createBreakItScript(planned.kind));
+            built = buildValidatedDeterministicBreakItParams(task.kind, effectiveParams, task.sourceFile);
+            scriptHash = sha256Text(createBreakItScript(task.kind));
             paramsHash = sha256Text(`${JSON.stringify(built.params, null, 2)}\n`);
           } catch {
             continue;
           }
 
-          const latestProject = await readProject(projectDir);
-          const latestClaim = latestProject.claims.find((c) => c.id === evalClaim.claim.id);
-          if (!latestClaim || latestClaim.retiredAt !== undefined) break;
+          const expectedInputHashes: Record<string, string> = {};
+          let allInputsHashed = true;
+          for (const inp of built.declaredInputs) {
+            const h = await getSourceHashCached(inp);
+            if (h === undefined) {
+              allInputsHashed = false;
+              break;
+            }
+            expectedInputHashes[inp] = h;
+          }
+          if (!allInputsHashed) continue;
+
+          const supersededIds = computeSupersededCheckIdsForClaim(latestClaim, latestProject.checks, latestEval.checkFreshness);
           const alreadyRan = latestClaim.evidence.some((link) => {
+            if (supersededIds.has(link.checkId)) return false;
             const linked = Object.hasOwn(latestProject.checks, link.checkId)
               ? latestProject.checks[link.checkId]
               : undefined;
-            return (
-              linked?.lastRun !== undefined &&
-              linked.lastRun.scriptHash === scriptHash &&
-              linked.lastRun.paramsHash === paramsHash
-            );
+            if (!linked?.lastRun) return false;
+            if (linked.verdict === "failed") return false;
+            if (latestEval.checkFreshness[linked.id]?.isStale === true) return false;
+            if (linked.lastRun.scriptHash !== scriptHash) return false;
+            if (!inputHashesEqual(linked.lastRun.inputHashes, expectedInputHashes)) return false;
+            if (linked.targetCheckRunHash !== task.expectedTargetRunHash) return false;
+            if (linked.lastRun.paramsHash === paramsHash) return true;
+            if (linked.targetCheckId === task.targetCheckId) {
+              if (
+                task.kind === "label-permutation" ||
+                task.kind === "duplicate-rows" ||
+                task.kind === "cutoff-sweep"
+              ) {
+                return true;
+              }
+              return linked.title === built.title;
+            }
+            return false;
           });
           if (alreadyRan) continue;
+
+          // Bound retries to max 2 per (claimId, kind, targetCheckId, slotDiscriminator) across prior failed checks + in-pass attempts.
+          const effectiveSlotDiscriminator = getDeterministicBreakItSlotDiscriminator(task.kind, built.params);
+          const slotKey = `${queue.claimId}::${task.kind}::${task.targetCheckId}::${effectiveSlotDiscriminator ?? ""}`;
+          const priorFailedForSlot = latestClaim.evidence.filter((link) => {
+            if (supersededIds.has(link.checkId)) return false;
+            const linked = Object.hasOwn(latestProject.checks, link.checkId)
+              ? latestProject.checks[link.checkId]
+              : undefined;
+            if (!linked || linked.verdict !== "failed") return false;
+            if (!deterministicCheckMatchesKind(linked, task.kind)) return false;
+            if ((linked.targetCheckId ?? undefined) !== task.targetCheckId) return false;
+            if (effectiveSlotDiscriminator !== undefined) {
+              const linkedSlot = extractCheckSlotDiscriminator(
+                linked,
+                task.kind,
+                candidateParamsByCheckId.get(linked.id),
+              );
+              if (linkedSlot !== effectiveSlotDiscriminator) return false;
+            }
+            return true;
+          }).length;
+          const localAttempts = runAttemptsByClaimKind.get(slotKey) ?? 0;
+          if (Math.max(priorFailedForSlot, localAttempts) >= MAX_RETRIES_PER_CLAIM_KIND) {
+            continue;
+          }
 
           if (!notifiedStart) {
             notifiedStart = true;
             options.onStart?.();
           }
 
+          runAttemptsByClaimKind.set(slotKey, localAttempts + 1);
           try {
             await this.runDeterministicBreakIt(
               projectDir,
-              evalClaim.claim.id,
+              queue.claimId,
               {
                 mode: "deterministic",
-                deterministicKind: planned.kind,
-                sourceFile: planned.sourceFile,
-                params: planned.params,
+                deterministicKind: task.kind,
+                sourceFile: task.sourceFile,
+                params: effectiveParams,
+                targetCheckId: task.targetCheckId,
+                ...(supersedesCheckId !== undefined ? { supersedesCheckId } : {}),
               },
               {
                 actor: "agent",
+                expectedTargetRunHash: task.expectedTargetRunHash,
                 ...(options.signal !== undefined ? { signal: options.signal } : {}),
                 ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
               },
             );
             executedCount += 1;
+            executedForClaimThisRound = true;
+            madeProgress = true;
           } catch (err) {
             if (err instanceof CheckAbortedError || options.signal?.aborted) return;
+            console.warn(
+              `[auto-robustness] ${task.kind} failed on ${queue.claimId} (target ${task.targetCheckId}): ${err instanceof Error ? err.message : String(err)}`,
+            );
             // Best-effort automatic robustness: never abort synthesis if one deterministic test fails.
+            executedForClaimThisRound = true;
+            madeProgress = true;
           }
         }
       }
@@ -8298,10 +11966,206 @@ export class V2AgentRunner extends EventEmitter {
   }
 
   /**
-   * Shared Stage 3 synthesis pass (no Python/checks) that updates `answerSummary`, ingests
-   * overarching hypotheses with optional `plannedTests`, optionally persists a quiet
-   * `questionSuggestion` (skipping dismissed/identical suggestions), and optionally refines
-   * a promoted target claim's text once.
+   * Public synthesis-only entry point used by `POST /api/v2/projects/:id/questions/:questionId/refresh-answer`
+   * to refresh a single Question's `answerSummary` in a lightweight synthesis-only workspace (skipping raw
+   * `sources/` copies). Clears `answerStaleReason` ONLY when the persisted Answer matches the exact
+   * `questionId` and current `answerBasis`; on failure preserves the prior Answer with
+   * `answerStaleReason: "synthesis-failed"`.
+   */
+  async runAnswerRefreshSynthesis(
+    projectId: string,
+    projectDir: string,
+    options: RunAnswerRefreshSynthesisOptions = {},
+  ): Promise<RunAnswerRefreshSynthesisResult> {
+    if (this.isClosed) {
+      throw new Error("V2AgentRunner is closed and cannot launch new runs");
+    }
+    if (options.signal?.aborted) {
+      throw new CheckAbortedError("Answer refresh synthesis aborted before launch");
+    }
+    if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      throw new CheckAbortedError("Answer refresh synthesis deadline reached before launch");
+    }
+
+    const project = await readProject(projectDir);
+    const normalizedQuestions = getNormalizedProjectQuestions(project);
+    const requestedQuestion =
+      options.questionId !== undefined
+        ? normalizedQuestions.find((q) => q.id === options.questionId)
+        : normalizedQuestions[0];
+    if (options.questionId !== undefined && requestedQuestion === undefined) {
+      throw new Error(`Question "${options.questionId}" not found in project "${project.id}"`);
+    }
+    const targetQuestionId = requestedQuestion?.id ?? options.questionId ?? DEFAULT_QUESTION_ID;
+    const questionAtLaunch = (requestedQuestion?.text ?? project.question).trim();
+    const { program, choice } = this.resolveProgramChoice(options.choice);
+
+    const runId = generateValidId("refresh-answer");
+    const scratchParent = this.scratchRootFolder ?? (await ensureV2CheckRunsRoot());
+    if (this.scratchRootFolder !== undefined) {
+      await mkdir(scratchParent, { recursive: true });
+    }
+    await mkdir(this.packageCacheFolder, { recursive: true });
+    await mkdir(this.pythonsFolder, { recursive: true });
+
+    const disposableDirs = new Set<string>();
+    const liveAgentRuns = new Set<AgentRun>();
+    const abortController = new AbortController();
+
+    const createSubWorkspace = async (
+      prefix: string,
+      subRunId: string,
+      wsOptions?: { includeSources?: boolean },
+    ) => {
+      const workDir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
+      disposableDirs.add(workDir);
+      const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
+      const stagingDir = path.join(workDir, WORK_RUNS_REL_DIR, subRunId);
+      const runLogFile = path.join(stagingDir, RUN_LOG_FILE);
+      await populateDisposableWorkspace(projectDir, workDir, {
+        includeSources: wsOptions?.includeSources ?? false,
+      });
+      await mkdir(path.join(stagingDir, SCRIPTS_SUBDIR), { recursive: true });
+      await initVerifiedRunLogFile(stagingDir, runLogFile);
+      return { workDir, stagingDir, stagingRelDir, runLogFile };
+    };
+
+    const report: V2ActiveRunReport = {
+      id: runId,
+      kind: "orchestrate",
+      label: "Refreshing answer",
+      questionId: targetQuestionId,
+      agentProgram: choice.agentProgram,
+      model: choice.model,
+      startedAt: new Date().toISOString(),
+      progress: "Synthesizing updated answer…",
+    };
+
+    let stopped = false;
+    const stopAllLiveRuns = async (): Promise<void> => {
+      await Promise.allSettled(Array.from(liveAgentRuns).map((r) => r.stop()));
+    };
+    const onExternalAbort = () => {
+      stopped = true;
+      if (!abortController.signal.aborted) {
+        abortController.abort(options.signal?.reason ?? "aborted");
+      }
+      void stopAllLiveRuns();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) onExternalAbort();
+      else options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    if (options.deadlineMs !== undefined) {
+      const remaining = Math.max(0, options.deadlineMs - Date.now());
+      deadlineTimer = setTimeout(() => {
+        stopped = true;
+        if (!abortController.signal.aborted) abortController.abort("deadline-exceeded");
+        void stopAllLiveRuns();
+      }, remaining);
+    }
+
+    let resolveDone!: () => void;
+    const trackedDone = new Promise<V2RunOutcome>((resolve) => {
+      resolveDone = () =>
+        resolve({
+          runId,
+          kind: "orchestrate",
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          stopped,
+        });
+    });
+    const tracked: TrackedActiveRun = {
+      projectId,
+      runId,
+      report,
+      agentRun: undefined,
+      stopped: false,
+      done: trackedDone,
+      stop: async () => {
+        stopped = true;
+        tracked.stopped = true;
+        if (!abortController.signal.aborted) abortController.abort("run-stopped");
+        await stopAllLiveRuns();
+        await trackedDone.catch(() => {});
+      },
+    };
+    let projectMap = this.activeRuns.get(projectId);
+    if (!projectMap) {
+      projectMap = new Map();
+      this.activeRuns.set(projectId, projectMap);
+    }
+    projectMap.set(runId, tracked);
+    this.emit("changed", projectId);
+
+    try {
+      const synthResult = await this.runWaveSynthesisPass({
+        projectDir,
+        questionAtLaunch,
+        activeQuestionId: targetQuestionId,
+        program,
+        choice,
+        workerSummaries: [],
+        createSubWorkspace,
+        liveAgentRuns,
+        isAborted: () => stopped || tracked.stopped || abortController.signal.aborted,
+        allowTargetReword: false,
+        answerOnly: true,
+      });
+
+      if (stopped || tracked.stopped || abortController.signal.aborted) {
+        return {
+          questionId: targetQuestionId,
+          clearedStaleReason: false,
+          stopped: true,
+        };
+      }
+
+      if (synthResult.answerSummary === undefined) {
+        await this.markQuestionAnswerStale(projectDir, targetQuestionId, "synthesis-failed");
+        this.emit("changed", projectId);
+        return {
+          questionId: targetQuestionId,
+          clearedStaleReason: false,
+          ...(synthResult.synthesisError !== undefined
+            ? { synthesisError: synthResult.synthesisError }
+            : { synthesisError: "Synthesis did not produce a valid answer summary." }),
+          stopped: false,
+        };
+      }
+
+      const afterProject = await readProject(projectDir);
+      const updatedQ = getNormalizedProjectQuestions(afterProject).find((q) => q.id === targetQuestionId);
+      this.emit("changed", projectId);
+      return {
+        questionId: targetQuestionId,
+        answerSummary: synthResult.answerSummary,
+        ...(updatedQ?.answerBasis !== undefined ? { answerBasis: updatedQ.answerBasis } : {}),
+        clearedStaleReason: synthResult.clearedStaleReason === true,
+        ...(synthResult.synthesisError !== undefined ? { synthesisError: synthResult.synthesisError } : {}),
+        stopped: false,
+      };
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      if (options.signal) options.signal.removeEventListener("abort", onExternalAbort);
+      await Promise.allSettled([...disposableDirs].map((dir) => rm(dir, { recursive: true, force: true })));
+      const runs = this.activeRuns.get(projectId);
+      if (runs?.has(runId)) {
+        runs.delete(runId);
+        if (runs.size === 0) this.activeRuns.delete(projectId);
+        this.emit("changed", projectId);
+      }
+      resolveDone();
+    }
+  }
+
+  /**
+   * Shared Stage 3 synthesis pass (no Python/checks, no raw sources/ copied into workspace) that
+   * updates `answerSummary`, ingests overarching hypotheses with optional `plannedTests`, optionally
+   * persists a quiet `questionSuggestion` (skipping dismissed/identical suggestions), and queues any
+   * suggested target claim rewording strictly as a pending tracked change for scientist review.
    */
   private async runWaveSynthesisPass(params: {
     projectDir: string;
@@ -8313,15 +12177,24 @@ export class V2AgentRunner extends EventEmitter {
     createSubWorkspace: (
       prefix: string,
       subRunId: string,
+      wsOptions?: { includeSources?: boolean },
     ) => Promise<{ workDir: string; stagingDir: string; stagingRelDir: string; runLogFile: string }>;
     liveAgentRuns: Set<AgentRun>;
     isAborted: () => boolean;
     targetClaimId?: string;
     allowTargetReword?: boolean;
-  }): Promise<{ answerSummary?: string; addedChangeIds: string[]; synthesisError?: string }> {
+    answerOnly?: boolean;
+  }): Promise<{
+    answerSummary?: string;
+    addedChangeIds: string[];
+    clearedStaleReason?: boolean;
+    synthesisError?: string;
+  }> {
     const addedChangeIds: string[] = [];
     let persistedAnswerSummary: string | undefined;
+    let clearedStaleReason = false;
     let synthesisError: string | undefined;
+    const isAnswerOnly = params.answerOnly === true;
     try {
       const latestProject = await readProject(params.projectDir);
       const latestHashes = await readOnDiskCheckHashes(params.projectDir, latestProject);
@@ -8345,22 +12218,25 @@ export class V2AgentRunner extends EventEmitter {
           : undefined) ?? normalizedAtStart[0];
       const activeQuestionId = activeQuestionAtStart?.id ?? params.activeQuestionId ?? DEFAULT_QUESTION_ID;
       const activeQuestionText = (activeQuestionAtStart?.text ?? latestProject.question).trim();
-      const otherQuestionsAtStart = normalizedAtStart
-        .filter((q) => q.id !== activeQuestionId)
-        .map((q) => ({
-          id: q.id,
-          text: q.text,
-          ...(q.answerSummary !== undefined && q.answerSummary.trim().length > 0
-            ? { answerSummary: q.answerSummary.trim() }
-            : {}),
-        }));
+      const otherQuestionsAtStart = isAnswerOnly
+        ? []
+        : normalizedAtStart
+            .filter((q) => q.id !== activeQuestionId)
+            .map((q) => ({
+              id: q.id,
+              text: q.text,
+              ...(q.answerSummary !== undefined && q.answerSummary.trim().length > 0
+                ? { answerSummary: q.answerSummary.trim() }
+                : {}),
+            }));
       const targetClaimEval =
-        params.targetClaimId !== undefined
+        !isAnswerOnly && params.targetClaimId !== undefined
           ? latestEval.claims.find((c) => c.claim.id === params.targetClaimId && c.claim.retiredAt === undefined)
           : undefined;
 
       const synthRunId = generateValidId("synth");
-      const synthWs = await params.createSubWorkspace("deep-dive-v2-synth-", synthRunId);
+      // Skip copying raw sources/ into synthesis-only workspaces (synthesis operates solely on landed Findings/DRAFT.md).
+      const synthWs = await params.createSubWorkspace("deep-dive-v2-synth-", synthRunId, { includeSources: false });
       if (params.isAborted()) return { addedChangeIds };
 
       const allowTargetReword = targetClaimEval !== undefined && params.allowTargetReword !== false;
@@ -8389,6 +12265,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [synthWs.stagingDir],
         webAccess: false,
+        disableHotSpare: true,
       };
       const synthRun = params.program.startRun(synthRequest, () => {});
       params.liveAgentRuns.add(synthRun);
@@ -8406,18 +12283,48 @@ export class V2AgentRunner extends EventEmitter {
         return { addedChangeIds, synthesisError: "Synthesis output was not a JSON object." };
       }
 
-      const isValidSummaryString = (raw: unknown): string | undefined => {
+      const validateSummaryForQuestion = (
+        raw: unknown,
+        evalState: EvaluatedProject,
+        targetQuestionId: string,
+      ): string | undefined => {
         if (typeof raw !== "string") return undefined;
         const candidate = raw.trim();
         if (candidate.length === 0) return undefined;
         const parsedRefs = parseValueRefs(candidate);
-        const refsValid =
-          parsedRefs.malformedRefs.length === 0 &&
-          parsedRefs.refs.every((r) => Object.hasOwn(latestProject.checks, r.checkId));
-        return refsValid ? candidate : undefined;
+        if (parsedRefs.malformedRefs.length > 0) return undefined;
+        if (parsedRefs.refs.length === 0) return candidate;
+
+        const normQuestions = getNormalizedProjectQuestions(evalState.project);
+        const primaryQId = normQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+        const staleCheckIds = new Set<string>(
+          Object.values(evalState.checkFreshness)
+            .filter((f) => f.isStale)
+            .map((f) => f.checkId),
+        );
+        const eligibleCheckIds = new Set<string>();
+        for (const evalClaim of evalState.claims) {
+          if (evalClaim.claim.retiredAt !== undefined) continue;
+          if (!getClaimQuestionIds(evalClaim.claim, primaryQId).includes(targetQuestionId)) continue;
+          const superseded = new Set(evalClaim.supersededCheckIds ?? []);
+          for (const link of evalClaim.claim.evidence) {
+            if (superseded.has(link.checkId)) continue;
+            const chk = Object.hasOwn(evalState.project.checks, link.checkId)
+              ? evalState.project.checks[link.checkId]
+              : undefined;
+            if (!chk || isCorruptCheckPlaceholder(chk)) continue;
+            if (chk.verdict === "failed" || chk.verdict === "stale" || staleCheckIds.has(chk.id)) continue;
+            eligibleCheckIds.add(chk.id);
+          }
+        }
+        if (!parsedRefs.refs.every((r) => eligibleCheckIds.has(r.checkId))) {
+          return undefined;
+        }
+        const formatted = formatTextWithLiveValues(candidate, evalState.project.checks, { staleCheckIds });
+        return formatted.hasBrokenRefs ? undefined : candidate;
       };
 
-      const validSummary = isValidSummaryString(synthParsed.answerSummary);
+      const validSummary = validateSummaryForQuestion(synthParsed.answerSummary, latestEval, activeQuestionId);
       if (validSummary === undefined) {
         synthesisError = "Synthesis output did not contain a valid answer summary.";
       }
@@ -8431,7 +12338,7 @@ export class V2AgentRunner extends EventEmitter {
         plannedTests?: PlannedTest[];
       }
       const validHypotheses: SynthHypothesis[] = [];
-      if (Array.isArray(synthParsed.hypotheses)) {
+      if (!isAnswerOnly && Array.isArray(synthParsed.hypotheses)) {
         const seenTexts = new Set<string>();
         for (const rawHyp of synthParsed.hypotheses.slice(0, 4)) {
           if (!isPlainObject(rawHyp) || typeof rawHyp.text !== "string") continue;
@@ -8499,7 +12406,7 @@ export class V2AgentRunner extends EventEmitter {
       let candidateQuestionSuggestion:
         | { kind: QuestionSuggestionKind; text: string; rationale: string }
         | undefined;
-      if (isPlainObject(synthParsed.questionSuggestion)) {
+      if (!isAnswerOnly && isPlainObject(synthParsed.questionSuggestion)) {
         const rawQText =
           typeof synthParsed.questionSuggestion.text === "string" ? synthParsed.questionSuggestion.text.trim() : "";
         const rawQRationale =
@@ -8523,7 +12430,7 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       const candidateCrossLinks: Array<{ claimId: string; questionId: string }> = [];
-      if (Array.isArray(synthParsed.crossLinks)) {
+      if (!isAnswerOnly && Array.isArray(synthParsed.crossLinks)) {
         const seenLinkKeys = new Set<string>();
         for (const rawLink of synthParsed.crossLinks) {
           if (!isPlainObject(rawLink)) continue;
@@ -8538,13 +12445,15 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       const candidateOtherAnswers = new Map<string, string>();
-      if (isPlainObject(synthParsed.updatedOtherAnswers)) {
+      if (!isAnswerOnly && isPlainObject(synthParsed.updatedOtherAnswers)) {
         for (const [qId, rawAns] of Object.entries(synthParsed.updatedOtherAnswers)) {
           const trimmedId = qId.trim();
           if (!isValidId(trimmedId) || trimmedId === activeQuestionId) continue;
-          const validOtherSummary = isValidSummaryString(rawAns);
-          if (validOtherSummary !== undefined) {
-            candidateOtherAnswers.set(trimmedId, validOtherSummary);
+          if (typeof rawAns === "string" && rawAns.trim().length > 0) {
+            const parsedRefs = parseValueRefs(rawAns.trim());
+            if (parsedRefs.malformedRefs.length === 0) {
+              candidateOtherAnswers.set(trimmedId, rawAns.trim());
+            }
           }
         }
       }
@@ -8694,34 +12603,18 @@ export class V2AgentRunner extends EventEmitter {
                 resolveClaimText({ ...target, text: validRefinedTargetText }, updated.checks, staleCheckIds).brokenRefs
                   .length === 0;
               if (liveRefsValid && target.text.trim() !== validRefinedTargetText) {
-                const changeId = generateValidId("chg");
-                const canAutoAcceptReword =
-                  target.reviewState === "unreviewed" &&
-                  preservesExistingLiveRefs(target.text, validRefinedTargetText, targetLinkedCheckIds, updated.checks);
-                // Only auto-reword unreviewed claims when all existing live {{checkId:metric}} refs are preserved;
-                // never overwrite a Pinned/scientist-reviewed Finding or silently drop bound live values.
-                if (canAutoAcceptReword) {
-                  const nextClaims = updated.claims.map((c, idx) =>
-                    idx === targetIdx ? { ...c, text: validRefinedTargetText, updatedAt: now } : c,
-                  );
-                  const nextChanges = [
-                    ...updated.trackedChanges,
-                    {
-                      id: changeId,
-                      kind: "reword-claim" as const,
-                      claimId: target.id,
-                      proposedText: validRefinedTargetText,
-                      reason: "Refined promoted hypothesis wording after parallel verification checks.",
-                      status: "accepted" as const,
-                      authoredBy: synthAuthor,
-                      createdAt: now,
-                      resolvedAt: now,
-                      resolvedBy: "full-auto" as const,
-                    },
-                  ];
-                  updated = { ...updated, claims: nextClaims, trackedChanges: nextChanges, updatedAt: now };
-                  addedChangeIds.push(changeId);
-                } else {
+                const normalizedProposed = validRefinedTargetText.trim().replace(/\s+/g, " ");
+                const alreadyPending = updated.trackedChanges.some(
+                  (chg) =>
+                    chg.status === "pending" &&
+                    chg.kind === "reword-claim" &&
+                    chg.claimId === target.id &&
+                    (chg.proposedText ?? "").trim().replace(/\s+/g, " ") === normalizedProposed,
+                );
+                if (!alreadyPending) {
+                  const changeId = generateValidId("chg");
+                  // Never silently overwrite target.text during synthesis; always queue suggested
+                  // substantive rewordings as pending tracked changes for explicit scientist review.
                   updated = proposeChange(
                     updated,
                     {
@@ -8838,19 +12731,43 @@ export class V2AgentRunner extends EventEmitter {
           if (answersToUpdate.size > 0) {
             const evalHashes = await readOnDiskCheckHashes(params.projectDir, updated);
             const postEval = evaluateProject(updated, evalHashes);
+            const validatedAnswersToUpdate = new Map<string, string>();
+            for (const [qId, rawAns] of answersToUpdate) {
+              const verifiedAns = validateSummaryForQuestion(rawAns, postEval, qId);
+              if (verifiedAns !== undefined) {
+                validatedAnswersToUpdate.set(qId, verifiedAns);
+              } else if (qId === activeQuestionId) {
+                synthesisError = "Synthesis output referenced an invalid, failed, or unlinked check metric.";
+              }
+            }
             const baseQuestions = getNormalizedProjectQuestions(updated);
-            if (baseQuestions.length > 0) {
+            if (baseQuestions.length > 0 && validatedAnswersToUpdate.size > 0) {
               const nextQuestions = baseQuestions.map((q) => {
-                const nextAns = answersToUpdate.get(q.id);
+                const nextAns = validatedAnswersToUpdate.get(q.id);
                 if (nextAns === undefined) return q;
                 const inputBasis = inputBasisByQuestion.get(q.id);
                 const preWriteBasis = preWriteBasisByQuestion.get(q.id);
+                const postBasis = computeQuestionAnswerBasis(postEval, q.id);
                 const changedConcurrently =
                   inputBasis !== undefined && preWriteBasis !== undefined && inputBasis !== preWriteBasis;
+                const nextBasis = changedConcurrently ? inputBasis : postBasis;
+                const basisMatchesCurrent = !changedConcurrently && nextBasis === postBasis;
+                if (basisMatchesCurrent) {
+                  if (q.id === activeQuestionId) {
+                    clearedStaleReason = true;
+                  }
+                  const { answerStaleReason: _clearedStale, ...restQ } = q;
+                  return {
+                    ...restQ,
+                    answerSummary: nextAns,
+                    answerBasis: nextBasis,
+                    updatedAt: now,
+                  };
+                }
                 return {
                   ...q,
                   answerSummary: nextAns,
-                  answerBasis: changedConcurrently ? inputBasis : computeQuestionAnswerBasis(postEval, q.id),
+                  answerBasis: nextBasis,
                   updatedAt: now,
                 };
               });
@@ -8859,16 +12776,16 @@ export class V2AgentRunner extends EventEmitter {
                 questions: nextQuestions,
                 updatedAt: now,
               });
-            } else if (validSummary !== undefined) {
-              updated = updateProjectMeta(updated, { answerSummary: validSummary }, now);
+            } else if (validatedAnswersToUpdate.has(activeQuestionId)) {
+              updated = updateProjectMeta(updated, { answerSummary: validatedAnswersToUpdate.get(activeQuestionId)! }, now);
+            }
+            if (validatedAnswersToUpdate.has(activeQuestionId)) {
+              persistedAnswerSummary = validatedAnswersToUpdate.get(activeQuestionId);
             }
           }
 
           await writeProject(params.projectDir, updated);
           await regenerateDraftMarkdown(params.projectDir, updated, now);
-          if (validSummary !== undefined) {
-            persistedAnswerSummary = validSummary;
-          }
         });
       }
     } catch (err) {
@@ -8880,6 +12797,7 @@ export class V2AgentRunner extends EventEmitter {
     return {
       ...(persistedAnswerSummary !== undefined ? { answerSummary: persistedAnswerSummary } : {}),
       addedChangeIds,
+      ...(clearedStaleReason ? { clearedStaleReason: true } : {}),
       ...(synthesisError !== undefined ? { synthesisError } : {}),
     };
   }
@@ -8912,10 +12830,8 @@ export class V2AgentRunner extends EventEmitter {
 
     const trimmedPrompt = assertNonEmptyString(prompt, "prompt");
     const project = await readProject(projectDir);
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     if (sources.length === 0 && options.planOnly !== true) {
       return this.startAskRun(projectId, projectDir, trimmedPrompt, options);
     }
@@ -8967,13 +12883,17 @@ export class V2AgentRunner extends EventEmitter {
     const liveAgentRuns = new Set<AgentRun>();
     const waveAbortController = new AbortController();
 
-    const createSubWorkspace = async (prefix: string, subRunId: string) => {
+    const createSubWorkspace = async (
+      prefix: string,
+      subRunId: string,
+      wsOptions?: { includeSources?: boolean },
+    ) => {
       const workDir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
       disposableDirs.add(workDir);
       const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
       const stagingDir = path.join(workDir, WORK_RUNS_REL_DIR, subRunId);
       const runLogFile = path.join(stagingDir, RUN_LOG_FILE);
-      await populateDisposableWorkspace(projectDir, workDir);
+      await populateDisposableWorkspace(projectDir, workDir, wsOptions);
       await mkdir(path.join(stagingDir, SCRIPTS_SUBDIR), { recursive: true });
       await initVerifiedRunLogFile(stagingDir, runLogFile);
       return { workDir, stagingDir, stagingRelDir, runLogFile };
@@ -8984,8 +12904,13 @@ export class V2AgentRunner extends EventEmitter {
     }
 
     const existingPlannedTests = targetClaim?.claim.plannedTests ?? [];
+    const LEGACY_PLANNED_TEST_PROMPT_RE =
+      /^(?:(?:run|execute|test)\s+(?:the\s+)?planned\s+tests?\b|(?:test|re-?check)\s+(?:this\s+hypothesis(?:\s+against\b.*)?|target\s+claim|[\w-]+)\s*\.?$)/i;
+    const shouldRunSavedPlannedTests =
+      options.runPlannedTests === true ||
+      (options.runPlannedTests !== false && LEGACY_PLANNED_TEST_PROMPT_RE.test(trimmedPrompt));
     const directPlannedWorkstreams: TargetedWorkstream[] | undefined =
-      !isPlanOnly && targetClaim !== undefined && existingPlannedTests.length > 0
+      !isPlanOnly && targetClaim !== undefined && existingPlannedTests.length > 0 && shouldRunSavedPlannedTests
         ? existingPlannedTests.map((pt, idx) => {
             const role: PlannedTestRole | undefined = pt.role;
             return {
@@ -9074,6 +12999,7 @@ export class V2AgentRunner extends EventEmitter {
             ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
             extraWritableFolders: [plannerWs.stagingDir],
             webAccess: false,
+            disableHotSpare: true,
           },
           (message: string) => {
             const cleaned = cleanWorkerProgress(message);
@@ -9214,7 +13140,10 @@ export class V2AgentRunner extends EventEmitter {
         ...(targetClaim !== undefined
           ? {
               prepareProposal: () =>
-                prepareTargetModeWorkerProposal(ws.stagingDir, targetClaim.claim.id, "primary", allowedExistingClaimIds),
+                prepareTargetModeWorkerProposal(ws.stagingDir, targetClaim.claim.id, undefined, allowedExistingClaimIds, {
+                  allowTargetRecovery: true,
+                  projectDir,
+                }),
             }
           : {}),
       });
@@ -9364,8 +13293,9 @@ export class V2AgentRunner extends EventEmitter {
                 ? await prepareTargetModeWorkerProposal(
                     plannerWs.stagingDir,
                     targetClaim.claim.id,
-                    "primary",
+                    undefined,
                     allowedExistingClaimIds,
+                    { allowTargetRecovery: true, projectDir },
                   )
                 : {};
             const ingestion = await ingestAgentProposal(projectDir, runId, author, {
@@ -9520,7 +13450,7 @@ export class V2AgentRunner extends EventEmitter {
             }
             const plannedRole: PlannedTestRole | undefined = ws.role;
             const scopedGoal =
-              targetClaim !== undefined
+              directPlannedWorkstreams !== undefined
                 ? ws.goal
                 : `${ws.goal} (Scientist request: ${trimmedPrompt})`;
             const workerPrompt = createWorkerTaskPrompt(
@@ -9544,7 +13474,9 @@ export class V2AgentRunner extends EventEmitter {
                 ...(targetClaim !== undefined
                   ? {
                       targetClaimId: targetClaim.claim.id,
+                      targetClaimRawText: targetClaim.claim.text,
                       targetClaimText: targetClaim.renderedText,
+                      targetClaimEvidence: summarizeTargetClaimEvidence(targetClaim, project, beforeEval),
                       ...(plannedRole !== undefined ? { targetTestRole: plannedRole } : {}),
                     }
                   : {}),
@@ -9600,6 +13532,7 @@ export class V2AgentRunner extends EventEmitter {
                         targetClaim.claim.id,
                         plannedRole,
                         allowedExistingClaimIds,
+                        { allowTargetRecovery: true, projectDir },
                       ),
                   }
                 : {}),
@@ -9634,6 +13567,7 @@ export class V2AgentRunner extends EventEmitter {
               sharedCheckBudget,
               expectedQuestion: questionAtLaunch,
               questionId: qCtx.activeQuestionId,
+              suppressAnswerSummary: true,
             });
 
             if (targetClaim !== undefined && targetPrep.reportedNeedsData !== undefined) {
@@ -9769,8 +13703,13 @@ export class V2AgentRunner extends EventEmitter {
           if (synthResult.synthesisError !== undefined) {
             synthesisError = synthResult.synthesisError;
           }
+          if (synthResult.answerSummary === undefined && !tracked.stopped && !waveAbortController.signal.aborted) {
+            await this.markQuestionAnswerStale(projectDir, qCtx.activeQuestionId, "synthesis-failed");
+          }
           allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
+      } else if (!tracked.stopped && !waveAbortController.signal.aborted) {
+        await this.markQuestionAnswerStale(projectDir, qCtx.activeQuestionId, "synthesis-failed");
       }
 
       const finalProject = await readProject(projectDir);
@@ -9848,10 +13787,8 @@ export class V2AgentRunner extends EventEmitter {
     const beforeHashes = await readOnDiskCheckHashes(projectDir, project);
     const beforeEval = evaluateProject(project, beforeHashes);
     const qCtx = resolveRunQuestionContext(project, beforeEval, options.questionId);
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
@@ -10058,7 +13995,9 @@ export class V2AgentRunner extends EventEmitter {
                 ? { reusableChecks: qCtx.reusableChecks }
                 : {}),
               targetClaimId: cid,
+              targetClaimRawText: item.claim.claim.text,
               targetClaimText: item.claim.renderedText,
+              targetClaimEvidence: summarizeTargetClaimEvidence(item.claim, project, beforeEval),
               ...(item.role !== undefined ? { targetTestRole: item.role } : {}),
             });
             const workerInstruction = buildStagingProtocolInstructions(stagingRelDir, taskPrompt, sourcesSummaryText, {
@@ -10128,6 +14067,7 @@ export class V2AgentRunner extends EventEmitter {
               sharedCheckBudget,
               expectedQuestion: qCtx.activeQuestionText,
               questionId: qCtx.activeQuestionId,
+              suppressAnswerSummary: true,
             });
 
             if (targetPrep.reportedNeedsData !== undefined) {
@@ -10324,10 +14264,8 @@ export class V2AgentRunner extends EventEmitter {
       options.questionId,
       options.allowedExistingClaimIds,
     );
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
@@ -10384,13 +14322,17 @@ export class V2AgentRunner extends EventEmitter {
     const waveAbortController = new AbortController();
     const questionAtLaunch = expectedQuestion;
 
-    const createSubWorkspace = async (prefix: string, subRunId: string) => {
+    const createSubWorkspace = async (
+      prefix: string,
+      subRunId: string,
+      wsOptions?: { includeSources?: boolean },
+    ) => {
       const workDir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
       disposableDirs.add(workDir);
       const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
       const stagingDir = path.join(workDir, WORK_RUNS_REL_DIR, subRunId);
       const runLogFile = path.join(stagingDir, RUN_LOG_FILE);
-      await populateDisposableWorkspace(projectDir, workDir);
+      await populateDisposableWorkspace(projectDir, workDir, wsOptions);
       await mkdir(path.join(stagingDir, SCRIPTS_SUBDIR), { recursive: true });
       await initVerifiedRunLogFile(stagingDir, runLogFile);
       return { workDir, stagingDir, stagingRelDir, runLogFile };
@@ -10565,6 +14507,7 @@ export class V2AgentRunner extends EventEmitter {
               sharedCheckBudget,
               expectedQuestion: questionAtLaunch,
               ...(scopedQuestionId !== undefined ? { questionId: scopedQuestionId } : {}),
+              suppressAnswerSummary: true,
             });
             if (!tracked.stopped && !waveAbortController.signal.aborted) {
               await options.onWorkerIngested?.(ingestion);
@@ -10676,8 +14619,13 @@ export class V2AgentRunner extends EventEmitter {
           if (synthResult.synthesisError !== undefined) {
             synthesisError = synthResult.synthesisError;
           }
+          if (synthResult.answerSummary === undefined && !tracked.stopped && !waveAbortController.signal.aborted) {
+            await this.markQuestionAnswerStale(projectDir, scopedQuestionId ?? qCtx.activeQuestionId, "synthesis-failed");
+          }
           allAddedChangeIds.push(...synthResult.addedChangeIds);
         }
+      } else if (!tracked.stopped && !waveAbortController.signal.aborted) {
+        await this.markQuestionAnswerStale(projectDir, scopedQuestionId ?? qCtx.activeQuestionId, "synthesis-failed");
       }
 
       const finalProject = await readProject(projectDir);
@@ -10744,7 +14692,7 @@ export class V2AgentRunner extends EventEmitter {
     const onDiskHashes = await readOnDiskCheckHashes(projectDir, project);
     const evaluated = evaluateProject(project, onDiskHashes);
     const qCtx = resolveRunQuestionContext(project, evaluated, options.questionId);
-    const sources = await inspectSourcesQuick(projectDir);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(options.choice);
@@ -10850,10 +14798,8 @@ export class V2AgentRunner extends EventEmitter {
     const expectedQuestion = qCtx?.activeQuestionText ?? project.question;
     const scopedQuestionId = qCtx?.activeQuestionId;
 
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const effectiveRequestedChoice = requestedChoice ?? options?.choice ?? options?.fallbackChoice;
@@ -10972,13 +14918,17 @@ export class V2AgentRunner extends EventEmitter {
     const liveAgentRuns = new Set<AgentRun>();
     const waveAbortController = new AbortController();
 
-    const createSubWorkspace = async (prefix: string, subRunId: string) => {
+    const createSubWorkspace = async (
+      prefix: string,
+      subRunId: string,
+      wsOptions?: { includeSources?: boolean },
+    ) => {
       const workDir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
       disposableDirs.add(workDir);
       const stagingRelDir = `${WORK_RUNS_REL_DIR}/${subRunId}`;
       const stagingDir = path.join(workDir, WORK_RUNS_REL_DIR, subRunId);
       const runLogFile = path.join(stagingDir, RUN_LOG_FILE);
-      await populateDisposableWorkspace(projectDir, workDir);
+      await populateDisposableWorkspace(projectDir, workDir, wsOptions);
       await mkdir(path.join(stagingDir, SCRIPTS_SUBDIR), { recursive: true });
       await initVerifiedRunLogFile(stagingDir, runLogFile);
       return { workDir, stagingDir, stagingRelDir, runLogFile };
@@ -11083,6 +15033,7 @@ export class V2AgentRunner extends EventEmitter {
           ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
           extraWritableFolders: [plannerWs.stagingDir],
           webAccess: false,
+          disableHotSpare: true,
         },
         (message: string) => {
           const cleaned = cleanWorkerProgress(message, report.kind);
@@ -11252,7 +15203,9 @@ export class V2AgentRunner extends EventEmitter {
                 guidance,
                 rejectedNotes,
                 targetClaimId: safeClaimId,
+                targetClaimRawText: target.claim.text,
                 targetClaimText: target.renderedText,
+                targetClaimEvidence: summarizeTargetClaimEvidence(target, project, evaluated),
                 targetTestRole: stressRole,
                 isStressTest: true,
               });
@@ -11610,10 +15563,8 @@ export class V2AgentRunner extends EventEmitter {
       throw new Error(`Claim "${safeClaimId}" does not belong to question "${qCtx?.activeQuestionId ?? DEFAULT_QUESTION_ID}"`);
     }
 
-    const [sources, { profiles: csvProfiles }] = await Promise.all([
-      inspectSourcesQuick(projectDir),
-      profileProjectCsvSources(projectDir),
-    ]);
+    const sources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
+    const { profiles: csvProfiles } = await profileProjectCsvSources(projectDir, sources);
     const guidance = project.guidance ?? [];
     const rejectedNotes = extractRejectedChangeNotes(project.trackedChanges);
     const { program, choice } = this.resolveProgramChoice(requestedChoice);
@@ -11841,6 +15792,13 @@ export class V2AgentRunner extends EventEmitter {
       return dir;
     };
 
+    const makeWebScratchDir = async (prefix: string): Promise<string> => {
+      const scratchParent = await this.resolveWebDiscoveryScratchRoot(projectDir);
+      const dir = await realpath(await mkdtemp(path.join(scratchParent, prefix)));
+      tempDirsToClean.push(dir);
+      return dir;
+    };
+
     const done: Promise<V2RunOutcome> = (async (): Promise<V2RunOutcome> => {
       const makeStoppedOutcome = (): V2RunOutcome => ({
         runId,
@@ -11852,11 +15810,6 @@ export class V2AgentRunner extends EventEmitter {
         executedCheckCount: 0,
         keptFetchedFiles: [],
       });
-      const isPersistedWebDisabled = async (): Promise<boolean> => {
-        if (options.requirePersistedWebSearch !== true) return false;
-        const latestState = await readSearchState(projectDir);
-        return latestState.allowWebSearch !== true;
-      };
 
       if (tracked.stopped || runAbortController.signal.aborted) {
         return makeStoppedOutcome();
@@ -11864,8 +15817,15 @@ export class V2AgentRunner extends EventEmitter {
 
       const [searchState, existingSources] = await Promise.all([
         readSearchState(projectDir),
-        inspectSourcesQuick(projectDir),
+        inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] }),
       ]);
+      const { profiles: existingCsvProfiles } = await profileProjectCsvSources(projectDir, existingSources);
+      const initialAllowWebSearch = searchState.allowWebSearch === true;
+      const isPersistedWebDisabled = async (): Promise<boolean> => {
+        if (options.requirePersistedWebSearch !== true && !initialAllowWebSearch) return false;
+        const latestState = await readSearchState(projectDir);
+        return latestState.allowWebSearch !== true;
+      };
 
       // Strict web privacy guard: treat ANY claim that has ever had completed non-failed evidence
       // (even if inputs later changed and made its check stale) as a Finding, so unpublished findings
@@ -11912,15 +15872,23 @@ export class V2AgentRunner extends EventEmitter {
             if (boundedRe.test(normalized)) return undefined;
           }
         }
-        return scrubTextForWebSearch(trimmed.replace(/\s+/g, " "), existingSources);
+        return scrubTextForWebSearch(trimmed.replace(/\s+/g, " "), existingSources, existingCsvProfiles);
       };
 
-      const scrubbedQuestion = scrubQuestionForWebSearch(questionAtLaunch, existingSources);
+      const scrubbedQuestion = scrubQuestionForWebSearch(questionAtLaunch, existingSources, existingCsvProfiles);
       const scrubbedQuery = sanitizeQueryForWebBrief(options.query);
-      const scrubbedTargetNeedsData = scrubTextForWebSearch(targetClaimEval?.claim.needsData, existingSources);
+      const scrubbedTargetNeedsData = scrubTextForWebSearch(
+        targetClaimEval?.claim.needsData,
+        existingSources,
+        existingCsvProfiles,
+      );
       const scrubbedTargetNextTest =
         targetClaimEval !== undefined && !hasCompletedEvidenceEver(targetClaimEval)
-          ? scrubTextForWebSearch(sanitizeNextTestDescription(targetClaimEval.claim.text), existingSources)
+          ? scrubTextForWebSearch(
+              sanitizeNextTestDescription(targetClaimEval.claim.text),
+              existingSources,
+              existingCsvProfiles,
+            )
           : undefined;
       // Persist only an already-scrubbed query into search-log.json so deleted filenames/measurements never reappear later.
       const persistedAttemptQuery =
@@ -11975,8 +15943,9 @@ export class V2AgentRunner extends EventEmitter {
         return makeStoppedOutcome();
       }
 
-      // --- Turn A: Discovery (NO user files, webAccess: true) ---
-      const turnAWorkDir = await makeScratchDir("deep-dive-v2-search-a-");
+      // --- Turn A: Discovery (NO user files, webAccess: true, scratch kept outside project storage) ---
+      const turnAWorkDir = await makeWebScratchDir("deep-dive-v2-search-a-");
+      const turnADenyReadFolders = await this.buildWebDiscoveryDenyReadFolders(projectDir, turnAWorkDir);
       const turnAStagingRelDir = `${WORK_RUNS_REL_DIR}/${runId}-discovery`;
       const turnAStagingDir = path.join(turnAWorkDir, WORK_RUNS_REL_DIR, `${runId}-discovery`);
       await mkdir(turnAStagingDir, { recursive: true });
@@ -12008,12 +15977,12 @@ export class V2AgentRunner extends EventEmitter {
                     getClaimQuestionIds(c.claim, primaryQuestionId).includes(activeQuestionId)),
               )
               .map((c) => {
-                const needsData = scrubTextForWebSearch(c.claim.needsData, existingSources);
+                const needsData = scrubTextForWebSearch(c.claim.needsData, existingSources, existingCsvProfiles);
                 const rawNextTest =
                   !hasCompletedEvidenceEver(c)
                     ? sanitizeNextTestDescription(c.claim.text)
                     : "";
-                const nextTest = scrubTextForWebSearch(rawNextTest, existingSources);
+                const nextTest = scrubTextForWebSearch(rawNextTest, existingSources, existingCsvProfiles);
                 if (!needsData && !nextTest) return undefined;
                 return {
                   claimId: c.claim.id,
@@ -12043,7 +16012,10 @@ export class V2AgentRunner extends EventEmitter {
           };
         }
         const safeAttemptQuery = sanitizeQueryForWebBrief(attempt.query) ?? "(redacted prior search)";
-        const safeNote = attempt.note !== undefined ? scrubTextForWebSearch(attempt.note, existingSources) : undefined;
+        const safeNote =
+          attempt.note !== undefined
+            ? scrubTextForWebSearch(attempt.note, existingSources, existingCsvProfiles)
+            : undefined;
         return {
           ...rest,
           query: safeAttemptQuery,
@@ -12051,7 +16023,7 @@ export class V2AgentRunner extends EventEmitter {
         };
       });
 
-      const scrubbedFocusNotes = scrubFocusNotesForWebSearch(project.guidance, existingSources);
+      const scrubbedFocusNotes = scrubFocusNotesForWebSearch(project.guidance, existingSources, existingCsvProfiles);
       const searchBrief: SearchDiscoveryBrief = {
         question: scrubbedQuestion,
         ...(scrubbedQuery !== undefined ? { query: scrubbedQuery } : {}),
@@ -12095,7 +16067,9 @@ export class V2AgentRunner extends EventEmitter {
         uvPath: this.uvPath,
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [turnAStagingDir],
+        denyReadFolders: turnADenyReadFolders,
         webAccess: true,
+        disableHotSpare: true,
       };
 
       const turnAAgentRun = program.startRun(turnARequest, (message: string) => {
@@ -12184,7 +16158,9 @@ export class V2AgentRunner extends EventEmitter {
           uvPath: this.uvPath,
           ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
           extraWritableFolders: [turnAStagingDir],
+          denyReadFolders: turnADenyReadFolders,
           webAccess: true,
+          disableHotSpare: true,
         };
         const repairRun = program.startRun(repairRequest, (message: string) => {
           const cleaned = cleanWorkerProgress(message, report.kind);
@@ -12280,6 +16256,10 @@ export class V2AgentRunner extends EventEmitter {
           normalizeSourceUrl(f.finalUrl) ?? f.finalUrl,
         ]),
       );
+
+      if (tracked.stopped || runAbortController.signal.aborted || (await isPersistedWebDisabled())) {
+        return makeStoppedOutcome();
+      }
 
       // Recommend-only mode: persist online discoveries as Online recommendations without downloading.
       if (options.recommendOnly === true) {
@@ -12537,10 +16517,10 @@ export class V2AgentRunner extends EventEmitter {
         });
       }
 
-      const [turnBSources, { profiles: turnBCsvProfiles }] = await Promise.all([
-        inspectSourcesQuick(turnBWorkDir),
-        profileProjectCsvSources(turnBWorkDir),
-      ]);
+      const turnBSources = await inspectSourcesQuick(turnBWorkDir, {
+        fetchedSources: [...(project.fetchedSources ?? []), ...stagedDownloads.map((item) => item.record)],
+      });
+      const { profiles: turnBCsvProfiles } = await profileProjectCsvSources(turnBWorkDir, turnBSources);
       const downloadedSourceInfos: SearchDownloadedSourceInfo[] = stagedDownloads.map((item) => ({
         relPath: item.relPath,
         kind: item.record.kind,
@@ -12612,6 +16592,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [turnBStagingDir],
         webAccess: false,
+        disableHotSpare: true,
       };
       const turnBAgentRun = program.startRun(turnBRequest, (message: string) => {
         const cleaned = cleanWorkerProgress(message, report.kind);
@@ -12649,7 +16630,11 @@ export class V2AgentRunner extends EventEmitter {
       }
 
       if (turnBError !== undefined && !turnBCutShort) {
-        const safeTurnBNote = scrubQuestionForWebSearch(`Turn B analysis failed: ${turnBError}`, existingSources);
+        const safeTurnBNote = scrubQuestionForWebSearch(
+          `Turn B analysis failed: ${turnBError}`,
+          existingSources,
+          existingCsvProfiles,
+        );
         await recordSearchAttempt(projectDir, {
           query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
@@ -12761,6 +16746,7 @@ export class V2AgentRunner extends EventEmitter {
                   ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
                   extraWritableFolders: [turnBStagingDir],
                   webAccess: false,
+                  disableHotSpare: true,
                 },
                 (message: string) => {
                   const cleaned = cleanWorkerProgress(message, report.kind);
@@ -12899,7 +16885,7 @@ export class V2AgentRunner extends EventEmitter {
           };
         }
         const errMsg = err instanceof Error ? err.message : String(err);
-        const safeErrNote = scrubQuestionForWebSearch(errMsg, existingSources);
+        const safeErrNote = scrubQuestionForWebSearch(errMsg, existingSources, existingCsvProfiles);
         await recordSearchAttempt(projectDir, {
           query: persistedAttemptQuery,
           ...(safeClaimId !== undefined ? { targetClaimId: safeClaimId } : {}),
@@ -12981,19 +16967,25 @@ export class V2AgentRunner extends EventEmitter {
     recommendationId: string,
     options: {
       choice?: AgentProgramChoice;
+      signal?: AbortSignal;
       allowPrivateAddresses?: boolean;
       lookupHost?: (hostname: string) => Promise<{ address: string }[]>;
       downloadPaperFn?: DownloadAndStageOptions["downloadPaperFn"];
       downloadTableFn?: DownloadAndStageOptions["downloadTableFn"];
     } = {},
   ): Promise<{ ok: true; relPath: string; record: FetchedSourceRecord } | { ok: false; reason: string }> {
+    const webDisabledReason =
+      "Web search is turned off for this project. Turn Web search on to download online recommendations.";
     const searchState = await readSearchState(projectDir);
+    if (options.signal?.aborted || searchState.allowWebSearch !== true) {
+      return { ok: false, reason: webDisabledReason };
+    }
     const rec = searchState.recommendedSources.find((r) => r.id === recommendationId);
     if (!rec) {
       return { ok: false, reason: `Recommendation "${recommendationId}" not found.` };
     }
     const project = await readProject(projectDir);
-    const existingSources = await inspectSourcesQuick(projectDir);
+    const existingSources = await inspectSourcesQuick(projectDir, { fetchedSources: project.fetchedSources ?? [] });
     const existingSourceHashes = new Set<string>(
       existingSources.map((s) => s.sha256).filter((h): h is string => typeof h === "string" && h.length > 0),
     );
@@ -13016,6 +17008,10 @@ export class V2AgentRunner extends EventEmitter {
     }
     const stagingDir = await realpath(await mkdtemp(path.join(scratchParent, "deep-dive-v2-rec-dl-")));
     try {
+      const latestSearchStateBeforeDl = await readSearchState(projectDir);
+      if (options.signal?.aborted || latestSearchStateBeforeDl.allowWebSearch !== true) {
+        return { ok: false, reason: webDisabledReason };
+      }
       const candidate: FetchCandidate = {
         id: rec.id,
         url: rec.url,
@@ -13024,20 +17020,33 @@ export class V2AgentRunner extends EventEmitter {
         reason: rec.reason,
         ...(rec.doi !== undefined ? { doi: rec.doi } : {}),
       };
-      const dlResult = await downloadAndStageFetchedSource(candidate, {
-        stagingDir,
-        existingSourceHashes,
-        existingUrls,
-        searchState,
-        remainingSessionBytes: MAX_FETCH_SESSION_BYTES,
-        ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
-        agentProgram: choice.agentProgram,
-        model: choice.model,
-        ...(options.allowPrivateAddresses !== undefined ? { allowPrivateAddresses: options.allowPrivateAddresses } : {}),
-        ...(options.lookupHost !== undefined ? { lookupHost: options.lookupHost } : {}),
-        ...(options.downloadPaperFn !== undefined ? { downloadPaperFn: options.downloadPaperFn } : {}),
-        ...(options.downloadTableFn !== undefined ? { downloadTableFn: options.downloadTableFn } : {}),
-      });
+      let dlResult: Awaited<ReturnType<typeof downloadAndStageFetchedSource>>;
+      try {
+        dlResult = await downloadAndStageFetchedSource(candidate, {
+          stagingDir,
+          existingSourceHashes,
+          existingUrls,
+          searchState: latestSearchStateBeforeDl,
+          remainingSessionBytes: MAX_FETCH_SESSION_BYTES,
+          ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          agentProgram: choice.agentProgram,
+          model: choice.model,
+          ...(options.allowPrivateAddresses !== undefined ? { allowPrivateAddresses: options.allowPrivateAddresses } : {}),
+          ...(options.lookupHost !== undefined ? { lookupHost: options.lookupHost } : {}),
+          ...(options.downloadPaperFn !== undefined ? { downloadPaperFn: options.downloadPaperFn } : {}),
+          ...(options.downloadTableFn !== undefined ? { downloadTableFn: options.downloadTableFn } : {}),
+        });
+      } catch (err) {
+        if (options.signal?.aborted || (await readSearchState(projectDir)).allowWebSearch !== true) {
+          return { ok: false, reason: webDisabledReason };
+        }
+        throw err;
+      }
+
+      if (options.signal?.aborted || (await readSearchState(projectDir)).allowWebSearch !== true) {
+        return { ok: false, reason: webDisabledReason };
+      }
 
       if (!dlResult.ok) {
         await markRecommendedSourceUnfetchable(projectDir, recommendationId, dlResult.reason);
@@ -13051,7 +17060,12 @@ export class V2AgentRunner extends EventEmitter {
         relPath: uniqueRelPath,
       };
       let finalRecord: FetchedSourceRecord = record;
+      let abortedBeforePromote = false;
       await withProjectLock(projectDir, async () => {
+        if (options.signal?.aborted || (await readSearchState(projectDir)).allowWebSearch !== true) {
+          abortedBeforePromote = true;
+          return;
+        }
         const latest = await readProject(projectDir);
         finalRecord = await promoteFetchedSourceToProject(
           projectDir,
@@ -13065,6 +17079,9 @@ export class V2AgentRunner extends EventEmitter {
         };
         await writeProject(projectDir, updatedProject);
       });
+      if (abortedBeforePromote) {
+        return { ok: false, reason: webDisabledReason };
+      }
       await removeRecommendedSource(projectDir, recommendationId);
       this.emit("changed", projectId);
       return { ok: true, relPath: finalRecord.relPath, record: finalRecord };
@@ -13089,8 +17106,11 @@ export class V2AgentRunner extends EventEmitter {
     });
   }
 
-  async inspectSourcesQuick(projectDir: string): Promise<V2SourceInfo[]> {
-    return inspectSourcesQuick(projectDir);
+  async inspectSourcesQuick(
+    projectDir: string,
+    options?: { fetchedSources?: readonly FetchedSourceRecord[] },
+  ): Promise<V2SourceInfo[]> {
+    return inspectSourcesQuick(projectDir, options);
   }
 
   listActiveRuns(projectId?: string): V2ActiveRunReport[] {
@@ -13207,6 +17227,7 @@ export class V2AgentRunner extends EventEmitter {
           ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
           extraWritableFolders: [params.stagingDir],
           webAccess: effectiveWebAccess,
+          disableHotSpare: true,
         },
         (message: string) => {
           const cleaned = cleanWorkerProgress(message, params.runKind);
@@ -13299,6 +17320,7 @@ export class V2AgentRunner extends EventEmitter {
                 ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
                 extraWritableFolders: [params.stagingDir],
                 webAccess: effectiveWebAccess,
+                disableHotSpare: true,
               },
               (message: string) => {
                 const cleaned = cleanWorkerProgress(message, params.runKind);
@@ -13492,6 +17514,7 @@ export class V2AgentRunner extends EventEmitter {
         ...(this.pdfToolsFolder !== undefined ? { pdfToolsFolder: this.pdfToolsFolder } : {}),
         extraWritableFolders: [disposableStagingDir],
         webAccess: effectiveWebAccess,
+        disableHotSpare: true,
       };
 
       currentAgentRun = params.program.startRun(request, (message: string) => {

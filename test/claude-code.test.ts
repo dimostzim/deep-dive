@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -496,4 +496,110 @@ test("listModels spawns a detached process group and kills grandchildren on time
   } finally {
     await slow.close();
   }
+});
+
+test("a run with denyReadFolders adds sandbox.filesystem.denyRead and Read/Grep/Glob denies for projects, private analysis scratch, and check-run scratch roots as an explicit exclusion list while isolating hot spares", async () => {
+  const deniedProjectsDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-claude-denied-")));
+  const scratchParent = await mkdtemp(path.join(tmpdir(), "deep-dive-claude-scratch-"));
+  const privateAnalysisRoot = path.join(scratchParent, "v2-analysis-workspaces");
+  const privateAnalysisReal = path.join(await realpath(scratchParent), "v2-analysis-workspaces");
+  const checkRunsRoot = path.join(scratchParent, "v2-check-runs");
+  const checkRunsReal = path.join(await realpath(scratchParent), "v2-check-runs");
+  try {
+    await startRun("finish", {
+      runLogFile: path.join(boardFolder, "run-denied.jsonl"),
+      webAccess: true,
+      denyReadFolders: [deniedProjectsDir, privateAnalysisRoot, checkRunsRoot, boardFolder, packageCacheFolder],
+    }).done;
+    const callDenied = await readCall();
+    const settingsDenied = JSON.parse(callDenied.args[callDenied.args.indexOf("--settings") + 1]!) as {
+      sandbox: { filesystem: { denyRead?: string[] } };
+      permissions: { deny: string[] };
+    };
+    assert.ok(settingsDenied.sandbox.filesystem.denyRead?.includes(deniedProjectsDir));
+    assert.ok(settingsDenied.sandbox.filesystem.denyRead?.includes(privateAnalysisReal));
+    assert.ok(settingsDenied.sandbox.filesystem.denyRead?.includes(checkRunsReal));
+    // Claude Code's sandbox.filesystem.denyRead is an explicit exclusion list (does not implicitly deny homedir()).
+    assert.ok(!settingsDenied.sandbox.filesystem.denyRead?.includes(homedir()));
+    for (const denied of [deniedProjectsDir, privateAnalysisReal, checkRunsReal]) {
+      assert.ok(settingsDenied.permissions.deny.includes(`Read(/${denied})`));
+      assert.ok(settingsDenied.permissions.deny.includes(`Read(/${denied}/**)`));
+      assert.ok(settingsDenied.permissions.deny.includes(`Grep(/${denied})`));
+      assert.ok(settingsDenied.permissions.deny.includes(`Grep(/${denied}/**)`));
+      assert.ok(settingsDenied.permissions.deny.includes(`Glob(/${denied})`));
+      assert.ok(settingsDenied.permissions.deny.includes(`Glob(/${denied}/**)`));
+    }
+    assert.ok(!settingsDenied.sandbox.filesystem.denyRead?.includes(boardFolder));
+    assert.ok(!settingsDenied.sandbox.filesystem.denyRead?.includes(packageCacheFolder));
+
+    const spares = await waitForSpares(2);
+    const spareSettings = JSON.parse(spares[1]!.args[spares[1]!.args.indexOf("--settings") + 1]!) as {
+      sandbox: { filesystem: { denyRead?: string[] } };
+    };
+    assert.equal(spareSettings.sandbox.filesystem.denyRead, undefined, "Pre-warmed spare must not inherit per-run denyReadFolders");
+  } finally {
+    await Promise.all([
+      rm(deniedProjectsDir, { recursive: true, force: true }),
+      rm(scratchParent, { recursive: true, force: true }),
+    ]);
+  }
+});
+
+test("denyReadFolders blocks regular credential files (exact path + subtree rules) in Claude Code built-in tools", async () => {
+  const credDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-claude-creds-")));
+  const credFiles = [".npmrc", ".pypirc", ".netrc", ".git-credentials"].map((name) => path.join(credDir, name));
+  try {
+    await Promise.all(credFiles.map((filePath) => writeFile(filePath, "secret-token\n", "utf8")));
+    await startRun("finish", {
+      runLogFile: path.join(boardFolder, "run-cred-files.jsonl"),
+      webAccess: true,
+      denyReadFolders: credFiles,
+    }).done;
+    const call = await readCall();
+    const settings = JSON.parse(call.args[call.args.indexOf("--settings") + 1]!) as {
+      sandbox: { filesystem: { denyRead?: string[] } };
+      permissions: { deny: string[] };
+    };
+    for (const filePath of credFiles) {
+      assert.ok(settings.sandbox.filesystem.denyRead?.includes(filePath), `sandbox denyRead missing ${filePath}`);
+      assert.ok(settings.permissions.deny.includes(`Read(/${filePath})`), `permissions.deny missing exact Read rule for ${filePath}`);
+      assert.ok(settings.permissions.deny.includes(`Read(/${filePath}/**)`), `permissions.deny missing subtree Read rule for ${filePath}`);
+      assert.ok(settings.permissions.deny.includes(`Grep(/${filePath})`), `permissions.deny missing exact Grep rule for ${filePath}`);
+      assert.ok(settings.permissions.deny.includes(`Grep(/${filePath}/**)`), `permissions.deny missing subtree Grep rule for ${filePath}`);
+      assert.ok(settings.permissions.deny.includes(`Glob(/${filePath})`), `permissions.deny missing exact Glob rule for ${filePath}`);
+      assert.ok(settings.permissions.deny.includes(`Glob(/${filePath}/**)`), `permissions.deny missing subtree Glob rule for ${filePath}`);
+    }
+  } finally {
+    await rm(credDir, { recursive: true, force: true });
+  }
+});
+
+test("disableHotSpare skips hot-spare adoption and post-run pre-warming for disposable one-shot workspaces", async () => {
+  // 1. One-shot run with disableHotSpare: true must NOT pre-warm a replacement spare after finishing.
+  await startRun("finish", { runLogFile: path.join(boardFolder, "oneshot-1.jsonl"), disableHotSpare: true }).done;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const sparesAfterOneshot = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { pid: number });
+  assert.equal(sparesAfterOneshot.length, 1, "disableHotSpare must not pre-warm a spare after finishing");
+  assert.equal(isPidAlive(sparesAfterOneshot[0]!.pid), false);
+
+  // 2. Normal run pre-warms an idle spare; a subsequent disableHotSpare run must NOT adopt that spare.
+  await startRun("finish", { runLogFile: path.join(boardFolder, "normal-1.jsonl") }).done;
+  const sparesAfterNormal = await waitForSpares(3);
+  const idleSparePid = sparesAfterNormal[2]!.pid;
+  assert.equal(isPidAlive(idleSparePid), true);
+
+  await startRun("finish", { runLogFile: path.join(boardFolder, "oneshot-2.jsonl"), disableHotSpare: true }).done;
+  const turns = await readTurns();
+  assert.notEqual(turns.at(-1)!.pid, idleSparePid, "disableHotSpare must not adopt an existing idle spare");
+  assert.equal(isPidAlive(idleSparePid), true, "existing idle spare should remain untouched by a disableHotSpare run");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const finalSpares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  assert.equal(finalSpares.length, 4, "disableHotSpare must spawn only its own process and no replacement spare");
 });

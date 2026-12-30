@@ -1639,10 +1639,13 @@ test("Astra H5: cached custom env missing, tampered, or symlinked snapshot trigg
 
 test(
   "ensureV2PythonEnv builds locked env once, hits .ready fast path, rebuilds incomplete dir, and runs real sandboxed pandas+matplotlib check",
-  { timeout: 240_000 },
+  { timeout: 420_000 },
   async (t) => {
     const local = await resolveLocalUvAndPython312();
     if (!local) {
+      if (process.env.REQUIRE_UI_TESTS === "1") {
+        assert.fail("uv and Python 3.12 are required when REQUIRE_UI_TESTS=1 (npm run check)");
+      }
       t.skip("uv and Python 3.12 are required for real v2 Python environment test");
       return;
     }
@@ -1650,6 +1653,8 @@ test(
     const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-pyenv-"));
     const pythonsFolder = path.join(root, "pythons");
     const packageCacheFolder = path.join(root, "package-cache");
+    const sharedInstallerCache = path.join(tmpdir(), "deep-dive-v2-test-installer-cache");
+    await mkdir(sharedInstallerCache, { recursive: true });
     const projectDir = path.join(root, "project");
     const uvCountFile = path.join(root, "uv-invocations.log");
     const countingUvWrapper = path.join(root, "uv-wrapper.sh");
@@ -1668,17 +1673,22 @@ test(
           uvPath: countingUvWrapper,
           pythonsFolder,
           packageCacheFolder,
+          installerCacheFolder: sharedInstallerCache,
           basePythonPath: local.basePythonPath,
+          signal: t.signal,
         }),
         ensureV2PythonEnv({
           uvPath: countingUvWrapper,
           pythonsFolder,
           packageCacheFolder,
+          installerCacheFolder: sharedInstallerCache,
           basePythonPath: local.basePythonPath,
+          signal: t.signal,
         }),
       ]);
 
       const realPythonsFolder = await realpath(pythonsFolder);
+      const realSharedCache = await realpath(sharedInstallerCache);
       const metaDirA = path.join(realPythonsFolder, ".env-meta", path.basename(envA.envDir));
       assert.deepEqual(envA, envB);
       assert.match(envA.envLockHash, /^[0-9a-f]{16}$/);
@@ -1692,7 +1702,7 @@ test(
         `Expected pre-warmed fontlist JSON in ${envA.mplCacheDir}, found: ${mplCacheFiles.join(", ")}`,
       );
 
-      const expectedUvCache = path.join(realPythonsFolder, ".installer-cache", "trusted-uv");
+      const expectedUvCache = path.join(realSharedCache, "trusted-uv");
       const initialUvLines = (await readFile(uvCountFile, "utf8")).trim().split("\n").filter(Boolean);
       // Exactly 2 uv calls total (1 venv + 1 pip install) despite 2 concurrent callers!
       assert.equal(initialUvLines.length, 2, `Expected 2 uv invocations, got: ${initialUvLines.join(" | ")}`);
@@ -1705,7 +1715,9 @@ test(
         uvPath: path.join(root, "nonexistent-uv-must-not-run"),
         pythonsFolder,
         packageCacheFolder,
+        installerCacheFolder: sharedInstallerCache,
         basePythonPath: local.basePythonPath,
+        signal: t.signal,
       });
       assert.deepEqual(fastEnv, envA);
 
@@ -1869,7 +1881,9 @@ if __name__ == "__main__":
         uvPath: countingUvWrapper,
         pythonsFolder,
         packageCacheFolder,
+        installerCacheFolder: sharedInstallerCache,
         basePythonPath: local.basePythonPath,
+        signal: t.signal,
       });
       assert.deepEqual(rebuilt, envA);
       assert.ok((await stat(path.join(metaDirA, ".ready"))).isFile());
@@ -1882,27 +1896,35 @@ if __name__ == "__main__":
 
 test(
   "real micromamba + real uv builds bioconda::seqtk custom env, exports conda-environment.yml, and runs seqtk in OS sandbox",
-  { timeout: 300_000 },
+  { timeout: 420_000 },
   async (t) => {
     const local = await resolveLocalUvAndPython312();
     if (!local) {
+      if (process.env.REQUIRE_UI_TESTS === "1") {
+        assert.fail("uv and Python 3.12 are required when REQUIRE_UI_TESTS=1 (npm run check)");
+      }
       t.skip("uv and Python 3.12 are required for real micromamba + uv integration test");
       return;
     }
 
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-v2-conda-real-")));
     const pythonsFolder = path.join(root, "pythons");
+    const sharedInstallerCache = path.join(tmpdir(), "deep-dive-v2-test-installer-cache");
+    await mkdir(sharedInstallerCache, { recursive: true });
     const projectDir = path.join(root, "project");
 
     try {
       const env = await ensureV2PythonEnv({
         uvPath: local.uvPath,
         pythonsFolder,
+        installerCacheFolder: sharedInstallerCache,
         basePythonPath: local.basePythonPath,
         envSpec: { condaPackages: ["bioconda::seqtk"] },
+        signal: t.signal,
       });
 
       const realPythonsFolder = await realpath(pythonsFolder);
+      const realSharedCache = await realpath(sharedInstallerCache);
       const expectedMetaDir = path.join(realPythonsFolder, ".env-meta", path.basename(env.envDir));
       assert.equal(env.condaEnvPath, path.join(expectedMetaDir, "conda-environment.yml"));
       assert.equal(env.resolvedLockPath, path.join(expectedMetaDir, "resolved-requirements.lock.txt"));
@@ -1934,7 +1956,7 @@ test(
         }
         return inodes;
       };
-      const pkgsDir = path.join(realPythonsFolder, ".installer-cache", "custom", "micromamba", "pkgs");
+      const pkgsDir = path.join(realSharedCache, "custom", "micromamba", "pkgs");
       const [pkgsInodes, envInodes] = await Promise.all([
         collectRegularFileInodes(pkgsDir),
         collectRegularFileInodes(env.envDir),

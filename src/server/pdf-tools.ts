@@ -47,16 +47,26 @@ interface CarriedFile {
  * no mark, and the bytes are the same, so the tools' signatures still hold. Returns the copy's folder; on failure
  * the tools are reported as unavailable with the reason.
  */
-export async function installCarriedPdfTools(resourcesFolder: string, dataFolder: string): Promise<string | undefined> {
+export function prependPdfToolsToPath(folder: string): void {
+  const binFolder = path.join(folder, "bin");
+  const others = (process.env.PATH ?? "").split(path.delimiter).filter((entry) => entry !== "" && entry !== binFolder);
+  process.env.PATH = [binFolder, ...others].join(path.delimiter);
+}
+
+export async function installCarriedPdfTools(
+  resourcesFolder: string,
+  dataFolder: string,
+  options: { prependToPath?: boolean } = {},
+): Promise<string | undefined> {
   const parentFolder = path.join(dataFolder, INSTALLED_PDF_TOOLS_FOLDER);
   try {
     const files = await readCarriedFiles(path.join(resourcesFolder, CARRIED_PDF_TOOLS_FOLDER));
     const folder = path.join(parentFolder, digestCarriedFiles(files));
     if (!(await isIntactCopy(folder, files))) await writeCopy(parentFolder, folder, files);
     await removeOtherCopies(parentFolder, folder);
-    const binFolder = path.join(folder, "bin");
-    const others = (process.env.PATH ?? "").split(path.delimiter).filter((entry) => entry !== "" && entry !== binFolder);
-    process.env.PATH = [binFolder, ...others].join(path.delimiter);
+    if (options.prependToPath !== false) {
+      prependPdfToolsToPath(folder);
+    }
     installedPdfTools = { folder };
     return folder;
   } catch (error) {
@@ -73,14 +83,18 @@ export function installedPdfToolsFolder(): string | undefined {
 
 async function readCarriedFiles(carriedFolder: string): Promise<CarriedFile[]> {
   const entries = await readdir(carriedFolder, { recursive: true, withFileTypes: true });
-  const files: CarriedFile[] = [];
+  const fileEntries = [];
   for (const entry of entries) {
     if (entry.isSymbolicLink()) throw new Error(`${path.join(entry.parentPath, entry.name)} is a link; the carried PDF tools hold only files.`);
-    if (!entry.isFile()) continue;
-    const file = path.join(entry.parentPath, entry.name);
-    const [bytes, info] = await Promise.all([readFile(file), stat(file)]);
-    files.push({ relativePath: path.relative(carriedFolder, file), mode: info.mode & 0o777, bytes });
+    if (entry.isFile()) fileEntries.push(entry);
   }
+  const files = await Promise.all(
+    fileEntries.map(async (entry): Promise<CarriedFile> => {
+      const file = path.join(entry.parentPath, entry.name);
+      const [bytes, info] = await Promise.all([readFile(file), stat(file)]);
+      return { relativePath: path.relative(carriedFolder, file), mode: info.mode & 0o777, bytes };
+    }),
+  );
   if (!PDF_TOOLS.every((tool) => files.some((file) => file.relativePath === path.join("bin", tool)))) {
     throw new Error(`the app's PDF tools in ${carriedFolder} are incomplete`);
   }
@@ -99,13 +113,15 @@ function digestCarriedFiles(files: CarriedFile[]): string {
 
 /** Whether every carried file is in the copy with its mode and the same bytes; reading them adds about 15 ms at start. */
 async function isIntactCopy(folder: string, files: CarriedFile[]): Promise<boolean> {
-  for (const file of files) {
-    const installed = path.join(folder, file.relativePath);
-    const info = await lstat(installed).catch(() => undefined);
-    if (info === undefined || !info.isFile() || info.size !== file.bytes.length || (info.mode & 0o777) !== file.mode) return false;
-    if (!(await readFile(installed)).equals(file.bytes)) return false;
-  }
-  return true;
+  const checks = await Promise.all(
+    files.map(async (file): Promise<boolean> => {
+      const installed = path.join(folder, file.relativePath);
+      const info = await lstat(installed).catch(() => undefined);
+      if (info === undefined || !info.isFile() || info.size !== file.bytes.length || (info.mode & 0o777) !== file.mode) return false;
+      return (await readFile(installed)).equals(file.bytes);
+    }),
+  );
+  return checks.every(Boolean);
 }
 
 /** Writes the files into a new folder beside `folder` and renames it into place, so that `folder` is complete or absent. */

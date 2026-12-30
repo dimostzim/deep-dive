@@ -2,20 +2,21 @@
 <component type="desktop-application">
   <id>app.deepdive.desktop</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary</project_license>
+  <project_license>MIT</project_license>
   <name>Deep Dive</name>
-  <summary>Visual research boards built from papers and data files</summary>
+  <summary>Desktop research engine for testing hypotheses and building reproducible results from papers and data files</summary>
   <developer id="app.deepdive">
     <name>Deep Dive</name>
   </developer>
   <description>
     <p>
-      Deep Dive is a desktop application for exploring scientific papers and
-      data files on a visual board of extracted, computed, insight, and
-      suggestion cards.
+      Deep Dive is a desktop research engine that helps scientists test
+      hypotheses against papers and tabular data, run deterministic stress-tests,
+      and build traceable, reproducible findings.
     </p>
     <p>
-      Boards are stored as plain folders on disk and updated using Claude Code,
+      Projects are stored as plain folders on disk with reproducible Python
+      checks and exportable verification bundles, updated using Claude Code,
       Codex, or Antigravity installed on your machine.
     </p>
   </description>

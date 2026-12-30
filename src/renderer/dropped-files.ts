@@ -4,7 +4,7 @@
 export function readDroppedFiles(dataTransfer: DataTransfer): { sourcePaths: string[]; refusal: string | undefined } {
   const pathForFile = window.deepDive?.pathForFile;
   if (pathForFile === undefined) {
-    return { sourcePaths: [], refusal: "Open the desktop app to drop files onto the board." };
+    return { sourcePaths: [], refusal: "Open the desktop app to drop files into the project." };
   }
   const sourcePaths: string[] = [];
   const refusals: string[] = [];

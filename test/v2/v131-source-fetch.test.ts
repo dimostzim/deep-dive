@@ -18,7 +18,7 @@ import { PDFDocument, StandardFonts } from "pdf-lib";
 import { AntigravityConnection, createAntigravitySettings } from "../../src/agent-programs/antigravity.ts";
 import { ClaudeCodeConnection } from "../../src/agent-programs/claude-code.ts";
 import { CodexConnection } from "../../src/agent-programs/codex.ts";
-import { FakeAgentProgram } from "../../src/agent-programs/fake-agent-program.ts";
+import { LocalFakeV2AgentProgram } from "../../src/agent-programs/app-agent-program.ts";
 import {
   DEFAULT_PAPER_DOWNLOAD,
   downloadPublicTableFile,
@@ -765,7 +765,7 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
       if (req.url === "/papers/wrong.pdf") {
         res.writeHead(200, { "Content-Type": "application/pdf" });
         res.end(mismatchedPdf);
-      } else if (req.url === "/papers/dup.pdf") {
+      } else if (req.url?.startsWith("/papers/dup.pdf")) {
         res.writeHead(200, { "Content-Type": "application/pdf" });
         res.end(matchingPdf);
       } else if (req.url === "/tables/header-only.csv") {
@@ -795,7 +795,7 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
         maxTables: 1,
       };
 
-      // 1. Mismatched PDF fails title/DOI verification AFTER download -> STILL debits bytes + downloadedPapers!
+      // 1. Mismatched PDF fails title/DOI verification AFTER download -> debits transport bytes, NOT downloadedPapers!
       const badPdf = await downloadAndStageFetchedSource(
         {
           id: "cand-bad-pdf",
@@ -803,7 +803,7 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
           kind: "paper",
           title: "Metabolic Flux Rewiring Under Heat Stress",
           doi: "10.1038/s41586-025-12345-6",
-          reason: "Test immediate debit on mismatch",
+          reason: "Test transport byte debit without paper cap consumption",
         },
         {
           stagingDir,
@@ -817,10 +817,10 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
       );
       assert.equal(badPdf.ok, false);
       assert.equal(badPdf.bytesDownloaded, mismatchedPdf.byteLength);
-      assert.equal(budget.downloadedPapers, 1);
+      assert.equal(budget.downloadedPapers, 0);
       assert.equal(budget.remainingBytes, initialBytes - mismatchedPdf.byteLength);
 
-      // 2. Duplicate SHA-256 PDF fails dedup AFTER download -> STILL debits bytes + downloadedPapers!
+      // 2. Duplicate SHA-256 PDF fails dedup AFTER download -> debits transport bytes, NOT downloadedPapers!
       const dupSha = createHash("sha256").update(matchingPdf).digest("hex");
       const dupPdf = await downloadAndStageFetchedSource(
         {
@@ -828,7 +828,7 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
           url: `${serverOrigin}/papers/dup.pdf`,
           kind: "paper",
           title: "Metabolic Flux Rewiring Under Heat Stress",
-          reason: "Test immediate debit on SHA-256 duplicate",
+          reason: "Test transport byte debit on SHA-256 duplicate",
         },
         {
           stagingDir,
@@ -842,8 +842,51 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
       );
       assert.equal(dupPdf.ok, false);
       assert.equal(dupPdf.bytesDownloaded, matchingPdf.byteLength);
-      assert.equal(budget.downloadedPapers, 2);
+      assert.equal(budget.downloadedPapers, 0);
       assert.equal(budget.remainingBytes, initialBytes - mismatchedPdf.byteLength - matchingPdf.byteLength);
+
+      // 2b. Validated PDFs increment downloadedPapers ONLY upon passing validation (filling maxPapers = 2).
+      const validPdf1 = await downloadAndStageFetchedSource(
+        {
+          id: "cand-ok-pdf-1",
+          url: `${serverOrigin}/papers/dup.pdf?ok=1`,
+          kind: "paper",
+          title: "Metabolic Flux Rewiring Under Heat Stress",
+          reason: "Validated paper 1",
+        },
+        {
+          stagingDir,
+          existingSourceHashes: new Set(),
+          existingUrls: new Set(),
+          searchState,
+          remainingSessionBytes: budget.remainingBytes,
+          sessionBudget: budget,
+          allowPrivateAddresses: true,
+        },
+      );
+      assert.equal(validPdf1.ok, true);
+      assert.equal(budget.downloadedPapers, 1);
+
+      const validPdf2 = await downloadAndStageFetchedSource(
+        {
+          id: "cand-ok-pdf-2",
+          url: `${serverOrigin}/papers/dup.pdf?ok=2`,
+          kind: "paper",
+          title: "Metabolic Flux Rewiring Under Heat Stress",
+          reason: "Validated paper 2",
+        },
+        {
+          stagingDir,
+          existingSourceHashes: new Set(),
+          existingUrls: new Set(),
+          searchState,
+          remainingSessionBytes: budget.remainingBytes,
+          sessionBudget: budget,
+          allowPrivateAddresses: true,
+        },
+      );
+      assert.equal(validPdf2.ok, true);
+      assert.equal(budget.downloadedPapers, 2);
 
       // 3. Paper count cap (downloadedPapers === maxPapers) blocks BEFORE invoking downloadPaperFn!
       let paperFnCalled = false;
@@ -874,7 +917,7 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
       assert.equal(cappedPaper.bytesDownloaded, 0);
       assert.match(cappedPaper.reason, /paper download limit/i);
 
-      // 4. Header-only table fails validation AFTER download -> STILL debits bytes + downloadedTables!
+      // 4. Header-only table fails validation AFTER download -> debits transport bytes, NOT downloadedTables!
       const bytesBeforeTable = budget.remainingBytes;
       const badTable = await downloadAndStageFetchedSource(
         {
@@ -882,7 +925,7 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
           url: `${serverOrigin}/tables/header-only.csv`,
           kind: "table",
           title: "Header only",
-          reason: "Test immediate table debit",
+          reason: "Test transport byte debit without table cap consumption",
         },
         {
           stagingDir,
@@ -896,8 +939,38 @@ describe("source-fetch.ts validation, staging, promotion, and removal", () => {
       );
       assert.equal(badTable.ok, false);
       assert.equal(badTable.bytesDownloaded, tableCsvBytes.byteLength);
-      assert.equal(budget.downloadedTables, 1);
+      assert.equal(budget.downloadedTables, 0);
       assert.equal(budget.remainingBytes, bytesBeforeTable - tableCsvBytes.byteLength);
+
+      // 4b. Validated table increments downloadedTables to 1 (filling maxTables = 1).
+      const validTableCsv = Buffer.from("sample,condition,flux\ns1,heat,12.4\ns2,ctrl,8.1\n", "utf8");
+      const okTable = await downloadAndStageFetchedSource(
+        {
+          id: "cand-ok-table",
+          url: `${serverOrigin}/tables/valid.csv`,
+          kind: "table",
+          title: "Valid flux table",
+          reason: "Validated table 1",
+        },
+        {
+          stagingDir,
+          existingSourceHashes: new Set(),
+          existingUrls: new Set(),
+          searchState,
+          remainingSessionBytes: budget.remainingBytes,
+          sessionBudget: budget,
+          allowPrivateAddresses: true,
+          downloadTableFn: async (url) => ({
+            ok: true,
+            format: "csv",
+            fileName: "valid.csv",
+            bytes: validTableCsv,
+            finalUrl: url,
+          }),
+        },
+      );
+      assert.equal(okTable.ok, true);
+      assert.equal(budget.downloadedTables, 1);
 
       // 5. Table count cap blocks BEFORE invoking downloadTableFn!
       let tableFnCalled = false;
@@ -1397,15 +1470,15 @@ describe("AgentProgram webAccess flag and hot-spare sessionKey isolation", () =>
     }
   });
 
-  test("FakeAgentProgram records lastRequest.webAccess", async () => {
+  test("LocalFakeV2AgentProgram records lastRequest.webAccess", async () => {
     const dir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-v131-fake-")));
     try {
-      const fake = new FakeAgentProgram([]);
+      const fake = new LocalFakeV2AgentProgram();
       const run = fake.startRun(
         {
           boardFolder: dir,
           instruction: "not a targeted run",
-          model: "fake-model",
+          model: "fake-v2",
           runLogFile: path.join(dir, "run.jsonl"),
           packageCacheFolder: dir,
           pythonsFolder: dir,
@@ -1415,6 +1488,7 @@ describe("AgentProgram webAccess flag and hot-spare sessionKey isolation", () =>
         () => {},
       );
       await run.stop();
+      await run.done;
       assert.equal(fake.lastRequest?.webAccess, false);
       assert.equal(fake.recordedRequests.length, 1);
     } finally {

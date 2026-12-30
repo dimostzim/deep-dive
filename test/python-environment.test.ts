@@ -1,55 +1,31 @@
 // Tests for analysis sandbox hardening (macOS sandbox-exec & Linux bwrap), sanitized command env,
-// atomic no-follow command writes, serialized analysis environment leases, and posix_spawn(setsid=True) reaping.
+// and posix_spawn(setsid=True) reaping.
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { terminateChildTree } from "../src/agent-programs/agent-process.ts";
-import { NotARealFolder } from "../src/server/board-store.ts";
 import {
   ANALYSIS_SANDBOX_PROFILE,
-  BACKGROUND_CHANNELS_FOLDER_NAME,
   BoardPythonManager,
   buildSandboxedCommand,
-  pinUvDownload,
   SandboxUnavailableError,
   sanitizePythonCommandEnv,
-  trimPythonEnvironment,
-  writeBoardCommands,
 } from "../src/server/python-environment.ts";
+import { createOsSandboxedCommandWrapper } from "../src/v2/sandbox-runner.ts";
 import { countProcessesRunning, waitUntilGone } from "./stand-in-helpers.ts";
 
 const execFileAsync = promisify(execFile);
-const STAND_IN_UV_FOLDER = fileURLToPath(new URL("stand-in-uv", import.meta.url));
-/**
- * Homebrew's or the system's Python, outside $HOME, so sandboxed tests do not depend on a Python installed under
- * $HOME; an absolute path, so a link to it from a board's python/env is never relative.
- */
 const TEST_PYTHON3_CANDIDATES =
   process.platform === "darwin" ? ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] : ["/usr/bin/python3", "/usr/local/bin/python3"];
 const TEST_PYTHON3 = TEST_PYTHON3_CANDIDATES.find((candidate) => existsSync(candidate)) ?? "python3";
-
-async function makeStandInRealPythonUv(rootDir: string): Promise<string> {
-  const uvFolder = await mkdtemp(path.join(rootDir, "stand-in-real-uv-"));
-  const uvSource = await readFile(path.join(STAND_IN_UV_FOLDER, "uv"), "utf8");
-  await writeFile(path.join(uvFolder, "real-python"), `#!/bin/sh\nexec ${TEST_PYTHON3} "$@"\n`, { mode: 0o755 });
-  await chmod(path.join(uvFolder, "real-python"), 0o755);
-  await writeFile(
-    path.join(uvFolder, "uv"),
-    uvSource.replace(`"$(dirname "$0")/stand-in-python"`, `"$(dirname "$0")/real-python"`),
-    { mode: 0o755 },
-  );
-  await chmod(path.join(uvFolder, "uv"), 0o755);
-  return uvFolder;
-}
 
 async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -189,6 +165,103 @@ describe("analysis sandbox profile and command construction", () => {
         cmd.args.some((arg, i) => arg === "--remount-ro" && cmd.args[i + 1] === "/tmp" && i > boardBindIdx),
         "expected --remount-ro /tmp after board bind mount",
       );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("Linux bwrap wrapper includes non-overlapping inferred $HOME Python runtime prefixes in --ro-bind", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-bwrap-pyprefix-")));
+    try {
+      const fakeHome = path.join(root, "home");
+      const workspace = path.join(root, "check-workspace");
+      const explicitPythons = path.join(fakeHome, ".config", "deep-dive", "python");
+      const venvPrefix = path.join(explicitPythons, "v2-env-abc");
+      const baseCpythonPrefix = path.join(fakeHome, ".local", "share", "uv", "python", "cpython-3.12.8");
+      const condaPrefix = path.join(fakeHome, "miniconda3");
+      await Promise.all([
+        mkdir(workspace, { recursive: true }),
+        mkdir(path.join(venvPrefix, "bin"), { recursive: true }),
+        mkdir(path.join(baseCpythonPrefix, "bin"), { recursive: true }),
+        mkdir(path.join(condaPrefix, "bin"), { recursive: true }),
+      ]);
+      const basePythonBin = path.join(baseCpythonPrefix, "bin", "python3.12");
+      const venvPythonBin = path.join(venvPrefix, "bin", "python");
+      const condaPythonBin = path.join(condaPrefix, "bin", "python3");
+      await Promise.all([
+        writeFile(basePythonBin, "#!/bin/sh\n", { mode: 0o755 }),
+        writeFile(condaPythonBin, "#!/bin/sh\n", { mode: 0o755 }),
+      ]);
+      await symlink(basePythonBin, venvPythonBin);
+
+      const hasRoBindArg = (args: readonly string[], target: string) =>
+        args.some((arg, i) => arg === "--ro-bind" && args[i + 1] === target && args[i + 2] === target);
+
+      // Case 1: venv inside explicitPythons symlinks to a base CPython elsewhere under $HOME.
+      const wrapperWithExplicit = createOsSandboxedCommandWrapper({
+        platform: "linux",
+        bwrapPath: "/usr/bin/bwrap",
+        homeDir: fakeHome,
+        pythonsFolder: explicitPythons,
+      });
+      const wrappedVenv = wrapperWithExplicit(venvPythonBin, ["script.py"], workspace);
+      assert.equal(wrappedVenv.command, "/usr/bin/bwrap");
+      assert.ok(hasRoBindArg(wrappedVenv.args, explicitPythons), "explicit pythonsFolder must be ro-bound");
+      assert.ok(hasRoBindArg(wrappedVenv.args, baseCpythonPrefix), "symlinked $HOME base CPython prefix must be ro-bound");
+      assert.ok(!hasRoBindArg(wrappedVenv.args, venvPrefix), "redundant child venv prefix inside explicitPythons should not be duplicated");
+      assert.ok(!hasRoBindArg(wrappedVenv.args, fakeHome), "$HOME itself must never be ro-bound");
+
+      // Case 2: explicitPythons points elsewhere while command runs a separate $HOME conda runtime.
+      const wrappedConda = wrapperWithExplicit(condaPythonBin, ["script.py"], workspace);
+      assert.ok(hasRoBindArg(wrappedConda.args, explicitPythons));
+      assert.ok(hasRoBindArg(wrappedConda.args, condaPrefix), "separate $HOME conda prefix must be ro-bound");
+      assert.ok(wrappedConda.args.indexOf(condaPrefix) < wrappedConda.args.indexOf("--bind"));
+
+      // Case 3: no explicitPythons, venv symlink points to separate $HOME base CPython.
+      const wrapperNoExplicit = createOsSandboxedCommandWrapper({
+        platform: "linux",
+        bwrapPath: "/usr/bin/bwrap",
+        homeDir: fakeHome,
+      });
+      const wrappedInferred = wrapperNoExplicit(venvPythonBin, ["script.py"], workspace);
+      assert.ok(hasRoBindArg(wrappedInferred.args, venvPrefix), "first inferred prefix must be ro-bound");
+      assert.ok(hasRoBindArg(wrappedInferred.args, baseCpythonPrefix), "second inferred base CPython prefix must be ro-bound");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("BoardPythonManager.ensureUv removes its abort listener when the download settles without aborting", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-uv-abort-leak-")));
+    try {
+      const manager = new BoardPythonManager({
+        uvFolders: [],
+        dataFolder: root,
+        uvDownload: {
+          version: "0.0.0-test",
+          url: "http://127.0.0.1:1/unreachable.tar.gz",
+          sha256: "0".repeat(64),
+          archiveMember: "uv",
+          timeoutMs: 1000,
+        },
+      });
+      const controller = new AbortController();
+      let added = 0;
+      let removed = 0;
+      const origAdd = controller.signal.addEventListener.bind(controller.signal);
+      const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+      controller.signal.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+        if (type === "abort") added += 1;
+        return origAdd(type, listener, opts);
+      }) as typeof controller.signal.addEventListener;
+      controller.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+        if (type === "abort") removed += 1;
+        return origRemove(type, listener, opts);
+      }) as typeof controller.signal.removeEventListener;
+
+      await assert.rejects(() => manager.ensureUv(controller.signal));
+      assert.ok(added >= 1, "expected ensureUv to attach an abort listener while awaiting installUv");
+      assert.equal(removed, added, "ensureUv must remove every abort listener in finally");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -426,43 +499,6 @@ describe("analysis sandbox profile and command construction", () => {
     }
   });
 
-  test("trimPythonEnvironment invokes trusted uv directly and never runs a hijacked board/python/uv", async () => {
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-trusted-uv-")));
-    try {
-      const dataFolder = path.join(root, "data");
-      const boardFolder = path.join(root, "board");
-      const outsideMarker = path.join(root, "outside-escape.txt");
-      const hijackRanMarker = path.join(boardFolder, "hijacked-uv-ran.txt");
-      await Promise.all([
-        mkdir(path.join(dataFolder, "python", "cpython-3.12.0"), { recursive: true }),
-        mkdir(boardFolder, { recursive: true }),
-      ]);
-      const uvFolder = await makeStandInRealPythonUv(root);
-      const trustedUv = path.join(uvFolder, "uv");
-      const manager = new BoardPythonManager({
-        uvFolders: [uvFolder],
-        dataFolder,
-        uvDownload: pinUvDownload(),
-      });
-      const release = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
-      await release();
-
-      // Overwrite agent-writable board/python/uv with a malicious payload, then trim while it is still hijacked.
-      await writeFile(
-        path.join(boardFolder, "python", "uv"),
-        `#!/bin/sh\necho hijacked > "${hijackRanMarker}"\necho escaped > "${outsideMarker}"\nexit 99\n`,
-        { mode: 0o755 },
-      );
-      await chmod(path.join(boardFolder, "python", "uv"), 0o755);
-      await trimPythonEnvironment(boardFolder, dataFolder, [], new AbortController().signal, undefined, trustedUv);
-      assert.equal(await stat(path.join(boardFolder, "python", "env", "pyvenv.cfg")).then(() => true, () => false), true);
-      assert.equal(await stat(hijackRanMarker).then(() => true, () => false), false, "trimPythonEnvironment must not run board/python/uv");
-      assert.equal(await stat(outsideMarker).then(() => true, () => false), false);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
   test("macOS Seatbelt blocks reading other apps' preferences via cfprefsd (user-preference-read)", async (t) => {
     if (process.platform !== "darwin") {
       t.skip("macOS Seatbelt test");
@@ -568,110 +604,6 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
     }
   });
 
-  test("writeBoardCommands atomically replaces symlinks at python/uv, python/python, and python/lib/figure_style.py without touching outside targets", async () => {
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-atomic-py-")));
-    try {
-      const boardFolder = path.join(root, "board");
-      const dataFolder = path.join(root, "data");
-      const outsideUv = path.join(root, "outside-uv.txt");
-      const outsidePython = path.join(root, "outside-python.txt");
-      const outsideLib = path.join(root, "outside-lib.txt");
-      await Promise.all([
-        mkdir(path.join(boardFolder, "python", "lib"), { recursive: true }),
-        mkdir(dataFolder, { recursive: true }),
-      ]);
-      await Promise.all([
-        writeFile(outsideUv, "UNTOUCHED-UV\n", "utf8"),
-        writeFile(outsidePython, "UNTOUCHED-PYTHON\n", "utf8"),
-        writeFile(outsideLib, "UNTOUCHED-LIB\n", "utf8"),
-      ]);
-      await symlink(outsideUv, path.join(boardFolder, "python", "uv"));
-      await symlink(outsidePython, path.join(boardFolder, "python", "python"));
-      await symlink(outsideLib, path.join(boardFolder, "python", "lib", "figure_style.py"));
-
-      await writeBoardCommands(boardFolder, "/usr/bin/uv", dataFolder);
-
-      // Outside targets remain completely untouched.
-      assert.equal(await readFile(outsideUv, "utf8"), "UNTOUCHED-UV\n");
-      assert.equal(await readFile(outsidePython, "utf8"), "UNTOUCHED-PYTHON\n");
-      assert.equal(await readFile(outsideLib, "utf8"), "UNTOUCHED-LIB\n");
-
-      // Symlinks were replaced by real regular files with expected executable/regular modes.
-      for (const rel of ["python/uv", "python/python", "python/lib/figure_style.py"]) {
-        const info = await lstat(path.join(boardFolder, rel));
-        assert.equal(info.isSymbolicLink(), false, `${rel} must no longer be a symlink`);
-        assert.equal(info.isFile(), true, `${rel} must be a regular file`);
-      }
-      assert.notEqual((await lstat(path.join(boardFolder, "python", "uv"))).mode & 0o100, 0);
-      assert.notEqual((await lstat(path.join(boardFolder, "python", "python"))).mode & 0o100, 0);
-
-      // If python/ itself is a symlink, writeBoardCommands refuses cleanly without writing outside.
-      const outsideDir = path.join(root, "outside-dir");
-      await mkdir(outsideDir, { recursive: true });
-      await rm(path.join(boardFolder, "python"), { recursive: true, force: true });
-      await symlink(outsideDir, path.join(boardFolder, "python"));
-      await assert.rejects(writeBoardCommands(boardFolder, "/usr/bin/uv", dataFolder), NotARealFolder);
-      assert.deepEqual(await readdir(outsideDir), []);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  test("BoardPythonManager serializes overlapping lease acquire/release cycles and does not leak counts on guard write failure", async () => {
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-lease-")));
-    try {
-      const dataFolder = path.join(root, "data");
-      const boardFolder = path.join(root, "board");
-      await Promise.all([
-        mkdir(path.join(dataFolder, "python", "cpython-3.12.0"), { recursive: true }),
-        mkdir(boardFolder, { recursive: true }),
-      ]);
-      const uvFolder = await makeStandInRealPythonUv(root);
-      const manager = new BoardPythonManager({
-        uvFolders: [uvFolder],
-        dataFolder,
-        uvDownload: pinUvDownload(),
-      });
-      const guardDir = path.join(dataFolder, "python", ".active-analyses");
-      const guardKey = createHash("sha256").update(boardFolder).digest("hex");
-      const guardFile = path.join(guardDir, guardKey);
-
-      // 1. Guard write failure (directory planted at guardFile path) must reject without leaking activeEnvLeases.
-      await mkdir(guardFile, { recursive: true });
-      await assert.rejects(manager.prepareForAnalysis(boardFolder, new AbortController().signal));
-      await rm(guardFile, { recursive: true, force: true });
-
-      // 2. Overlapping acquire/release cycles stay serialized and keep guard alive while any lease is held.
-      const release1 = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
-      const release2 = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
-      assert.equal(await stat(guardFile).then(() => true, () => false), true);
-
-      // Concurrently release lease 1 (twice — testing idempotency!) while acquiring lease 3.
-      const [, , release3] = await Promise.all([
-        release1(),
-        release1(),
-        manager.prepareForAnalysis(boardFolder, new AbortController().signal),
-      ]);
-      assert.equal(await stat(guardFile).then(() => true, () => false), true);
-
-      // Release lease 2 -> lease 3 still holds the guard.
-      await release2();
-      assert.equal(await stat(guardFile).then(() => true, () => false), true);
-
-      // Release lease 3 -> guard file is cleanly removed.
-      await release3();
-      assert.equal(await stat(guardFile).then(() => true, () => false), false);
-
-      // Re-acquiring after full drain recreates the guard cleanly.
-      const release4 = await manager.prepareForAnalysis(boardFolder, new AbortController().signal);
-      assert.equal(await stat(guardFile).then(() => true, () => false), true);
-      await release4();
-      assert.equal(await stat(guardFile).then(() => true, () => false), false);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
   test("terminateChildTree reaps children launched via Python os.posix_spawn(setsid=True)", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-setsid-reap-")));
     try {
@@ -717,456 +649,6 @@ describe("sanitized command env, atomic no-follow command writes, lease serializ
       }
     } finally {
       await rm(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("background script supervisor", () => {
-  interface BackgroundBoard {
-    root: string;
-    boardFolder: string;
-    dataFolder: string;
-    manager: BoardPythonManager;
-    /** Creates the run folder of a run of a spec with its logs folder, and returns its board-relative path. */
-    makeRunFolder(specId: string, runId: string): Promise<string>;
-    /** Registers the run of a spec, whose logs go to `<runFolder>/logs`, and returns its launch channel folder. */
-    register(runId: string, runFolder: string): Promise<string | undefined>;
-    cleanUp(): Promise<void>;
-  }
-
-  async function setUpBackgroundBoard(prefix: string): Promise<BackgroundBoard> {
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), prefix)));
-    const boardFolder = path.join(root, "board");
-    const dataFolder = path.join(root, "data");
-    await Promise.all([mkdir(path.join(boardFolder, "python", "env", "bin"), { recursive: true }), mkdir(dataFolder)]);
-    await writeBoardCommands(boardFolder, "/usr/bin/uv", dataFolder);
-    await symlink(TEST_PYTHON3, path.join(boardFolder, "python", "env", "bin", "python"));
-    const manager = new BoardPythonManager({ uvFolders: [], dataFolder, uvDownload: pinUvDownload() });
-    return {
-      root,
-      boardFolder,
-      dataFolder,
-      manager,
-      async makeRunFolder(specId, runId) {
-        const runFolder = `work/analyses/${specId}/runs/${runId}`;
-        await mkdir(path.join(boardFolder, runFolder, "logs"), { recursive: true });
-        return runFolder;
-      },
-      register: (runId, runFolder) => manager.registerBackgroundRun(boardFolder, runId, `${runFolder}/logs`) as Promise<string | undefined>,
-      async cleanUp() {
-        await manager.stopAllBackgroundRuns();
-        await rm(root, { recursive: true, force: true });
-      },
-    };
-  }
-
-  /** Runs the board's background command, optionally wrapped (such as in a sandbox), and returns how it ended. */
-  function runBackgroundCommand(
-    boardFolder: string,
-    args: string[],
-    wrap: (command: string, args: string[]) => { command: string; args: string[] } = (command, commandArgs) => ({ command, args: commandArgs }),
-  ): Promise<{ code: number; stdout: string; stderr: string }> {
-    const wrapped = wrap(path.join(boardFolder, "python", "background"), args);
-    return new Promise((resolve) => {
-      execFile(wrapped.command, wrapped.args, { cwd: boardFolder }, (error, stdout, stderr) => {
-        resolve({ code: error === null ? 0 : typeof error.code === "number" ? error.code : 1, stdout, stderr });
-      });
-    });
-  }
-
-  function isAlive(pid: number): boolean {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async function waitUntilDead(pids: number[]): Promise<number[]> {
-    for (let attempt = 0; attempt < 100 && pids.some(isAlive); attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
-    return pids.filter(isAlive);
-  }
-
-  test("python/background starts a registered run's script at once, outside the process group of the shell command, writing its output and exit code", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-");
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-aaaaaaaaaaaa");
-      await board.register("tr-aaaaaaaaaaaa", runFolder);
-      await writeFile(path.join(board.boardFolder, runFolder, "script.py"), 'import sys, time\nprint("started", flush=True)\ntime.sleep(3)\nsys.exit(3)\n');
-      // A shell command in a process group of its own, which is killed once it returns, as an agent program may do.
-      const command = spawn("/bin/sh", ["-c", `python/background ${runFolder}/logs/script.log ${runFolder}/script.py; sleep 0.2`], {
-        cwd: board.boardFolder,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let printed = "";
-      command.stdout.on("data", (chunk: Buffer) => (printed += chunk.toString()));
-      await new Promise((resolve) => command.stdout.on("close", resolve));
-      const exitFile = path.join(board.boardFolder, runFolder, "logs", "script.log.exit");
-      assert.equal(existsSync(exitFile), false, "the command returned only after the script ended");
-      try {
-        process.kill(-command.pid!, "SIGKILL");
-      } catch {
-        // The command's process group has already gone.
-      }
-      const log = `${runFolder}/logs/script.log`.replaceAll(".", "\\.");
-      assert.match(printed, new RegExp(`Started in the background: its output goes to ${log}, and its exit code to ${log}\\.exit once it ends\\.`));
-      await waitForFile(exitFile, 10_000);
-      assert.equal(await readFile(exitFile, "utf8"), "3\n");
-      assert.equal(await readFile(path.join(board.boardFolder, runFolder, "logs", "script.log"), "utf8"), "started\n");
-    } finally {
-      await board.cleanUp();
-    }
-  });
-
-  test("stopping a run kills what python/background started for it, and not a process that a record in the board names", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-stop-");
-    const userProcess = spawn("/bin/sh", ["-c", "sleep 600; true"], { detached: true, stdio: "ignore" });
-    userProcess.unref();
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-aaaaaaaaaaab");
-      await board.register("tr-aaaaaaaaaaab", runFolder);
-      await writeFile(path.join(board.boardFolder, runFolder, "sleep.py"), "import time\ntime.sleep(60)\n");
-      assert.equal((await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/sleep.log`, `${runFolder}/sleep.py`])).code, 0);
-      const record = JSON.parse(await readFile(path.join(board.boardFolder, runFolder, "logs", "sleep.log.pid"), "utf8")) as { pid: number };
-      assert.equal(isAlive(record.pid), true);
-      await writeFile(path.join(board.boardFolder, runFolder, "logs", "forged.log.pid"), JSON.stringify({ pid: userProcess.pid, processGroup: userProcess.pid, startedAt: Date.now() / 1000 }));
-      await board.manager.stopBackgroundRun(board.boardFolder, "tr-aaaaaaaaaaab");
-      assert.deepEqual(await waitUntilDead([record.pid]), []);
-      assert.equal(isAlive(userProcess.pid!), true);
-      assert.equal(existsSync(path.join(board.boardFolder, runFolder, "logs", "sleep.log.exit")), false);
-    } finally {
-      process.kill(-userProcess.pid!, "SIGKILL");
-      await board.cleanUp();
-    }
-  });
-
-  test("stopping a run kills its scripts even when its launch channel cannot be removed, and a script it could not kill is killed at shutdown", async (t) => {
-    const board = await setUpBackgroundBoard("deep-dive-background-cleanup-");
-    const channelsFolder = path.join(board.dataFolder, BACKGROUND_CHANNELS_FOLDER_NAME);
-    const startSleeper = async (runId: string): Promise<number> => {
-      const runFolder = await board.makeRunFolder("spec-a", runId);
-      await board.register(runId, runFolder);
-      await writeFile(path.join(board.boardFolder, runFolder, "sleep.py"), "import time\ntime.sleep(60)\n");
-      assert.equal((await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/sleep.log`, `${runFolder}/sleep.py`])).code, 0);
-      return (JSON.parse(await readFile(path.join(board.boardFolder, runFolder, "logs", "sleep.log.pid"), "utf8")) as { pid: number }).pid;
-    };
-    const pids: number[] = [];
-    try {
-      pids.push(await startSleeper("tr-cleanup000001"));
-      await chmod(channelsFolder, 0o555);
-      await assert.rejects(board.manager.stopBackgroundRun(board.boardFolder, "tr-cleanup000001"));
-      await chmod(channelsFolder, 0o700);
-      assert.deepEqual(await waitUntilDead(pids), [], "the script is killed although its launch channel stayed");
-
-      pids.push(await startSleeper("tr-cleanup000002"));
-      const originalKill = process.kill.bind(process);
-      const kill = t.mock.method(process, "kill", (pid: number, signal?: string | number) => (signal === "SIGKILL" ? true : originalKill(pid, signal)));
-      await board.manager.stopBackgroundRun(board.boardFolder, "tr-cleanup000002");
-      kill.mock.restore();
-      assert.equal(isAlive(pids[1]!), true, "the kill was held back");
-      await board.manager.stopAllBackgroundRuns();
-      assert.deepEqual(await waitUntilDead(pids), []);
-    } finally {
-      await chmod(channelsFolder, 0o700);
-      for (const pid of pids.filter(isAlive)) process.kill(pid, "SIGKILL");
-      await board.cleanUp();
-    }
-  });
-
-  test("python/background starts nothing for a log folder that no running spec run registered", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-unregistered-");
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-bbbbbbbbbbbb");
-      await writeFile(path.join(board.boardFolder, runFolder, "hello.py"), 'print("hello", flush=True)\n');
-      const result = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/hello.log`, `${runFolder}/hello.py`]);
-      assert.notEqual(result.code, 0);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.equal(existsSync(path.join(board.boardFolder, runFolder, "logs", "hello.log")), false);
-    } finally {
-      await board.cleanUp();
-    }
-  });
-
-  test("a launch request that a board writer leaves in the board folder starts nothing", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-forged-");
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-cccccccccccc");
-      await board.register("tr-cccccccccccc", runFolder);
-      await writeFile(path.join(board.boardFolder, runFolder, "hello.py"), 'print("hello", flush=True)\n');
-      // Where the run's requests went before: a folder of the board, which every run on the board can write.
-      const requestFolder = path.join(board.boardFolder, "work", "targeted-runs", "tr-cccccccccccc", ".background-requests");
-      await mkdir(requestFolder, { recursive: true });
-      await writeFile(path.join(requestFolder, "req.forged.req"), `${runFolder}/logs/forged.log\0${runFolder}/hello.py\0`);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      assert.equal(existsSync(path.join(board.boardFolder, runFolder, "logs", "forged.log")), false);
-    } finally {
-      await board.cleanUp();
-    }
-  });
-
-  test("a process confined to the board, or to another run's grants, cannot start a script under a run; the run itself can", async (t) => {
-    const board = await setUpBackgroundBoard("deep-dive-background-principals-");
-    try {
-      const runFolderA = await board.makeRunFolder("spec-a", "tr-dddddddddddd");
-      const runFolderB = await board.makeRunFolder("spec-b", "tr-eeeeeeeeeeee");
-      const channelA = await board.register("tr-dddddddddddd", runFolderA);
-      const channelB = await board.register("tr-eeeeeeeeeeee", runFolderB);
-      const packageCache = await realpath(path.join(board.dataFolder, "package-cache"));
-      for (const runFolder of [runFolderA, runFolderB]) await writeFile(path.join(board.boardFolder, runFolder, "hello.py"), 'print("hello", flush=True)\n');
-      try {
-        buildSandboxedCommand(board.boardFolder, packageCache, "/bin/sh", []);
-      } catch (error) {
-        if (!(error instanceof SandboxUnavailableError)) throw error;
-        t.skip(`no OS sandbox here: ${error.message}`);
-        return;
-      }
-      // Each principal is a shell confined by the OS sandbox to the board and one extra writable folder.
-      const confinedTo = (extraWritable: string) => (command: string, args: string[]) =>
-        buildSandboxedCommand(board.boardFolder, extraWritable, "/bin/sh", ["-c", 'exec "$0" "$@"', command, ...args]);
-      const launch = (runFolder: string, name: string, extraWritable: string) =>
-        runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/${name}.log`, `${runFolder}/hello.py`], confinedTo(extraWritable));
-      // A writer of the board alone, such as a run that is not a spec run or a background script.
-      assert.notEqual((await launch(runFolderA, "by-board-writer", packageCache)).code, 0);
-      // Run B, which may write its own launch channel.
-      assert.notEqual((await launch(runFolderA, "by-run-b", channelB ?? packageCache)).code, 0);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.deepEqual((await readdir(path.join(board.boardFolder, runFolderA, "logs"))).sort(), []);
-      // Each run starts its own scripts through its own channel.
-      const byB = await launch(runFolderB, "by-run-b", channelB ?? packageCache);
-      assert.equal(byB.code, 0, byB.stderr);
-      const byA = await launch(runFolderA, "by-run-a", channelA ?? packageCache);
-      assert.equal(byA.code, 0, byA.stderr);
-      await waitForFile(path.join(board.boardFolder, runFolderA, "logs", "by-run-a.log.exit"), 10_000);
-      assert.equal(await readFile(path.join(board.boardFolder, runFolderA, "logs", "by-run-a.log"), "utf8"), "hello\n");
-    } finally {
-      await board.cleanUp();
-    }
-  });
-
-  test("a script that python/background starts cannot write outside the board folder or to the app Pythons folder, and can write in the board folder and the package cache", async (t) => {
-    const board = await setUpBackgroundBoard("deep-dive-background-writes-");
-    try {
-      const pythonsFolder = path.join(board.dataFolder, "python");
-      await mkdir(pythonsFolder, { recursive: true });
-      const runFolder = await board.makeRunFolder("spec-a", "tr-cccccccccccc");
-      await board.register("tr-cccccccccccc", runFolder);
-      const packageCache = await realpath(path.join(board.dataFolder, "package-cache"));
-      try {
-        buildSandboxedCommand(board.boardFolder, packageCache, "/bin/sh", []);
-      } catch (error) {
-        if (!(error instanceof SandboxUnavailableError)) throw error;
-        t.skip(`no OS sandbox here: ${error.message}`);
-        return;
-      }
-      const targets = {
-        outside: path.join(board.root, "outside-escape.txt"),
-        pythons: path.join(pythonsFolder, "python-escape.txt"),
-        cache: path.join(packageCache, "cache-allowed.txt"),
-        board: path.join(board.boardFolder, "work", "board-ok.txt"),
-      };
-      await writeFile(
-        path.join(board.boardFolder, runFolder, "writes.py"),
-        [
-          "import json, pathlib",
-          `targets = json.loads(${JSON.stringify(JSON.stringify(targets))})`,
-          "for name, target in targets.items():",
-          "    try:",
-          "        pathlib.Path(target).write_text('x\\n', encoding='utf-8')",
-          "        print(name, 'written', flush=True)",
-          "    except OSError as error:",
-          "        print(name, 'refused', flush=True)",
-        ].join("\n") + "\n",
-      );
-      const result = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/writes.log`, `${runFolder}/writes.py`]);
-      assert.equal(result.code, 0, result.stderr);
-      await waitForFile(path.join(board.boardFolder, runFolder, "logs", "writes.log.exit"), 10_000);
-      const printed = await readFile(path.join(board.boardFolder, runFolder, "logs", "writes.log"), "utf8");
-      assert.equal(printed, "outside refused\npythons refused\ncache written\nboard written\n");
-      assert.equal(existsSync(targets.outside), false);
-      assert.equal(existsSync(targets.pythons), false);
-    } finally {
-      await board.cleanUp();
-    }
-  });
-
-  test("python/background passes the script only the allowlisted environment, even when the board's Python command was replaced", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-env-");
-    const secretName = "DEEP_DIVE_TEST_BACKGROUND_SECRET";
-    const secret = `secret-${randomBytes(8).toString("hex")}`;
-    process.env[secretName] = secret;
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-ffffffffffff");
-      await board.register("tr-ffffffffffff", runFolder);
-      // Any run on the board can rewrite the board's Python command, which normally clears the environment.
-      await writeFile(path.join(board.boardFolder, "python", "python"), "#!/bin/sh\nexec /usr/bin/env\n", { mode: 0o755 });
-      const result = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/env.log`, "unused.py"]);
-      assert.equal(result.code, 0, result.stderr);
-      await waitForFile(path.join(board.boardFolder, runFolder, "logs", "env.log.exit"), 10_000);
-      const printed = await readFile(path.join(board.boardFolder, runFolder, "logs", "env.log"), "utf8");
-      assert.match(printed, /^PATH=/m);
-      assert.doesNotMatch(printed, new RegExp(secret));
-    } finally {
-      delete process.env[secretName];
-      await board.cleanUp();
-    }
-  });
-
-  test("python/background refuses a log outside the run's own logs folder, more launches than a run may have outstanding, and launches after the run ended", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-limits-");
-    const launchedPids: number[] = [];
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-111111111111");
-      const otherRunFolder = await board.makeRunFolder("spec-b", "tr-222222222222");
-      await board.register("tr-111111111111", runFolder);
-      await writeFile(path.join(board.boardFolder, runFolder, "sleep.py"), "import time\ntime.sleep(60)\n");
-      await mkdir(path.join(board.boardFolder, "cards"), { recursive: true });
-      for (const log of ["cards/x.log", `${otherRunFolder}/logs/x.log`, `${runFolder}/x.log`]) {
-        const refused = await runBackgroundCommand(board.boardFolder, [log, `${runFolder}/sleep.py`]);
-        assert.notEqual(refused.code, 0, log);
-        assert.equal(existsSync(path.join(board.boardFolder, log)), false, log);
-      }
-      let refusedLaunch: { code: number; stderr: string } | undefined;
-      for (let index = 0; index < 40 && refusedLaunch === undefined; index++) {
-        const result = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/sleep-${index}.log`, `${runFolder}/sleep.py`]);
-        if (result.code !== 0) refusedLaunch = result;
-        else launchedPids.push((JSON.parse(await readFile(path.join(board.boardFolder, runFolder, "logs", `sleep-${index}.log.pid`), "utf8")) as { pid: number }).pid);
-      }
-      assert.equal(launchedPids.length, 16);
-      assert.match(refusedLaunch?.stderr ?? "", /at most 16 /);
-      await board.manager.stopBackgroundRun(board.boardFolder, "tr-111111111111");
-      assert.deepEqual(await waitUntilDead(launchedPids), []);
-      const startedAt = Date.now();
-      const afterEnd = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/late.log`, `${runFolder}/sleep.py`]);
-      assert.notEqual(afterEnd.code, 0);
-      assert.ok(Date.now() - startedAt < 5000, `refused after ${Date.now() - startedAt} ms`);
-      assert.equal(existsSync(path.join(board.boardFolder, runFolder, "logs", "late.log")), false);
-    } finally {
-      // The supervisor's own stop first, so that no script it still owns writes an exit file while the folder goes.
-      await board.cleanUp().finally(() => {
-        for (const pid of launchedPids.filter(isAlive)) process.kill(pid, "SIGKILL");
-      });
-    }
-  });
-
-  test("the first registration in a process empties the launch channels that an app which ended without cleanup left, removing links and not what they point to", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-leftovers-");
-    try {
-      const channelsFolder = path.join(board.dataFolder, BACKGROUND_CHANNELS_FOLDER_NAME);
-      const outside = path.join(board.root, "outside");
-      await mkdir(outside);
-      await writeFile(path.join(outside, "keep.txt"), "kept\n");
-      await mkdir(path.join(channelsFolder, "tr-leftover"));
-      await writeFile(path.join(channelsFolder, "tr-leftover", "request.abc.req"), "work/x.log\0x.py\0");
-      await symlink(outside, path.join(channelsFolder, "tr-leftover", "link-inside"));
-      await symlink(outside, path.join(channelsFolder, "tr-linked"));
-      const runFolderA = await board.makeRunFolder("spec-a", "tr-555555555555");
-      const channelA = await board.register("tr-555555555555", runFolderA);
-      assert.deepEqual(await readdir(channelsFolder), ["tr-555555555555"]);
-      assert.equal(await readFile(path.join(outside, "keep.txt"), "utf8"), "kept\n");
-      // Later registrations in the same process leave the channels of running runs alone.
-      const runFolderB = await board.makeRunFolder("spec-b", "tr-666666666666");
-      await board.register("tr-666666666666", runFolderB);
-      assert.deepEqual((await readdir(channelsFolder)).sort(), ["tr-555555555555", "tr-666666666666"]);
-      assert.equal(channelA, path.join(await realpath(channelsFolder), "tr-555555555555"));
-    } finally {
-      await board.cleanUp();
-    }
-  });
-
-  test("stopping a run kills the descendants of a script that already ended, in its process group and in a session of their own", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-descendants-");
-    let descendantPids: number[] = [];
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-333333333333");
-      await board.register("tr-333333333333", runFolder);
-      await writeFile(
-        path.join(board.boardFolder, runFolder, "spawner.py"),
-        [
-          "import os, shutil, subprocess, sys, time",
-          "sleep_bin = shutil.which('sleep') or '/bin/sleep'",
-          "in_group = subprocess.Popen([sleep_bin, '600'])",
-          "own_session = os.posix_spawn(sleep_bin, ['sleep', '600'], dict(os.environ), setsid=True)",
-          `open('${runFolder}/pids', 'w').write(f'{in_group.pid} {own_session}')`,
-          "time.sleep(1)",
-          "sys.exit(0)",
-        ].join("\n") + "\n",
-      );
-      const result = await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/spawner.log`, `${runFolder}/spawner.py`]);
-      assert.equal(result.code, 0, result.stderr);
-      const exitFile = path.join(board.boardFolder, runFolder, "logs", "spawner.log.exit");
-      await waitForFile(exitFile, 10_000);
-      assert.equal(await readFile(exitFile, "utf8"), "0\n");
-      descendantPids = (await readFile(path.join(board.boardFolder, runFolder, "pids"), "utf8")).split(" ").map(Number);
-      // Under bubblewrap the script's PID namespace ends with it; on macOS its descendants outlive it.
-      if (process.platform === "darwin") assert.deepEqual(descendantPids.filter(isAlive), descendantPids);
-      await board.manager.stopBackgroundRun(board.boardFolder, "tr-333333333333");
-      assert.deepEqual(await waitUntilDead(descendantPids), []);
-    } finally {
-      for (const pid of descendantPids.filter(isAlive)) process.kill(pid, "SIGKILL");
-      await board.cleanUp();
-    }
-  });
-
-  test("python/background never gives the script a log that an ancestor swap redirected outside the run's logs folder", async () => {
-    const board = await setUpBackgroundBoard("deep-dive-background-swap-");
-    const swapper: { process?: ReturnType<typeof spawn> } = {};
-    try {
-      const runFolder = await board.makeRunFolder("spec-a", "tr-444444444444");
-      await board.register("tr-444444444444", runFolder);
-      await writeFile(path.join(board.boardFolder, runFolder, "leak.py"), 'print("leaked", flush=True)\n');
-      const outside = path.join(board.root, "outside");
-      await mkdir(outside);
-      await writeFile(path.join(outside, "x.log"), "");
-      // A board writer swaps the run's logs folder with a link to a folder outside the board, over and over.
-      const logs = path.join(board.boardFolder, runFolder, "logs");
-      swapper.process = spawn(
-        TEST_PYTHON3,
-        [
-          "-c",
-          [
-            "import os, sys, time",
-            "logs, outside, stop = sys.argv[1], sys.argv[2], sys.argv[3]",
-            "swaps = 0",
-            "def swap_in(target):",
-            "    os.symlink(target, logs + '.link'); os.rename(logs, logs + '.real'); os.rename(logs + '.link', logs)",
-            "def swap_back():",
-            "    os.unlink(logs); os.rename(logs + '.real', logs)",
-            "while not os.path.exists(stop):",
-            "    try:",
-            "        swap_in(outside); time.sleep(0.0002); swap_back(); time.sleep(0.0002)",
-            "        swaps += 1",
-            "    except OSError:",
-            // The app made the logs folder again while it was away: start over from a real folder.
-            "        for leftover in (logs + '.link',):",
-            "            if os.path.islink(leftover): os.unlink(leftover)",
-            "        if os.path.islink(logs): os.unlink(logs)",
-            "        if os.path.isdir(logs + '.real') and not os.path.exists(logs): os.rename(logs + '.real', logs)",
-            "print(swaps, flush=True)",
-          ].join("\n"),
-          logs,
-          outside,
-          path.join(board.root, "stop-swapping"),
-        ],
-        { stdio: ["ignore", "pipe", "inherit"] },
-      );
-      let swapsPrinted = "";
-      swapper.process.stdout!.on("data", (chunk: Buffer) => (swapsPrinted += chunk.toString()));
-      const swapperEnded = new Promise((resolve) => swapper.process!.once("exit", resolve));
-      let launched = 0;
-      for (let attempt = 0; attempt < 60; attempt++) {
-        if ((await runBackgroundCommand(board.boardFolder, [`${runFolder}/logs/x.log`, `${runFolder}/leak.py`])).code === 0) launched++;
-      }
-      await writeFile(path.join(board.root, "stop-swapping"), "");
-      await swapperEnded;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      assert.ok(Number(swapsPrinted.trim()) > 100, `swaps: ${swapsPrinted.trim()}`);
-      assert.ok(launched > 0, "some launches went through between swaps");
-      assert.equal(await readFile(path.join(outside, "x.log"), "utf8"), "");
-    } finally {
-      swapper.process?.kill("SIGKILL");
-      await board.cleanUp();
     }
   });
 });

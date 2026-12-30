@@ -16,10 +16,11 @@ import {
   type PublicTableDownloadOptions,
   type PublicTableDownloadResult,
 } from "../server/paper-download.ts";
-import { parseHttpUrl } from "../shared/card-record.ts";
+import { parseHttpUrl } from "../shared/url.ts";
 import type { V2SourceInfo } from "./api-types.ts";
 import { isSourceBlocked, normalizeDoi, normalizeSourceUrl, type ProjectSearchState } from "./search-log.ts";
-import { assertSafeRelativePath, detectTabularDelimiter, extractCsvDataUnit, resolveSafeProjectPath } from "./store.ts";
+import { assertSafeRelativePath, extractCsvDataUnit, resolveSafeProjectPath } from "./store.ts";
+import { sniffTabularDelimiter } from "./tabular-format.ts";
 import type { FetchedSourceRecord, RecommendedSourceRecord } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -115,7 +116,7 @@ export interface DownloadAndStageOptions {
   existingUrls: ReadonlySet<string>;
   searchState: ProjectSearchState;
   remainingSessionBytes: number;
-  /** Optional shared mutable session budget debited immediately upon download before validation. */
+  /** Optional shared mutable session budget: transport bytes debit immediately, while paper/table counts increment only after payload validation succeeds. */
   sessionBudget?: FetchSessionBudget;
   pdfToolsFolder?: string;
   signal?: AbortSignal;
@@ -455,7 +456,6 @@ export async function downloadAndStageFetchedSource(
         : fileSizeBytes;
     if (options.sessionBudget !== undefined) {
       options.sessionBudget.remainingBytes = Math.max(0, options.sessionBudget.remainingBytes - bytesDownloaded);
-      options.sessionBudget.downloadedPapers += 1;
     }
     if (downloaded.sourceKind !== "pdf") {
       return {
@@ -570,6 +570,10 @@ export async function downloadAndStageFetchedSource(
       ...(options.model !== undefined ? { model: options.model } : {}),
     };
 
+    if (options.sessionBudget !== undefined) {
+      options.sessionBudget.downloadedPapers += 1;
+    }
+
     return {
       ok: true,
       stagedPath: staged.fullPath,
@@ -617,7 +621,6 @@ export async function downloadAndStageFetchedSource(
       : fileSizeBytes;
   if (options.sessionBudget !== undefined) {
     options.sessionBudget.remainingBytes = Math.max(0, options.sessionBudget.remainingBytes - bytesDownloaded);
-    options.sessionBudget.downloadedTables += 1;
   }
   if (fileSizeBytes === 0 || fileSizeBytes > maxBytes) {
     return {
@@ -662,7 +665,9 @@ export async function downloadAndStageFetchedSource(
   const staged = await writeUniqueExclusiveFile(options.stagingDir, safeName, downloaded.bytes);
 
   try {
-    const delimiter = downloaded.format === "tsv" ? "\t" : detectTabularDelimiter(staged.fullPath);
+    const sampleText = downloaded.bytes.subarray(0, 64 * 1024).toString("utf8");
+    const delimiter =
+      downloaded.format === "tsv" ? "\t" : sniffTabularDelimiter(sampleText, staged.fullPath);
     const dataUnit = await extractCsvDataUnit(staged.fullPath, { delimiter });
     if (Object.keys(dataUnit.rowFingerprintCounts).length < 1) {
       await unlink(staged.fullPath).catch(() => {});
@@ -702,6 +707,10 @@ export async function downloadAndStageFetchedSource(
     ...(options.agentProgram !== undefined ? { agentProgram: options.agentProgram } : {}),
     ...(options.model !== undefined ? { model: options.model } : {}),
   };
+
+  if (options.sessionBudget !== undefined) {
+    options.sessionBudget.downloadedTables += 1;
+  }
 
   return {
     ok: true,

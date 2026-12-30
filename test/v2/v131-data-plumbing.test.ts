@@ -21,7 +21,9 @@ import {
   parseCsvRecords,
   profileCsvBuffer,
   profileCsvFile,
+  profileCsvFileStreaming,
   profileCsvText,
+  readCsvHeaderStreaming,
   validateCheckDesignAgainstCsv,
 } from "../../src/v2/csv-profile.ts";
 import { evaluateCheckFreshness } from "../../src/v2/evaluator.ts";
@@ -215,6 +217,7 @@ describe("v1.3.1 T2: TSV support across csv-profile, check-runner, break-it, and
             value_column: "value",
             group_a: "treated",
             group_b: "vehicle",
+            claim_assertion: "effect",
             n_permutations: 100,
             seed: 7,
           }),
@@ -257,6 +260,175 @@ describe("v1.3.1 T2: TSV support across csv-profile, check-runner, break-it, and
         assert.equal(res.exitCode, 0, `${item.kind} failed on TSV: ${res.stderr}`);
         const payload = JSON.parse(await readFile(path.join(outDir, "result.json"), "utf8")) as { verdict: string };
         assert.equal(payload.verdict, "supports", `${item.kind} expected supports on clean TSV`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("v1.4 T2: semicolon CSV with unnamed leading index, duplicate headers, and NA sentinels works end-to-end across profiler, planner, and all 6 Break-It scripts", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "deep-dive-t2-semi-na-"));
+    try {
+      const semiRel = "euro_assay.csv";
+      const semiFull = path.join(dir, "sources", semiRel);
+      await mkdir(path.dirname(semiFull), { recursive: true });
+
+      // Semicolon-delimited .csv with leading unnamed index col, duplicate `value` header (`value` + `value__2`),
+      // and missing-value sentinels (NA, N/A, NaN, null, None, .) in the numeric outcome column!
+      const rows = [
+        ["", "sample_id", "site", "condition", "age_days", "value", "value"].join(";"),
+        ...["S1", "S2", "S3"].flatMap((site, sIdx) => [
+          [`${sIdx * 6 + 0}`, `${site}-T1`, site, "treated", String(10 + sIdx * 5), String(20.1 + sIdx), String(100 + sIdx * 10 + 0)].join(";"),
+          [`${sIdx * 6 + 1}`, `${site}-T2`, site, "treated", String(12 + sIdx * 5), String(20.5 + sIdx), String(100 + sIdx * 10 + 1)].join(";"),
+          [`${sIdx * 6 + 2}`, `${site}-V1`, site, "vehicle", String(25 + sIdx * 5), String(10.0 + sIdx), String(100 + sIdx * 10 + 2)].join(";"),
+          [`${sIdx * 6 + 3}`, `${site}-V2`, site, "vehicle", String(28 + sIdx * 5), String(10.2 + sIdx), String(100 + sIdx * 10 + 3)].join(";"),
+          [`${sIdx * 6 + 4}`, `${site}-C1`, site, "sham", String(30 + sIdx * 5), String(10.1 + sIdx), String(100 + sIdx * 10 + 4)].join(";"),
+          [`${sIdx * 6 + 5}`, `${site}-C2`, site, "sham", String(32 + sIdx * 5), String(10.3 + sIdx), String(100 + sIdx * 10 + 5)].join(";"),
+        ]),
+        ["18", "S1-NA1", "S1", "treated", "14", "NA", "200"].join(";"),
+        ["19", "S2-NA2", "S2", "vehicle", "N/A", "NaN", "201"].join(";"),
+        ["20", "S3-NA3", "S3", "sham", "null", "None", "."].join(";"),
+        "",
+      ].join("\n");
+      await writeFile(semiFull, rows, "utf8");
+
+      const expectedHeaders = ["__unnamed_0", "sample_id", "site", "condition", "age_days", "value", "value__2"];
+      const streamedHeaders = await readCsvHeaderStreaming(semiFull, semiRel);
+      assert.deepEqual(streamedHeaders, expectedHeaders);
+
+      const profile = await profileCsvFile(semiFull, semiRel);
+      assert.equal(profile.delimiter, ";");
+      assert.equal(profile.rowCount, 21);
+      assert.deepEqual(profile.columns.map((c) => c.name), expectedHeaders);
+      const valCol = profile.columns.find((c) => c.name === "value")!;
+      assert.equal(valCol.numericFraction, 1, "NA/NaN/None sentinels must not degrade numericFraction");
+      assert.equal(valCol.nonEmptyCount, 18);
+      const val2Col = profile.columns.find((c) => c.name === "value__2")!;
+      assert.equal(val2Col.numericFraction, 1);
+      assert.equal(val2Col.nonEmptyCount, 20);
+
+      const streamedProfile = await profileCsvFileStreaming(semiFull, semiRel);
+      assert.equal(streamedProfile.delimiter, ";");
+      assert.deepEqual(streamedProfile.columns.map((c) => c.name), expectedHeaders);
+      assert.equal(streamedProfile.columns.find((c) => c.name === "value")?.numericFraction, 1);
+
+      const twoGroupDesign = {
+        input_csv: semiRel,
+        value_column: "value",
+        comparison: {
+          kind: "two-group" as const,
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+          control_label: "sham",
+        },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      };
+      validateCheckDesignAgainstCsv(twoGroupDesign, profile);
+
+      const plannedTwoGroup = planDeterministicBreakIts(twoGroupDesign, profile);
+      assert.ok(plannedTwoGroup.every((p) => p.params.delimiter === ";"));
+
+      const thresholdDesign = {
+        input_csv: semiRel,
+        value_column: "value",
+        comparison: {
+          kind: "threshold" as const,
+          threshold_column: "age_days",
+          cutoff: 22,
+        },
+      };
+      validateCheckDesignAgainstCsv(thresholdDesign, profile);
+
+      // Run all 6 Break-It scripts on the semicolon + unnamed + duplicate-header + NA CSV!
+      const runs = [
+        {
+          kind: "leave-one-group-out" as const,
+          params: buildLeaveOneGroupOutParams({
+            input_csv: `sources/${semiRel}`,
+            delimiter: ";",
+            group_column: "site",
+            condition_column: "condition",
+            value_column: "value",
+            group_a: "treated",
+            group_b: "vehicle",
+          }),
+        },
+        {
+          kind: "cutoff-sweep" as const,
+          params: buildCutoffSweepParams({
+            input_csv: `sources/${semiRel}`,
+            delimiter: ";",
+            threshold_column: "age_days",
+            value_column: "value",
+            cutoffs: [15, 22, 26],
+            baseline_cutoff: 22,
+          }),
+        },
+        {
+          kind: "duplicate-rows" as const,
+          params: buildDuplicateRowsParams({
+            input_csv: `sources/${semiRel}`,
+            delimiter: ";",
+            id_column: "sample_id",
+            value_columns: ["value__2"],
+          }),
+        },
+        {
+          kind: "label-permutation" as const,
+          params: buildLabelPermutationParams({
+            input_csv: `sources/${semiRel}`,
+            delimiter: ";",
+            condition_column: "condition",
+            value_column: "value",
+            group_a: "treated",
+            group_b: "vehicle",
+            claim_assertion: "effect",
+            n_permutations: 100,
+            seed: 7,
+          }),
+        },
+        {
+          kind: "negative-control" as const,
+          params: buildNegativeControlParams({
+            input_csv: `sources/${semiRel}`,
+            delimiter: ";",
+            condition_column: "condition",
+            value_column: "value",
+            baseline_label: "vehicle",
+            active_label: "treated",
+            control_label: "sham",
+          }),
+        },
+        {
+          kind: "subgroup-reversal" as const,
+          params: buildSubgroupReversalParams({
+            input_csv: `sources/${semiRel}`,
+            delimiter: ";",
+            condition_column: "condition",
+            value_column: "value",
+            stratum_column: "site",
+            group_a: "treated",
+            group_b: "vehicle",
+            reversal_verdict: "fragile",
+          }),
+        },
+      ];
+
+      for (const item of runs) {
+        const work = path.join(dir, `semi-${item.kind}`);
+        await mkdir(work, { recursive: true });
+        const scriptPath = path.join(work, "script.py");
+        const paramsPath = path.join(work, "params.json");
+        const outDir = path.join(work, "out");
+        await writeFile(scriptPath, createBreakItScript(item.kind), "utf8");
+        await writeFile(paramsPath, JSON.stringify(item.params, null, 2), "utf8");
+
+        const res = await runPythonScript(scriptPath, ["--params", paramsPath, "--out", outDir], dir);
+        assert.equal(res.exitCode, 0, `${item.kind} failed on semicolon/NA CSV: ${res.stderr}`);
+        const payload = JSON.parse(await readFile(path.join(outDir, "result.json"), "utf8")) as { verdict: string };
+        assert.equal(payload.verdict, "supports", `${item.kind} expected supports on semicolon/NA CSV`);
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -1021,7 +1193,9 @@ out.mkdir(parents=True, exist_ok=True)
       );
 
       // 3. Astra m3: data check declaring a fetched publisher PDF fails export clearly!
-      await writeFile(path.join(projectDir, "claims.json"), projRaw, "utf8");
+      const claimsForPdfData = JSON.parse(projRaw) as { claims: Claim[] };
+      claimsForPdfData.claims[0]!.evidence.push({ checkId: "chk-pdf-data", role: "context" });
+      await writeFile(path.join(projectDir, "claims.json"), JSON.stringify(claimsForPdfData, null, 2), "utf8");
       const pdfDataCheck: Check = {
         ...activeCheck,
         id: "chk-pdf-data",

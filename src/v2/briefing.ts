@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { classifyLiveClaimBucket } from "./claim-buckets.ts";
 import {
   classifyRetiredKind,
   formatStopReasonPlain,
@@ -418,35 +419,47 @@ export function formatCompactRunSummary(
   let reportedCount = 0;
   let fragileCount = 0;
   let ruledOutCount = 0;
+  let papersDisagreeCount = 0;
+  let needsRerunCount = 0;
+  let needsConfirmationCount = 0;
   let inconclusiveCount = 0;
   let needsDataCount = 0;
   let untestedCount = 0;
 
   for (const claim of liveClaims) {
-    const isHyp = isHypothesisClaim(claim, project.checks, evaluated.checkFreshness);
-    if (claim.primaryStatus === "contradicted") {
-      ruledOutCount += 1;
-    } else if (
-      claim.primaryStatus === "fragile" ||
-      (!isHyp && claim.primaryStatus === "untested" && claim.predicates.F)
-    ) {
-      fragileCount += 1;
-    } else if (claim.primaryStatus === "replicated" || claim.primaryStatus === "observed") {
-      if (getEffectiveMeasuredDataK(claim, project) === 0 && hasValidSupportingPassage(claim, evaluated)) {
-        reportedCount += 1;
-      } else {
+    const bucket = classifyLiveClaimBucket(claim, project, evaluated.checkFreshness);
+    switch (bucket) {
+      case "replicated":
+      case "supported":
         heldCount += 1;
-      }
-    } else if (!isHyp && claim.primaryStatus === "untested") {
-      if (hasValidSupportingPassage(claim, evaluated)) {
+        break;
+      case "reported":
         reportedCount += 1;
-      } else {
+        break;
+      case "fragile":
+        fragileCount += 1;
+        break;
+      case "rejected":
+        ruledOutCount += 1;
+        break;
+      case "papersDisagree":
+        papersDisagreeCount += 1;
+        break;
+      case "needsRerun":
+        needsRerunCount += 1;
+        break;
+      case "needsConfirmation":
+        needsConfirmationCount += 1;
+        break;
+      case "inconclusive":
         inconclusiveCount += 1;
-      }
-    } else if (getEffectiveNeedsData(claim, project.checks) !== undefined) {
-      needsDataCount += 1;
-    } else if (claim.primaryStatus === "untested") {
-      untestedCount += 1;
+        break;
+      case "needsData":
+        needsDataCount += 1;
+        break;
+      case "untested":
+        untestedCount += 1;
+        break;
     }
   }
 
@@ -482,8 +495,13 @@ export function formatCompactRunSummary(
     if (heldCount > 0) parts.push(`${heldCount} supported`);
     if (reportedCount > 0) parts.push(`${reportedCount} reported`);
     if (fragileCount > 0) parts.push(`${fragileCount} fragile`);
+    if (papersDisagreeCount > 0) parts.push(`${papersDisagreeCount} papers disagree`);
     if (inconclusiveCount > 0) parts.push(`${inconclusiveCount} inconclusive`);
     if (ruledOutCount > 0) parts.push(`${ruledOutCount} rejected`);
+    if (needsRerunCount > 0) parts.push(`${needsRerunCount} ${needsRerunCount === 1 ? "needs" : "need"} rerun`);
+    if (needsConfirmationCount > 0) {
+      parts.push(`${needsConfirmationCount} ${needsConfirmationCount === 1 ? "needs" : "need"} confirmation`);
+    }
     if (needsDataCount > 0) parts.push(`${needsDataCount} ${needsDataCount === 1 ? "needs" : "need"} data`);
     if (parts.length === 0 && untestedCount > 0) parts.push(`${untestedCount} untested`);
     if (parts.length > 0) {
@@ -541,8 +559,13 @@ export function formatCompactRunSummary(
   if (heldCount > 0) stateParts.push(`${heldCount} ${heldCount === 1 ? "finding" : "findings"} supported`);
   if (reportedCount > 0) stateParts.push(`${reportedCount} reported`);
   if (fragileCount > 0) stateParts.push(`${fragileCount} fragile`);
+  if (papersDisagreeCount > 0) stateParts.push(`${papersDisagreeCount} papers disagree`);
   if (inconclusiveCount > 0) stateParts.push(`${inconclusiveCount} inconclusive`);
   if (ruledOutCount > 0) stateParts.push(`${ruledOutCount} rejected`);
+  if (needsRerunCount > 0) stateParts.push(`${needsRerunCount} ${needsRerunCount === 1 ? "needs" : "need"} rerun`);
+  if (needsConfirmationCount > 0) {
+    stateParts.push(`${needsConfirmationCount} ${needsConfirmationCount === 1 ? "needs" : "need"} confirmation`);
+  }
   if (needsDataCount > 0) {
     stateParts.push(`${needsDataCount} ${needsDataCount === 1 ? "hypothesis needs" : "hypotheses need"} data`);
   }
@@ -630,7 +653,12 @@ export function buildPersistedBriefing(
           ? `Fragile under robustness checks: ${clipText(cleanScientificProse(firstBreakIt, project, staleCheckIds), 120)}`
           : "Fragile under robustness checks";
       } else if (claim.primaryStatus === "stale") {
-        detail = "Needs a fresh rerun because inputs or settings changed";
+        detail =
+          classifyLiveClaimBucket(claim, project, after.checkFreshness) === "needsConfirmation"
+            ? "Claim wording changed after evidence ran; confirm wording matches current evidence"
+            : "Needs a fresh rerun because inputs or settings changed";
+      } else if (claim.hasPapersDisagree === true) {
+        detail = "Linked papers report conflicting results";
       } else if (needsData !== undefined) {
         detail = `Needs additional data: ${clipText(needsData, 140)}`;
       } else if (hasSupportingPassageEvidence(claim, project.checks, after.checkFreshness)) {

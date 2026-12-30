@@ -14,6 +14,46 @@ export type CheckKind = "data" | "passage";
 
 export type CheckOrigin = "local" | "fetched";
 
+export type EvidenceSourceKind = "measured" | "simulation" | "published-values";
+
+export type InputFileKind = "tabular" | "binary-data" | "pdf" | "notes" | "other";
+
+export type CheckDesignEstimand = "mean-difference" | "adjusted" | "equivalence" | "non-parametric";
+
+export type CheckDesignClaimAssertion = "effect" | "no-difference" | "equivalence";
+
+export type CheckDesignLowOperator = "lt" | "le";
+
+export type QuestionAnswerStaleReason = "dismissed" | "source-removed" | "synthesis-failed" | "edited";
+
+/** Scientist-confirmed sampling provenance for one exact source file version (SHA-256). */
+export interface SourceSamplingRecord {
+  /** Source filename relative to sources/. */
+  sourceFile: string;
+  /** Exact SHA-256 hash of the confirmed source file version. */
+  sourceHash: string;
+  /** Plain-language description of the sampled population or cohort. */
+  sampledPopulation: string;
+  /** Identifier namespace shared across comparable files (e.g. "participant_id", "ukb_eid", "plate"). */
+  sampleIdSystem: string;
+  /** Confirmed column name containing participant/sample IDs in this file version (for tabular data). */
+  sampleIdColumn?: string;
+  /** Cohort identifier for this dataset. */
+  cohortId: string;
+  confirmedBy: "scientist";
+  confirmedAt: string;
+}
+
+export interface CheckSupersedesMeta {
+  claimId: string;
+  /** Optional list of all claim IDs on which this check supersedes the older attempt (for shared failed checks). */
+  claimIds?: string[];
+  /** Optional per-claim role map when a shared failed check had different roles across claims (e.g. primary vs replication). */
+  claimRoles?: Record<string, CheckRole>;
+  role: CheckRole;
+  kind?: string;
+}
+
 export type ClaimRelevanceRole = "direct" | "limitation" | "alternative" | "background";
 
 export type ClaimRetiredKind = "contradicted" | "dismissed" | "source-removed";
@@ -85,10 +125,17 @@ export interface DataUnit {
   unitKind?: DataUnitKind;
   /** Column name from which unitIds were extracted (for tabular data checks). */
   unitColumn?: string;
+  /** Per-input-file column name from which unitIds were extracted (source filename -> column name). */
+  unitColumnByInput?: Record<string, string>;
   /** Study or laboratory namespace required to interpret local unitIds across files. */
   studyId?: string;
   /** Unique experimental unit identifiers observed by this check. */
   unitIds: string[];
+  /**
+   * Optional SHA-256 hashes of normalized unitIds used in minimized ancestry checks inside
+   * export bundles so unbundled source files never leak raw participant/sample IDs.
+   */
+  unitIdHashes?: string[];
   /** SHA-256 hashes of declared input files directly read by this check. */
   inputHashes: string[];
   /** SHA-256 hashes of upstream datasets from which this check's input or paper was derived. */
@@ -102,6 +149,10 @@ export interface DataUnit {
   rowFingerprintCounts: Record<string, number>;
   /** True when unique row fingerprints exceeded the cap so omitted rows could overlap another check. */
   rowFingerprintsTruncated?: boolean;
+  /** True when the external row-fingerprints.json file was missing or unreadable on disk (cannot assume 0 shared rows). */
+  rowFingerprintsMissing?: boolean;
+  /** True when one or more rows had a blank/missing value in the confirmed sample ID column (prevents claiming disjointness). */
+  hasMissingUnitIds?: boolean;
 }
 
 export type DataRelationKind = "identical" | "overlapping" | "disjoint" | "unknown";
@@ -147,6 +198,8 @@ export type CheckDesignComparison =
       kind: "threshold";
       threshold_column: string;
       cutoff: number;
+      /** Parameter key in params.json controlling the threshold cutoff (defaults to "cutoff"). */
+      cutoff_param?: string;
     };
 
 export interface CheckDesign {
@@ -156,6 +209,11 @@ export interface CheckDesign {
   unit_column?: string;
   /** Up to 3 grouping columns (e.g. site, batch, plate) used for leave-one-group-out and subgroup checks. */
   group_columns?: string[];
+  estimand?: CheckDesignEstimand;
+  claimAssertion?: CheckDesignClaimAssertion;
+  visit_column?: string;
+  block_column?: string;
+  low_operator?: CheckDesignLowOperator;
 }
 
 export interface CheckResultPayload {
@@ -192,6 +250,8 @@ export interface CheckRunRecord {
   paramsHash: string;
   /** Map of source filename (relative to sources/) -> SHA-256 hash verified at execution time. */
   inputHashes: Record<string, string>;
+  /** Verified content-based file kind for each declared input at execution time. */
+  inputFileKinds?: Record<string, InputFileKind>;
   resultHash: string;
   /** Optional hash of the locked Python environment used to execute this check. */
   envLockHash?: string;
@@ -217,6 +277,10 @@ export interface PassageEvidence {
   page: number;
   figureOrTable?: string;
   quote: string;
+  /** Matched surrounding sentence or excerpt context from the cited page (shown alongside partial excerpts). */
+  surroundingContext?: string;
+  /** Reason why a quotation was marked inconclusive (e.g. ambiguous qualification or conflicting PDF extraction). */
+  inconclusiveReason?: string;
   cropPath?: string;
 }
 
@@ -234,6 +298,20 @@ export interface Check {
   declaredInputs: string[];
   /** Whether this check operates on user-supplied local files or web-fetched sources. */
   origin?: CheckOrigin;
+  /** Distinguishes measured empirical data from simulations or published-value calculations. */
+  evidenceSourceKind?: EvidenceSourceKind;
+  /** Primary/target check ID that this stress-test or follow-up check audits. */
+  targetCheckId?: string;
+  /** Run fingerprint (scriptHash + paramsHash + resultHash) of targetCheckId when this check ran. */
+  targetCheckRunHash?: string;
+  /** Engine-set kind for Deep Dive's built-in deterministic stress-test templates (never set by custom scripts). */
+  builtInBreakItKind?: string;
+  /** Older failed/stale check ID replaced by this check (recorded on the new check so Undo stays lossless). */
+  supersedesCheckId?: string;
+  /** Scope metadata verifying which claim/role/kind slot `supersedesCheckId` replaces. */
+  supersedesMeta?: CheckSupersedesMeta;
+  /** Source files declared by this check that were explicitly removed by the scientist. */
+  sourceRemovedFiles?: string[];
   /** Relative path to script.py (data checks only), e.g. "checks/<id>/script.py". */
   scriptPath?: string;
   /** Relative path to params.json (data checks only), e.g. "checks/<id>/params.json". */
@@ -307,6 +385,10 @@ export interface Claim {
   retiredKind?: ClaimRetiredKind;
   /** When "unreviewed", claim was auto-accepted in Full-Auto mode and awaits scientist confirmation. */
   reviewState?: "unreviewed";
+  /** ISO timestamp recorded whenever substantive claim wording changed after linked evidence ran. */
+  textEditedAfterEvidenceAt?: string;
+  /** Hash of exact claim text + linked check run hashes confirmed by the scientist to match current evidence. */
+  wordingConfirmedBasis?: string;
   authoredBy: AuthorStamp;
   createdAt: string;
   updatedAt: string;
@@ -402,6 +484,8 @@ export interface ProjectQuestion {
   answerSummary?: string;
   /** Hash of linked live Claim IDs + statuses when answerSummary was last written. */
   answerBasis?: string;
+  /** Explicit reason why answerSummary is out of date (takes precedence even on missing/legacy answerBasis). */
+  answerStaleReason?: QuestionAnswerStaleReason;
   /** Previous wording saved on wording replacement, enabling 1-click revert (cleared on manual edit). */
   previousQuestion?: string;
   createdAt: string;
@@ -439,6 +523,14 @@ export interface DraftProject {
   answerSummary?: string;
   /** Provenance records for web-fetched papers and tables stored under sources/fetched/. */
   fetchedSources?: FetchedSourceRecord[];
+  /** Scientist-confirmed sampling provenance records keyed by relative source path. */
+  sourceSamplingRecords?: Record<string, SourceSamplingRecord>;
+  /**
+   * Provenance-only snapshots of retired/historical ancestor checks referenced by refinedFromCheckIds,
+   * kept separate from active runnable checks during export so anti-HARKing disjointness survives
+   * without re-running or resurrecting retired checks.
+   */
+  ancestryChecks?: Record<string, Check>;
   createdAt: string;
   updatedAt: string;
 }
@@ -488,9 +580,23 @@ export interface EvaluatedClaim {
   supportingCheckIds: string[];
   /** Maximum cardinality of pairwise-disjoint supporting measured data checks (excluding paper passages). */
   measuredDataK?: number;
+  /** Whether support comes from eligible measured data or only reported paper passages. */
+  supportMode?: "measured" | "reported";
   contradictingCheckIds: string[];
   /** True when valid linked passage checks include both supporting and contradicting excerpts. */
   hasPassageDisagreement?: boolean;
+  /** True when distinct papers disagree and no overriding eligible measured data check settles the claim. */
+  hasPapersDisagree?: boolean;
+  /** True when substantive claim wording changed after evidence ran without matching scientist confirmation. */
+  needsWordingConfirmation?: boolean;
+  /** Canonical wording-confirmation basis hash computed from this claim's active non-superseded evidence set. */
+  wordingConfirmBasis?: string;
+  /** True when claim is Rejected by checks that ran against earlier claim wording. */
+  rejectedOnEarlierWording?: boolean;
+  /** IDs of linked failed/stale checks superseded by newer valid checks for this claim. */
+  supersededCheckIds?: string[];
+  /** Explanation when multiple supporting data checks did not earn Replicated (e.g. unconfirmed sampling). */
+  replicationBlockedReason?: string;
   /** IDs of valid linked passage checks whose effective verdict supports this claim (including context passages). */
   supportingPassageCheckIds?: string[];
   /** IDs of valid linked passage checks whose effective verdict contradicts this claim (including context passages). */

@@ -1,7 +1,7 @@
 // Project snapshots and atomic one-click undo for Deep Dive v2 runs.
 
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { BRIEFING_FILE } from "./briefing.ts";
 import { renderDraftMarkdown } from "./draft-renderer.ts";
@@ -27,6 +27,27 @@ const FETCHED_SUBDIR = "fetched";
 const FETCHED_PREFIX = `${FETCHED_SUBDIR}/`;
 const SNAPSHOTS_REL_DIR = "work/v2-snapshots";
 const MAX_RETAINED_CONSUMED_SNAPSHOTS = 5;
+const SNAPSHOT_IO_CONCURRENCY = 8;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex++;
+        results[idx] = await fn(items[idx]!);
+      }
+    }),
+  );
+  return results;
+}
 
 export class SnapshotStaleError extends Error {
   constructor(message: string) {
@@ -80,6 +101,14 @@ export interface FinalizeSnapshotOptions {
 export interface CreatedFullAutoSnapshot {
   snapshotId: string;
   snapshotPath: string;
+}
+
+export interface UndoFullAutoSnapshotOptions {
+  /** Optional hooks used by tests to simulate mid-Undo failures cleanly. */
+  onBeforeStageCheckRemoval?: (checkId: string) => void | Promise<void>;
+  onBeforeStageFetchedRemoval?: (relPath: string) => void | Promise<void>;
+  onBeforeRestoreBriefing?: () => void | Promise<void>;
+  onBeforeConsumeSnapshot?: () => void | Promise<void>;
 }
 
 export interface UndoFullAutoSnapshotResult {
@@ -465,38 +494,47 @@ async function doesDiskMatchFinalizedSnapshot(
   }
   try {
     const existingCheckSet = new Set(record.existingCheckIds);
-    for (const checkId of record.sessionCreatedCheckIds ?? []) {
-      if (existingCheckSet.has(checkId)) continue;
-      const dirPath = await resolveSafeCheckDirForDeletion(projectDir, checkId);
-      const expectedHash =
-        record.sessionCreatedCheckHashes !== undefined && Object.hasOwn(record.sessionCreatedCheckHashes, checkId)
-          ? record.sessionCreatedCheckHashes[checkId]
-          : undefined;
-      if (dirPath === null) {
-        if (expectedHash !== undefined) return false;
-        continue;
-      }
-      if (expectedHash === undefined) return false;
-      const currentHash = await hashCheckDirForUndo(dirPath, checkId);
-      if (currentHash !== expectedHash) return false;
-    }
-
+    const checksToVerify = (record.sessionCreatedCheckIds ?? []).filter((id) => !existingCheckSet.has(id));
     const existingFetchedSet = new Set(record.existingFetchedFiles ?? []);
-    for (const relPath of record.sessionFetchedFiles ?? []) {
-      if (existingFetchedSet.has(relPath)) continue;
-      const fullPath = await resolveSafeFetchedFileForDeletion(projectDir, relPath);
-      const expectedHash =
-        record.sessionFetchedFileHashes !== undefined && Object.hasOwn(record.sessionFetchedFileHashes, relPath)
-          ? record.sessionFetchedFileHashes[relPath]
-          : undefined;
-      if (fullPath === null) {
-        if (expectedHash !== undefined) return false;
-        continue;
-      }
-      if (expectedHash === undefined) return false;
-      if ((await sha256File(fullPath)) !== expectedHash) return false;
-    }
-    return true;
+    const fetchedToVerify = (record.sessionFetchedFiles ?? []).filter((rel) => !existingFetchedSet.has(rel));
+
+    let matched = true;
+    const tasks: Array<() => Promise<boolean>> = [
+      ...checksToVerify.map((checkId) => async () => {
+        if (!matched) return false;
+        const dirPath = await resolveSafeCheckDirForDeletion(projectDir, checkId);
+        const expectedHash =
+          record.sessionCreatedCheckHashes !== undefined && Object.hasOwn(record.sessionCreatedCheckHashes, checkId)
+            ? record.sessionCreatedCheckHashes[checkId]
+            : undefined;
+        if (dirPath === null) {
+          return expectedHash === undefined;
+        }
+        if (expectedHash === undefined) return false;
+        const currentHash = await hashCheckDirForUndo(dirPath, checkId);
+        return currentHash === expectedHash;
+      }),
+      ...fetchedToVerify.map((relPath) => async () => {
+        if (!matched) return false;
+        const fullPath = await resolveSafeFetchedFileForDeletion(projectDir, relPath);
+        const expectedHash =
+          record.sessionFetchedFileHashes !== undefined && Object.hasOwn(record.sessionFetchedFileHashes, relPath)
+            ? record.sessionFetchedFileHashes[relPath]
+            : undefined;
+        if (fullPath === null) {
+          return expectedHash === undefined;
+        }
+        if (expectedHash === undefined) return false;
+        return (await sha256File(fullPath)) === expectedHash;
+      }),
+    ];
+
+    await mapWithConcurrency(tasks, SNAPSHOT_IO_CONCURRENCY, async (runTask) => {
+      if (!matched) return;
+      const ok = await runTask();
+      if (!ok) matched = false;
+    });
+    return matched;
   } catch {
     return false;
   }
@@ -791,26 +829,30 @@ function parseSnapshotRecord(raw: unknown, expectedId: string): FullAutoSnapshot
 }
 
 /**
- * Atomically restores `project.json` and `claims.json` byte-for-byte from a snapshot,
- * removes check directories created after the snapshot, restores or clears `briefing.json`,
- * marks the snapshot consumed, and regenerates `DRAFT.md`.
+ * Reversibly restores `project.json`, `claims.json`, and `briefing.json` from a snapshot,
+ * stages created check directories and newly fetched files into a temporary rollback folder
+ * before permanently purging them, consumes the snapshot only after all steps succeed, and
+ * regenerates only app-owned `DRAFT.md` (never creating `DRAFT.html`). If any step fails,
+ * every staged move and core JSON edit is rolled back and the snapshot remains intact.
  */
 export async function undoFullAutoSnapshot(
   projectDir: string,
   snapshotId: string,
+  options?: UndoFullAutoSnapshotOptions,
 ): Promise<UndoFullAutoSnapshotResult> {
   const safeSnapshotId = assertValidId(snapshotId, "snapshotId");
 
   return withProjectLock(projectDir, async () => {
     const snapshotRel = `${SNAPSHOTS_REL_DIR}/${safeSnapshotId}.json`;
     const snapshotPath = await resolveSafeProjectPath(projectDir, snapshotRel, "snapshotId");
+    const snapshotsDir = path.dirname(snapshotPath);
 
     let rawText: string;
     try {
       rawText = await readFile(snapshotPath, "utf8");
     } catch (err) {
       if (isErrnoWithCode(err, "ENOENT")) {
-        throw new Error(`Full Auto snapshot "${safeSnapshotId}" not found`);
+        throw new Error(`Last run snapshot "${safeSnapshotId}" not found`);
       }
       throw err;
     }
@@ -819,24 +861,24 @@ export async function undoFullAutoSnapshot(
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      throw new Error(`Full Auto snapshot "${safeSnapshotId}" contains invalid JSON`);
+      throw new Error(`Last run snapshot "${safeSnapshotId}" contains invalid JSON`);
     }
 
     const record = parseSnapshotRecord(parsed, safeSnapshotId);
     if (record.consumed === true) {
-      throw new Error(`Full Auto snapshot "${safeSnapshotId}" has already been undone`);
+      throw new Error(`Last run snapshot "${safeSnapshotId}" has already been undone`);
     }
 
     if (record.finalized !== true) {
       throw new SnapshotStaleError(
-        "Cannot undo Full Auto because that session did not finish cleanly.",
+        "Cannot undo last run because that session did not finish cleanly.",
       );
     }
 
     const coreMatches = await verifyCoreDiskMatchesFinalizedSnapshot(projectDir, record);
     if (!coreMatches) {
       throw new SnapshotStaleError(
-        "Cannot undo Full Auto because the draft has been modified since that Full Auto session ended.",
+        "Cannot undo last run because the draft has been modified since the last run ended.",
       );
     }
 
@@ -853,20 +895,20 @@ export async function undoFullAutoSnapshot(
       if (checkDirFull === null) {
         if (expectedCheckHash !== undefined) {
           throw new SnapshotStaleError(
-            `Cannot undo Full Auto because check "${checkId}" was modified or removed since that session ended.`,
+            `Cannot undo last run because check "${checkId}" was modified or removed since the last run ended.`,
           );
         }
         continue;
       }
       if (expectedCheckHash === undefined) {
         throw new SnapshotStaleError(
-          `Cannot undo Full Auto because check "${checkId}" lacks a verified pre-undo hash.`,
+          `Cannot undo last run because check "${checkId}" lacks a verified pre-undo hash.`,
         );
       }
       const currentCheckHash = await hashCheckDirForUndo(checkDirFull, checkId);
       if (currentCheckHash !== expectedCheckHash) {
         throw new SnapshotStaleError(
-          `Cannot undo Full Auto because check "${checkId}" was modified since that session ended.`,
+          `Cannot undo last run because check "${checkId}" was modified since the last run ended.`,
         );
       }
       verifiedChecksToDelete.push({ checkId, fullPath: checkDirFull });
@@ -884,20 +926,20 @@ export async function undoFullAutoSnapshot(
       if (fullPath === null) {
         if (expectedFileHash !== undefined) {
           throw new SnapshotStaleError(
-            `Cannot undo Full Auto because fetched file "${relPath}" was modified or removed since that session ended.`,
+            `Cannot undo last run because fetched file "${relPath}" was modified or removed since the last run ended.`,
           );
         }
         continue;
       }
       if (expectedFileHash === undefined) {
         throw new SnapshotStaleError(
-          `Cannot undo Full Auto because fetched file "${relPath}" lacks a verified pre-undo hash.`,
+          `Cannot undo last run because fetched file "${relPath}" lacks a verified pre-undo hash.`,
         );
       }
       const currentFileHash = await sha256File(fullPath);
       if (currentFileHash !== expectedFileHash) {
         throw new SnapshotStaleError(
-          `Cannot undo Full Auto because fetched file "${relPath}" was modified since that session ended.`,
+          `Cannot undo last run because fetched file "${relPath}" was modified since the last run ended.`,
         );
       }
       verifiedFetchedToDelete.push({ relPath, fullPath });
@@ -910,48 +952,175 @@ export async function undoFullAutoSnapshot(
       resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE),
     ]);
 
-    // Restore project.json and claims.json byte-for-byte via atomic temp+rename.
-    await writeTextAtomic(projectPath, record.projectJson);
-    await writeTextAtomic(claimsPath, record.claimsJson);
+    // Capture pre-Undo backups of core JSON files BEFORE any filesystem mutation.
+    const [prevProjectJson, prevClaimsJson, prevBriefingJson] = await Promise.all([
+      readFile(projectPath, "utf8"),
+      readFile(claimsPath, "utf8"),
+      readFile(briefingPath, "utf8").catch((err: unknown) => {
+        if (isErrnoWithCode(err, "ENOENT")) return undefined;
+        throw err;
+      }),
+    ]);
 
-    // Remove only pre-validated non-symlink check directories created during the finalized run.
-    const restoredChecksRemoved: string[] = [];
-    for (const { checkId, fullPath } of verifiedChecksToDelete) {
-      await rm(fullPath, { recursive: true, force: true });
-      restoredChecksRemoved.push(checkId);
+    const rollbackDir = path.join(
+      snapshotsDir,
+      `.undo-staging-${safeSnapshotId}-${process.pid}-${randomBytes(6).toString("hex")}`,
+    );
+    const stagedChecksDir = path.join(rollbackDir, CHECKS_DIR);
+    const stagedFetchedDir = path.join(rollbackDir, FETCHED_SUBDIR);
+    await Promise.all([
+      mkdir(stagedChecksDir, { recursive: true }),
+      mkdir(stagedFetchedDir, { recursive: true }),
+    ]);
+
+    const movedChecks: Array<{ checkId: string; originalPath: string; stagedPath: string }> = [];
+    const movedFetched: Array<{ relPath: string; originalPath: string; stagedPath: string }> = [];
+    let wroteProject = false;
+    let wroteClaims = false;
+    let wroteBriefing = false;
+    let wroteSnapshot = false;
+    let restoredProject: Awaited<ReturnType<typeof readProject>>;
+
+    try {
+      // Stage created check folders into the rollback folder before any permanent deletion.
+      for (const { checkId, fullPath } of verifiedChecksToDelete) {
+        await options?.onBeforeStageCheckRemoval?.(checkId);
+        const stagedPath = path.join(stagedChecksDir, checkId);
+        await rename(fullPath, stagedPath);
+        movedChecks.push({ checkId, originalPath: fullPath, stagedPath });
+      }
+
+      // Stage newly fetched files into the rollback folder before any permanent deletion.
+      for (let i = 0; i < verifiedFetchedToDelete.length; i += 1) {
+        const { relPath, fullPath } = verifiedFetchedToDelete[i]!;
+        await options?.onBeforeStageFetchedRemoval?.(relPath);
+        const stagedPath = path.join(stagedFetchedDir, `${i}-${path.basename(fullPath)}`);
+        await rename(fullPath, stagedPath);
+        movedFetched.push({ relPath, originalPath: fullPath, stagedPath });
+      }
+
+      // Restore project.json and claims.json byte-for-byte via atomic temp+rename.
+      await writeTextAtomic(projectPath, record.projectJson);
+      wroteProject = true;
+      await writeTextAtomic(claimsPath, record.claimsJson);
+      wroteClaims = true;
+
+      // Restore previous briefing.json if one existed before the run; otherwise remove it.
+      await options?.onBeforeRestoreBriefing?.();
+      if (record.briefingJson !== undefined) {
+        await writeTextAtomic(briefingPath, record.briefingJson);
+      } else {
+        await rm(briefingPath, { force: true });
+      }
+      wroteBriefing = true;
+
+      // Verify restored core JSONs parse cleanly before consuming the snapshot.
+      restoredProject = await readProject(projectDir);
+
+      // Consume the snapshot ONLY AFTER every restore step has succeeded.
+      await options?.onBeforeConsumeSnapshot?.();
+      const consumedRecord: FullAutoSnapshotRecord = {
+        ...record,
+        consumed: true,
+        consumedAt: new Date().toISOString(),
+      };
+      await writeTextAtomic(snapshotPath, `${JSON.stringify(consumedRecord, null, 2)}\n`);
+      wroteSnapshot = true;
+    } catch (undoErr) {
+      // Roll back every mutation in reverse order and preserve the unconsumed snapshot so a second Undo succeeds.
+      const formatErr = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+      const rollbackErrors: string[] = [];
+      if (wroteSnapshot) {
+        try {
+          await writeTextAtomic(snapshotPath, rawText);
+        } catch (err) {
+          rollbackErrors.push(`restore snapshot "${safeSnapshotId}": ${formatErr(err)}`);
+        }
+      }
+      if (wroteBriefing) {
+        try {
+          if (prevBriefingJson !== undefined) {
+            await writeTextAtomic(briefingPath, prevBriefingJson);
+          } else {
+            await rm(briefingPath, { force: true });
+          }
+        } catch (err) {
+          rollbackErrors.push(`restore ${BRIEFING_FILE}: ${formatErr(err)}`);
+        }
+      }
+      if (wroteClaims) {
+        try {
+          await writeTextAtomic(claimsPath, prevClaimsJson);
+        } catch (err) {
+          rollbackErrors.push(`restore ${CLAIMS_FILE}: ${formatErr(err)}`);
+        }
+      }
+      if (wroteProject) {
+        try {
+          await writeTextAtomic(projectPath, prevProjectJson);
+        } catch (err) {
+          rollbackErrors.push(`restore ${PROJECT_FILE}: ${formatErr(err)}`);
+        }
+      }
+      let allRestored = true;
+      for (const moved of [...movedFetched].reverse()) {
+        try {
+          await mkdir(path.dirname(moved.originalPath), { recursive: true });
+          await rename(moved.stagedPath, moved.originalPath);
+        } catch (err) {
+          allRestored = false;
+          rollbackErrors.push(`restore fetched file "${moved.relPath}": ${formatErr(err)}`);
+        }
+      }
+      for (const moved of [...movedChecks].reverse()) {
+        try {
+          await mkdir(path.dirname(moved.originalPath), { recursive: true });
+          await rename(moved.stagedPath, moved.originalPath);
+        } catch (err) {
+          allRestored = false;
+          rollbackErrors.push(`restore check "${moved.checkId}": ${formatErr(err)}`);
+        }
+      }
+      if (allRestored) {
+        try {
+          await rm(rollbackDir, { recursive: true, force: true });
+        } catch (err) {
+          rollbackErrors.push(`cleanup rollback dir "${rollbackDir}": ${formatErr(err)}`);
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        const preservedNote = allRestored ? "" : ` (rollback staging preserved at ${rollbackDir})`;
+        throw new Error(
+          `${formatErr(undoErr)}; undo rollback also failed (${rollbackErrors.join("; ")})${preservedNote}`,
+          { cause: undoErr },
+        );
+      }
+      throw undoErr;
     }
-    restoredChecksRemoved.sort();
 
-    // Unlink only pre-validated regular files inside sources/fetched/ created during this run.
-    const restoredFetchedFilesRemoved: string[] = [];
-    for (const { relPath, fullPath } of verifiedFetchedToDelete) {
-      await unlink(fullPath);
-      restoredFetchedFilesRemoved.push(relPath);
+    // Permanently purge staged removals and consume older snapshots only after the transaction committed.
+    try {
+      await rm(rollbackDir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(`[v2/snapshot] Failed to remove rollback staging directory "${rollbackDir}" after undo:`, err);
     }
-    restoredFetchedFilesRemoved.sort();
-
-    // Restore previous briefing.json if one existed before the run; otherwise remove it.
-    if (record.briefingJson !== undefined) {
-      await writeTextAtomic(briefingPath, record.briefingJson);
-    } else {
-      await rm(briefingPath, { force: true });
+    try {
+      await consumeAllOtherSnapshots(projectDir, safeSnapshotId);
+    } catch (err) {
+      console.warn("[v2/snapshot] Failed to consume older snapshots after undo:", err);
     }
 
-    // Mark this snapshot AND any older snapshots consumed so a second undo never cascades.
-    const consumedRecord: FullAutoSnapshotRecord = {
-      ...record,
-      consumed: true,
-      consumedAt: new Date().toISOString(),
-    };
-    await writeTextAtomic(snapshotPath, `${JSON.stringify(consumedRecord, null, 2)}\n`);
-    await consumeAllOtherSnapshots(projectDir, safeSnapshotId);
+    // Regenerate only app-owned DRAFT.md (never create DRAFT.html) best-effort after commit.
+    try {
+      const onDiskHashes = await readOnDiskCheckHashes(projectDir, restoredProject);
+      const evaluated = evaluateProject(restoredProject, onDiskHashes);
+      await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
+    } catch (err) {
+      console.warn("[v2/snapshot] Failed to regenerate derived DRAFT.md after undo:", err);
+    }
 
-    // Regenerate DRAFT.md from the restored project state.
-    const restoredProject = await readProject(projectDir);
-    const onDiskHashes = await readOnDiskCheckHashes(projectDir, restoredProject);
-    const evaluated = evaluateProject(restoredProject, onDiskHashes);
-    await writeTextAtomic(draftPath, renderDraftMarkdown(evaluated));
-
+    const restoredChecksRemoved = movedChecks.map((m) => m.checkId).sort();
+    const restoredFetchedFilesRemoved = movedFetched.map((m) => m.relPath).sort();
     return { restoredChecksRemoved, restoredFetchedFilesRemoved };
   });
 }
@@ -984,23 +1153,32 @@ export async function getLatestUndoableSnapshot(
     throw err;
   }
 
-  const candidates: Array<{ record: FullAutoSnapshotRecord; mtimeMs: number }> = [];
-  for (const name of entries) {
-    if (!name.endsWith(".json") || name.startsWith(".")) continue;
-    const expectedId = name.slice(0, -".json".length);
-    if (!isValidId(expectedId)) continue;
-    try {
-      const fullPath = await resolveSafeProjectPath(projectDir, `${SNAPSHOTS_REL_DIR}/${name}`, "snapshotFile");
-      const [info, rawText] = await Promise.all([stat(fullPath), readFile(fullPath, "utf8")]);
-      if (!info.isFile()) continue;
-      const parsed: unknown = JSON.parse(rawText);
-      const record = parseSnapshotRecord(parsed, expectedId);
-      if (record.consumed === true) continue;
-      candidates.push({ record, mtimeMs: info.mtimeMs });
-    } catch {
-      // Ignore unreadable or corrupted snapshot files instead of crashing project loading.
-    }
-  }
+  const validEntries = entries
+    .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+    .map((name) => ({ name, expectedId: name.slice(0, -".json".length) }))
+    .filter(({ expectedId }) => isValidId(expectedId));
+
+  const readResults = await mapWithConcurrency(
+    validEntries,
+    SNAPSHOT_IO_CONCURRENCY,
+    async ({ name, expectedId }): Promise<{ record: FullAutoSnapshotRecord; mtimeMs: number } | undefined> => {
+      try {
+        const fullPath = await resolveSafeProjectPath(projectDir, `${SNAPSHOTS_REL_DIR}/${name}`, "snapshotFile");
+        const [info, rawText] = await Promise.all([stat(fullPath), readFile(fullPath, "utf8")]);
+        if (!info.isFile()) return undefined;
+        const parsed: unknown = JSON.parse(rawText);
+        const record = parseSnapshotRecord(parsed, expectedId);
+        if (record.consumed === true) return undefined;
+        return { record, mtimeMs: info.mtimeMs };
+      } catch {
+        // Ignore unreadable or corrupted snapshot files instead of crashing project loading.
+        return undefined;
+      }
+    },
+  );
+  const candidates = readResults.filter(
+    (entry): entry is { record: FullAutoSnapshotRecord; mtimeMs: number } => entry !== undefined,
+  );
 
   if (candidates.length === 0) {
     return undefined;

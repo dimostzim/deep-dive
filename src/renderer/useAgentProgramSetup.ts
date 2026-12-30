@@ -22,6 +22,25 @@ export interface UseAgentProgramSetupOptions {
   subscribeEvents: boolean;
 }
 
+/**
+ * Drops finished/failed/cancelled setup reports while keeping any active install or sign-in untouched.
+ * Used when closing the picker popover so outside clicks or Escape never abort an active setup.
+ */
+export function pruneInactiveSetups(
+  current: Record<string, AgentProgramSetupReport>,
+): Record<string, AgentProgramSetupReport> {
+  let changed = false;
+  const next: Record<string, AgentProgramSetupReport> = {};
+  for (const [agentProgram, report] of Object.entries(current)) {
+    if (isActiveSetupPhase(report.phase)) {
+      next[agentProgram] = report;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : current;
+}
+
 export interface AgentProgramSetupController {
   reports: AgentProgramReport[] | undefined;
   listingError: string | undefined;
@@ -35,6 +54,7 @@ export interface AgentProgramSetupController {
   cancelSetup: (agentProgram: string) => Promise<void>;
   setCodeInput: (agentProgram: string, value: string) => void;
   submitCode: (agentProgram: string) => Promise<void>;
+  clearInactiveSetups: () => void;
   cancelAllAndReset: () => void;
 }
 
@@ -107,8 +127,10 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
     if (!initialSubscribeEventsRef.current) readReports();
   }, [readReports]);
 
+  const shouldSubscribeEvents = subscribeEvents || isSetupActive;
+
   useEffect(() => {
-    if (!subscribeEvents) return;
+    if (!shouldSubscribeEvents) return;
     // Open the SSE stream before triggering the fetch so a fast background refresh cannot complete before subscription.
     const events = new EventSource(AGENT_PROGRAMS_EVENTS_PATH);
     events.onmessage = (event) => {
@@ -128,7 +150,7 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
     return () => {
       events.close();
     };
-  }, [subscribeEvents, applySnapshot, readReports]);
+  }, [shouldSubscribeEvents, applySnapshot, readReports]);
 
   const isCurrentAttempt = useCallback((agentProgram: string, session: number, attempt: number, operationId?: string): boolean => {
     if (sessionRef.current !== session) return false;
@@ -174,6 +196,10 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
       return next;
     });
     setSubmittingCode((current) => ({ ...current, [agentProgram]: false }));
+  }, []);
+
+  const clearInactiveSetups = useCallback(() => {
+    setSetups((current) => pruneInactiveSetups(current));
   }, []);
 
   const cancelAllAndReset = useCallback(() => {
@@ -393,6 +419,7 @@ export function useAgentProgramSetup({ subscribeEvents }: UseAgentProgramSetupOp
     cancelSetup,
     setCodeInput,
     submitCode,
+    clearInactiveSetups,
     cancelAllAndReset,
   };
 }

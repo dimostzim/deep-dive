@@ -378,6 +378,22 @@ function pathsOverlap(a: string, b: string): boolean {
   return isSameOrInside(a, b) || isSameOrInside(b, a);
 }
 
+function insertSeatbeltInstallerReadRules(profile: string, allowRules: readonly string[]): string {
+  if (allowRules.length === 0) return profile;
+  const block = `\n${allowRules.join("\n")}`;
+  const homeDenyMarker = `(deny file-read* (subpath (param "HOME_DIR")))`;
+  const homeDenyIdx = profile.indexOf(homeDenyMarker);
+  const searchFrom = homeDenyIdx !== -1 ? homeDenyIdx + homeDenyMarker.length : 0;
+  const tail = profile.slice(searchFrom);
+  // Insert after HOME_DIR deny and before any literal socket/SSH_SOCK denies so socket denies always win.
+  const socketDenyMatch = /\n\(deny (?:network-outbound|file-read\*) \(literal /m.exec(tail);
+  if (socketDenyMatch !== null) {
+    const insertPos = searchFrom + socketDenyMatch.index;
+    return `${profile.slice(0, insertPos)}${block}${profile.slice(insertPos)}`;
+  }
+  return `${profile}${block}`;
+}
+
 function hasRoBind(args: readonly string[], target: string): boolean {
   for (let i = 0; i + 2 < args.length; i += 1) {
     if (args[i] === "--ro-bind" && args[i + 1] === target && args[i + 2] === target) {
@@ -520,12 +536,16 @@ export function buildSandboxedInstallerCommand(params: {
     const coveredRoots = [realEnvDir, realInstallerCacheFolder, realPythonsFolder];
     let idx = 0;
     const extraParams: string[] = [];
+    const extraAllowRules: string[] = [];
     for (const candidate of extraReadPrefixes) {
       if (!isInsideHome(candidate)) continue;
       if (coveredRoots.some((root) => isSameOrInside(candidate, root))) continue;
       const paramName = `V2_INST_READ_${idx++}`;
       extraParams.push("-D", `${paramName}=${candidate}`);
-      hardenedArgs[1] = `${hardenedArgs[1]}\n(allow file-read* (subpath (param "${paramName}")))`;
+      extraAllowRules.push(`(allow file-read* (subpath (param "${paramName}")))`);
+    }
+    if (extraAllowRules.length > 0) {
+      hardenedArgs[1] = insertSeatbeltInstallerReadRules(hardenedArgs[1], extraAllowRules);
     }
     if (typeof boardsFolder === "string" && boardsFolder.trim().length > 0 && existsSync(boardsFolder)) {
       const realBoardsFolder = tryRealpathSync(boardsFolder);
@@ -789,6 +809,7 @@ async function runDetachedSubprocess(options: RunSubprocessOptions): Promise<Run
       err.stderr = Buffer.concat(stderrChunks).toString("utf8");
       finishReject(err);
     }, timeoutMs);
+    timer.unref();
 
     if (signal !== undefined) {
       if (signal.aborted) {

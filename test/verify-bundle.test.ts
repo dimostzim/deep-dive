@@ -15,7 +15,8 @@ describe("verify-bundle", () => {
         pathForFile: function () { return ""; },
         chooseFiles: function () { return electron.ipcRenderer.invoke("choose-files"); },
         chooseExportFolder: function () { return electron.ipcRenderer.invoke("choose-export-folder"); },
-        openExportFolder: function (folderPath) { return electron.ipcRenderer.invoke("open-export-folder", folderPath); }
+        openExportFolder: function (folderPath) { return electron.ipcRenderer.invoke("open-export-folder", folderPath); },
+        openExternalUrl: function (url) { return electron.ipcRenderer.invoke("open-external-url", url); }
       });
     `;
     assert.doesNotThrow(() => verifyPreloadBundle(validPreload));
@@ -57,13 +58,28 @@ describe("verify-bundle", () => {
     assert.throws(() => verifyPreloadBundle(missingChooseFiles), /missing function window\.deepDive\.chooseFiles/);
   });
 
-  it("accepts main bundles requiring only electron and Node built-ins, and rejects external packages", () => {
+  it("accepts main bundles requiring only electron and Node built-ins, and rejects external packages or removed legacy v1 symbols", () => {
     assert.doesNotThrow(() => verifyMainBundle(`require("electron"); require("node:fs/promises"); require("path");`));
     assert.throws(() => verifyMainBundle(`require("electron"); require("parse5");`), /unbundled external imports: parse5/);
+    assert.throws(() => verifyMainBundle(`class BoardStore {}`), /removed legacy v1 symbol\/route: BoardStore/);
+    assert.throws(() => verifyMainBundle(`const p = "/api/boards";`), /removed legacy v1 symbol\/route: \/api\/boards/);
   });
 
-  it("makes the Linux package depend on python3, which runs the filesystem worker", () => {
-    assert.ok(createElectronBuilderConfig({}).deb.depends.includes("python3"));
+  it("packages LICENSE, v2 Linux metadata, and required Linux runtime dependencies", () => {
+    const config = createElectronBuilderConfig({});
+    assert.ok(config.deb.depends.includes("python3"));
+    assert.ok(config.deb.depends.includes("poppler-utils"));
+    assert.ok(config.deb.depends.includes("bubblewrap"));
+    assert.ok(config.deb.depends.includes("socat"));
+    assert.ok(
+      Array.isArray(config.extraResources) &&
+        config.extraResources.some(
+          (entry: { from?: string; to?: string }) => entry.from === "LICENSE" && entry.to === "LICENSE",
+        ),
+      "expected top-level LICENSE in extraResources",
+    );
+    assert.doesNotMatch(config.linux.synopsis, /visual research boards/i);
+    assert.doesNotMatch(config.linux.desktop.entry.Comment, /visual research boards/i);
   });
 
   it("selects ad-hoc mac signing only when no release signing or notarization credentials are set", () => {

@@ -180,12 +180,14 @@ describe("Break-It Python scripts (real python3 execution)", () => {
     const script = createCutoffSweepScript();
     assert.equal(script, createBreakItScript("cutoff-sweep"));
 
-    // Positive: 2 ecoregions, strong separation across cutoffs 10, 11, 12 and across every omitted site
+    // Positive: 2 ecoregions, strong separation across distinct informative splits at cutoffs 10, 11, 12 and across every omitted site
     const robustRows = ["Ecoregion,Site_ID,Depth_m,Percent_Bleaching"];
     for (const region of ["Region_Stable_1", "Region_Stable_2"]) {
       for (let s = 1; s <= 4; s++) {
         robustRows.push(`${region},S${s},5.0,${60 + s * 0.4}`);
         robustRows.push(`${region},S${s},8.0,${58 + s * 0.3}`);
+        robustRows.push(`${region},S${s},10.5,${32 + s * 0.3}`);
+        robustRows.push(`${region},S${s},11.5,${28 + s * 0.2}`);
         robustRows.push(`${region},S${s},15.0,${10 + s * 0.4}`);
         robustRows.push(`${region},S${s},18.0,${11 + s * 0.2}`);
       }
@@ -211,16 +213,18 @@ describe("Break-It Python scripts (real python3 execution)", () => {
 
     // Negative (Coral Reefs style): 1 robust region + 2 fragile regions (one breaks at cutoff 11-12, one breaks when site S1 is omitted)
     const reefRows = ["Ecoregion,Site_ID,Depth_m,Percent_Bleaching"];
-    // Region A: genuinely robust across all cutoffs & sites
+    // Region A: genuinely robust across all cutoffs (distinct informative splits at 11 and 12) & sites
     for (let s = 1; s <= 4; s++) {
       reefRows.push(`Region_A,A${s},6.0,${55 + s * 0.5}`);
       reefRows.push(`Region_A,A${s},8.5,${53 + s * 0.4}`);
+      reefRows.push(`Region_A,A${s},10.5,${30 + s * 0.3}`);
+      reefRows.push(`Region_A,A${s},11.5,${26 + s * 0.2}`);
       reefRows.push(`Region_A,A${s},15.0,${12 + s * 0.3}`);
       reefRows.push(`Region_A,A${s},19.0,${11 + s * 0.2}`);
     }
-    // Region B: significant at cutoff=10, but rows at depth 10.5 have LOW bleaching so moving cutoff to 11/12 destroys the effect
+    // Region B: significant at cutoff=10, but rows at depth 10.5 and 11.5 have LOW bleaching so moving cutoff to 11/12 destroys the effect
     reefRows.push("Region_B,B1,6.0,42.0", "Region_B,B2,7.0,41.0", "Region_B,B3,8.0,43.0");
-    reefRows.push("Region_B,B1,10.5,5.0", "Region_B,B2,10.5,6.0", "Region_B,B3,10.5,4.0", "Region_B,B1,10.6,5.5");
+    reefRows.push("Region_B,B1,10.5,5.0", "Region_B,B2,10.5,6.0", "Region_B,B3,11.5,4.0", "Region_B,B1,11.6,5.5");
     reefRows.push("Region_B,B1,14.0,30.0", "Region_B,B2,15.0,32.0", "Region_B,B3,16.0,31.0");
     // Region C: significant at baseline only because site C1 has elevated shallow bleaching; omitting C1 collapses significance
     reefRows.push(
@@ -231,6 +235,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       "Region_C,C1,8.0,42.5",
     );
     reefRows.push("Region_C,C2,6.5,20.0", "Region_C,C3,7.5,21.0");
+    reefRows.push("Region_C,C2,10.5,20.2", "Region_C,C3,11.5,19.8");
     reefRows.push(
       "Region_C,C1,14.5,20.0",
       "Region_C,C2,15.0,20.5",
@@ -334,6 +339,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       group_a: "drug",
       group_b: "placebo",
       block_column: "block",
+      claim_assertion: "effect",
       n_permutations: 500,
       alpha: 0.05,
       seed: 123,
@@ -358,6 +364,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
         value_column: "score",
         group_a: "drug",
         group_b: "placebo",
+        claim_assertion: "effect",
         n_permutations: 400,
         alpha: 0.05,
         seed: 123,
@@ -366,6 +373,24 @@ describe("Break-It Python scripts (real python3 execution)", () => {
     );
     assert.equal(failRun.result.verdict, "fragile");
     assert.ok(Number(failRun.result.metrics.p_value) > 0.05);
+
+    // Without explicit claim_assertion="effect", non-significant null data returns "inconclusive" (never false "fragile").
+    const unsetAssertionRun = runBreakItScript(
+      script,
+      buildLabelPermutationParams({
+        input_csv: "sources/trial.csv",
+        condition_column: "arm",
+        value_column: "score",
+        group_a: "drug",
+        group_b: "placebo",
+        n_permutations: 400,
+        alpha: 0.05,
+        seed: 123,
+      }),
+      { "sources/trial.csv": nullCsv },
+    );
+    assert.equal(unsetAssertionRun.result.verdict, "inconclusive");
+    assert.ok(Number(unsetAssertionRun.result.metrics.p_value) > 0.05);
   });
 
   test("5. negative-control: supports flat control and returns contradicts when control shows spurious effect", () => {
@@ -427,9 +452,27 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       }),
       { "sources/assay.csv": badControlCsv },
     );
-    assert.equal(failRun.result.verdict, "contradicts");
+    assert.equal(failRun.result.verdict, "fragile");
     assert.equal(failRun.result.metrics.control_passed, false);
     assert.ok(Number(failRun.result.metrics.control_to_active_ratio) > 0.8);
+
+    const refutesRun = runBreakItScript(
+      script,
+      buildNegativeControlParams({
+        input_csv: "sources/assay.csv",
+        condition_column: "treatment",
+        value_column: "rate",
+        baseline_label: "vehicle",
+        active_label: "KX-417",
+        control_label: "heat-inactivated KX-417",
+        max_control_abs_effect: 0.05,
+        max_control_ratio: 0.2,
+        refutes_claim_on_failure: true,
+      }),
+      { "sources/assay.csv": badControlCsv },
+    );
+    assert.equal(refutesRun.result.verdict, "contradicts");
+    assert.equal(refutesRun.result.metrics.control_passed, false);
   });
 
   test("6. subgroup-reversal: supports consistent strata and catches Simpson's paradox reversal", () => {
@@ -595,7 +638,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
         }),
         { "sources/df1.csv": csv },
       );
-      assert.equal(sweepRun.result.verdict, "fragile");
+      assert.equal(sweepRun.result.verdict, "inconclusive");
       assert.equal(sweepRun.result.metrics.baseline_significant_count, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -738,15 +781,15 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // min_survival_fraction < 1.0: 3 of 4 cutoffs pass (0.75) -> supports at threshold 0.75, fragile at 0.80.
+    // min_survival_fraction < 1.0: 3 of 4 distinct informative alternative splits pass (0.75) -> supports at 0.75, fragile at 0.80.
     const partialCutoffCsv = [
       "Depth_m,Val",
-      "5.0,50.0",
-      "6.0,51.0",
-      "7.0,49.0",
-      "14.0,10.0",
-      "15.0,11.0",
-      "16.0,9.0",
+      "4.0,50.0", "5.0,51.0",
+      "7.0,50.0", "8.0,51.0",
+      "9.0,50.0", "9.5,51.0",
+      "10.5,24.0", "11.0,25.0",
+      "12.5,10.0", "13.0,11.0", "13.5,10.0", "14.0,11.0",
+      "16.0,40.0", "17.0,41.0",
     ].join("\n");
     const allowPartial = runBreakItScript(
       script,
@@ -754,7 +797,8 @@ describe("Break-It Python scripts (real python3 execution)", () => {
         input_csv: "sources/partial.csv",
         threshold_column: "Depth_m",
         value_column: "Val",
-        cutoffs: [8, 10, 12, 20], // cutoff=20 puts all rows on low side -> fails; 8,10,12 pass (3/4 = 0.75)
+        // baseline=10; skipped extreme=20; informative alternatives at 6, 8.5, 12 pass while 15 fails -> 3/4 = 0.75.
+        cutoffs: [6, 8.5, 10, 12, 15, 20],
         baseline_cutoff: 10,
         min_survival_fraction: 0.75,
       }),
@@ -772,7 +816,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
         input_csv: "sources/partial.csv",
         threshold_column: "Depth_m",
         value_column: "Val",
-        cutoffs: [8, 10, 12, 20],
+        cutoffs: [6, 8.5, 10, 12, 15, 20],
         baseline_cutoff: 10,
         min_survival_fraction: 0.8,
       }),
@@ -802,7 +846,9 @@ describe("Break-It Python scripts (real python3 execution)", () => {
     assert.equal(distinctRun.result.verdict, "supports");
     assert.equal(distinctRun.result.metrics.exact_duplicate_rows, 0);
 
-    // Numerically identical representations (1.0 vs 1, -0.0 vs 0) must still be recognized as duplicates.
+    // Numerically identical representations (1.0 vs 1, -0.0 vs 0) are canonicalized identically
+    // (exact_duplicate_rows = 2; rounded integer values across distinct IDs -> inconclusive),
+    // while high-precision Decimal duplicates (1.234567 vs 1.2345670) trigger fragile.
     const normalizedDupCsv = [
       "sample_id,measurement",
       "S1,1.0",
@@ -819,8 +865,49 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       }),
       { "sources/norm.csv": normalizedDupCsv },
     );
-    assert.equal(dupRun.result.verdict, "fragile");
+    assert.equal(dupRun.result.verdict, "inconclusive");
     assert.equal(dupRun.result.metrics.exact_duplicate_rows, 2);
+
+    const hpNormalizedDupCsv = [
+      "sample_id,measurement",
+      "S1,1.234567",
+      "S2,1.2345670",
+      "S3,2.345678",
+      "S4,3.456789",
+    ].join("\n");
+    const hpDupRun = runBreakItScript(
+      script,
+      buildDuplicateRowsParams({
+        input_csv: "sources/hp-norm.csv",
+        id_column: "sample_id",
+        value_columns: ["measurement"],
+      }),
+      { "sources/hp-norm.csv": hpNormalizedDupCsv },
+    );
+    // Distinct IDs sharing a single measurement column are reported as ambiguous ties (inconclusive),
+    // while exact Decimal canonicalization still counts 1.234567 == 1.2345670 as an exact value match.
+    assert.equal(hpDupRun.result.verdict, "inconclusive");
+    assert.equal(hpDupRun.result.metrics.exact_duplicate_rows, 1);
+
+    // Duplicate participant IDs with the same Decimal value trigger fragile.
+    const hpSameIdDupCsv = [
+      "sample_id,measurement",
+      "S1,1.234567",
+      "S1,1.2345670",
+      "S3,2.345678",
+      "S4,3.456789",
+    ].join("\n");
+    const hpSameIdDupRun = runBreakItScript(
+      script,
+      buildDuplicateRowsParams({
+        input_csv: "sources/hp-same-id.csv",
+        id_column: "sample_id",
+        value_columns: ["measurement"],
+      }),
+      { "sources/hp-same-id.csv": hpSameIdDupCsv },
+    );
+    assert.equal(hpSameIdDupRun.result.verdict, "fragile");
+    assert.equal(hpSameIdDupRun.result.metrics.duplicate_id_rows, 1);
   });
 
   test("Audit #16: label-permutation p-value is 100% invariant to 1e-13 rescaling and preserves metric precision", () => {
@@ -842,6 +929,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       value_column: "score",
       group_a: "drug",
       group_b: "placebo",
+      claim_assertion: "effect",
       n_permutations: 300,
       alpha: 0.05,
       seed: 99,
@@ -886,7 +974,7 @@ describe("Break-It Python scripts (real python3 execution)", () => {
     assert.equal(zeroRun.result.metrics.active_effect_evaluable, false);
     assert.equal(zeroRun.result.metrics.control_to_active_ratio, undefined);
 
-    // Equal tiny effects (1e-13 vs 1e-13): must compute exact ratio=1.0 and return "contradicts" (not ratio=0.0!).
+    // Equal tiny effects (1e-13 vs 1e-13): computes exact ratio=1.0 and returns "fragile" (or "contradicts" with refutes_claim_on_failure).
     const tinyCsv = [
       "treatment,rate",
       "vehicle,0", "vehicle,0",
@@ -906,10 +994,26 @@ describe("Break-It Python scripts (real python3 execution)", () => {
       }),
       { "sources/tiny.csv": tinyCsv },
     );
-    assert.equal(tinyRun.result.verdict, "contradicts");
+    assert.equal(tinyRun.result.verdict, "fragile");
     assert.equal(tinyRun.result.metrics.control_passed, false);
     assert.equal(tinyRun.result.metrics.active_effect_evaluable, true);
     assert.ok(Math.abs(Number(tinyRun.result.metrics.control_to_active_ratio) - 1.0) < 1e-9);
+
+    const tinyRefutesRun = runBreakItScript(
+      script,
+      buildNegativeControlParams({
+        input_csv: "sources/tiny.csv",
+        condition_column: "treatment",
+        value_column: "rate",
+        baseline_label: "vehicle",
+        active_label: "active",
+        control_label: "control",
+        max_control_ratio: 0.25,
+        refutes_claim_on_failure: true,
+      }),
+      { "sources/tiny.csv": tinyCsv },
+    );
+    assert.equal(tinyRefutesRun.result.verdict, "contradicts");
   });
 
   test("Audit #18: subgroup-reversal rejects min_opposing_fraction <= 0 and returns inconclusive with zero informative strata", () => {

@@ -1,7 +1,7 @@
-// Starts the built-in server alone, without the window, and prints its address, so that a board can be
-// looked at in a browser. Build the window first with `npm run build`. Ctrl-C or SIGTERM stops the runs and the server.
-// The private data of the boards, such as the accepted versions of their memory, stays in a data folder kept for
-// the boards folder; --throwaway-data-folder uses a new one instead, removed at exit. Antigravity keeps its sign-in in
+// Starts the built-in server alone, without the window, and prints its address, so that projects can be
+// opened in a browser. Build the window first with `npm run build`. Ctrl-C or SIGTERM stops the runs and the server.
+// App-private data (settings, Python environments, package cache, and provider caches) stays in a data folder kept for
+// the projects folder; --throwaway-data-folder uses a new one instead, removed at exit. Antigravity keeps its sign-in in
 // the folder `antigravity` of the data folder, or in the folder that --antigravity-profile names.
 
 import { createHash } from "node:crypto";
@@ -13,7 +13,6 @@ import { defaultUserDataParent, mergeProgramPath } from "../src/server/platform.
 import { listUvFolders, pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer } from "../src/server/server.ts";
 
-const CARD_CHECK_INTERVAL_MS = 500;
 /** App-owned location outside temporary folders and system caches, which Antigravity keeps closed to writes. */
 const STANDALONE_DATA_ROOT = path.join(defaultUserDataParent(), "deep-dive-standalone");
 process.env.PATH = mergeProgramPath(process.env).PATH;
@@ -54,8 +53,7 @@ try {
       dataFolder,
       values["antigravity-profile"] === undefined ? undefined : path.resolve(values["antigravity-profile"]),
     ),
-    cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
-    // Without the window, the button of an enlarged extracted card only says what it would open.
+    // Without the window, opening a source page only prints what it would open.
     openSourcePage: async (filePath, page) => console.log(`Open ${filePath} at page ${page}`),
     openExternalLink: async (url) => console.log(`Open ${url}`),
     // Never logs any part of a sign-in link; without a desktop window, fail plainly so the picker shows the manual command.

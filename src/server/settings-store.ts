@@ -2,8 +2,8 @@
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { AgentProgramChoice, Settings } from "../shared/api.ts";
-import { copyAgentProgramChoice, isAgentProgramChoice, writeFileWhole } from "./board-store.ts";
+import { copyAgentProgramChoice, isAgentProgramChoice, type AgentProgramChoice, type Settings } from "../shared/api.ts";
+import { writeFileWhole } from "./fs-utils.ts";
 
 const DEFAULT_SETTINGS: Settings = { theme: "dark" };
 

@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { AgentProgram, AgentRun, RunRequest } from "../../src/agent-programs/agent-program.ts";
 import {
+  createAskPrompt,
   createBreakItPrompt,
+  createHypothesisPrompt,
   createIntakePrompt,
   createPapersComparisonPrompt,
   createReadNewSourcesPrompt,
+  createRivalsPrompt,
+  createSearchAnalysisPrompt,
   createSearchDiscoveryPrompt,
+  createWorkerTaskPrompt,
 } from "../../src/v2/agent-prompts.ts";
 import {
   includesWithNumericBoundaries,
@@ -20,10 +25,13 @@ import {
   normalizePassageWords,
   parsePdftotextTsvVariants,
   V2AgentRunner,
+  verifyPassageAcrossExtractions,
+  verifyPassageInText,
   type V2SearchSessionBudget,
 } from "../../src/v2/agent-runner.ts";
 import { evaluateProject } from "../../src/v2/evaluator.ts";
-import { addBlockedSource, readSearchState } from "../../src/v2/search-log.ts";
+import { addBlockedSource, readSearchState, setAllowWebSearch } from "../../src/v2/search-log.ts";
+import { createRunSnapshot, finalizeRunSnapshot, undoFullAutoSnapshot } from "../../src/v2/snapshot.ts";
 import { createProjectFolder, readOnDiskCheckHashes, readProject, writeProject } from "../../src/v2/store.ts";
 import type { Claim, FetchedSourceRecord } from "../../src/v2/types.ts";
 
@@ -2529,7 +2537,7 @@ test("R2 Astra M16 part 1: unverified local PDF passages do not unlock answerSum
   }
 });
 
-test("R2 Astra M18 part 2: startSearchRun debits shared sessionBudget ONCE immediately on download (including failed PDF identity) and records accurate bytesDownloaded", async () => {
+test("R2 Astra M18 part 2: startSearchRun debits transport bytes immediately on download (including failed PDF identity) while incrementing downloadedPapers only on validated success", async () => {
   const { rootDir, projectDir, cleanup } = await createTempProject();
   try {
     // Mismatched PDF fails PDF identity verification AFTER bytes are downloaded!
@@ -2555,7 +2563,7 @@ test("R2 Astra M18 part 2: startSearchRun debits shared sessionBudget ONCE immed
             fetch: [
               { id: "p-bad", url: "https://papers.example/mismatch.pdf", kind: "paper", title: "Target Neuroscience Trial", doi: "10.9999/neuro.1", reason: "Fails identity" },
               { id: "p-ok", url: "https://papers.example/ok.pdf", kind: "paper", title: "Matching Oncology Study", doi: "10.1234/onc.2026", reason: "Passes identity" },
-              { id: "p-third", url: "https://papers.example/third.pdf", kind: "paper", title: "Third Paper Should Be Skipped", reason: "Exceeds maxPapers=2 after p-bad debited" },
+              { id: "p-third", url: "https://papers.example/third.pdf", kind: "paper", title: "Third Paper Should Be Skipped", reason: "Exceeds maxPapers=1 after p-ok validated" },
             ],
           }),
           "utf8",
@@ -2592,10 +2600,10 @@ test("R2 Astra M18 part 2: startSearchRun debits shared sessionBudget ONCE immed
     const out = await launched.done;
     assert.equal(out.error, undefined);
 
-    // 1. Third paper was NOT downloaded because p-bad (failed identity) + p-ok (succeeded) already used maxPapers=2!
+    // 1. p-bad failed identity without burning maxPapers=1, p-ok validated and filled maxPapers=1, so p-third was skipped!
     assert.deepEqual(downloadedUrls, ["https://papers.example/mismatch.pdf", "https://papers.example/ok.pdf"]);
-    // 2. Budget debited ONCE per download (no double debiting on p-ok, immediate debit on failed-identity p-bad)!
-    assert.equal(budget.downloadedPapers, 2);
+    // 2. Transport bytes debited immediately on both downloads; downloadedPapers incremented only for validated p-ok!
+    assert.equal(budget.downloadedPapers, 1);
     assert.equal(budget.remainingBytes, 5000);
     // 3. V2SearchRunSummary records exact total bytesDownloaded (both failed-identity + succeeded)!
     assert.equal(out.searchSummary?.downloadedCount, 1);
@@ -3278,5 +3286,1413 @@ test("R3-A Astra Fable-M1: preflight validates live value refs on overviewSummar
     await runner.close();
   } finally {
     await cleanup();
+  }
+});
+
+test("T4: hardened passage verification enforces case-sensitive units, Unicode superscripts, hyphen wraps, split minus/percent, short-excerpt rules, and per-occurrence negation + inconclusive ambiguity", async () => {
+  // 1. Long positive AND negative case-sensitive scientific unit pairs (> 35 chars so length thresholds never mask mismatches).
+  const unitPairs: Array<{ source: string; matchingQuote: string; mismatchedQuote: string }> = [
+    {
+      source: "Inhibition plateaued at 10 mM substrate concentration across replicate wells.",
+      matchingQuote: "Inhibition plateaued at 10 mM substrate concentration across replicate wells.",
+      mismatchedQuote: "Inhibition plateaued at 10 mm substrate concentration across replicate wells.",
+    },
+    {
+      source: "Fluorescence binding affinity reached 25 nM in the purified kinase assay.",
+      matchingQuote: "Fluorescence binding affinity reached 25 nM in the purified kinase assay.",
+      mismatchedQuote: "Fluorescence binding affinity reached 25 nm in the purified kinase assay.",
+    },
+    {
+      source: "Buffer stability was maintained at pH 7.4 throughout the entire incubation.",
+      matchingQuote: "Buffer stability was maintained at pH 7.4 throughout the entire incubation.",
+      mismatchedQuote: "Buffer stability was maintained at ph 7.4 throughout the entire incubation.",
+    },
+    {
+      source: "The purified receptor complex migrated at 65 kDa on denaturing SDS-PAGE gels.",
+      matchingQuote: "The purified receptor complex migrated at 65 kDa on denaturing SDS-PAGE gels.",
+      mismatchedQuote: "The purified receptor complex migrated at 65 kda on denaturing SDS-PAGE gels.",
+    },
+    {
+      source: "Samples were eluted in 5 mL buffer at 400 MHz spectrometer frequency and 20 keV.",
+      matchingQuote: "Samples were eluted in 5 mL buffer at 400 MHz spectrometer frequency and 20 keV.",
+      mismatchedQuote: "Samples were eluted in 5 ml buffer at 400 mHz spectrometer frequency and 20 kev.",
+    },
+    {
+      source: "Stock solution was prepared at 10 M concentration before serial dilution.",
+      matchingQuote: "Stock solution was prepared at 10 M concentration before serial dilution.",
+      mismatchedQuote: "Stock solution was prepared at 10 m concentration before serial dilution.",
+    },
+  ];
+  for (const pair of unitPairs) {
+    assert.equal(verifyPassageInText(pair.source, pair.matchingQuote).verified, true, `Expected match: ${pair.matchingQuote}`);
+    const bad = verifyPassageInText(pair.source, pair.mismatchedQuote);
+    assert.equal(bad.verified, false, `Expected unit case mismatch rejection: ${pair.mismatchedQuote}`);
+    assert.match(bad.reason ?? "", /unit case mismatch/i);
+  }
+
+  // 2. Unicode superscripts: "10⁵" -> "10^5", NEVER "105"; "10⁻⁵" -> "10^-5".
+  const supSource = "Viral load dropped from 10\u2075 copies per milliliter with p = 10\u207b\u2075 after therapy.";
+  assert.equal(verifyPassageInText(supSource, "Viral load dropped from 10^5 copies per milliliter").verified, true);
+  assert.equal(verifyPassageInText(supSource, "Viral load dropped from 10\u2075 copies per milliliter").verified, true);
+  assert.equal(verifyPassageInText(supSource, "with p = 10^-5 after therapy").verified, true);
+  assert.equal(verifyPassageInText(supSource, "Viral load dropped from 105 copies per milliliter").verified, false);
+  assert.equal(verifyPassageInText(supSource, "with p = 105 after therapy").verified, false);
+
+  // 3. Hyphenated line wraps (both de-hyphenated & hyphen-preserved) and split minus / percent.
+  const wrapSource = "A meta-\nanalysis of COVID-\n19 patients showed a 3-\nfold reduction (- 0.5 SD, 5 % rate).";
+  assert.equal(verifyPassageInText(wrapSource, "A meta-analysis of COVID-19 patients showed a 3-fold reduction").verified, true);
+  assert.equal(verifyPassageInText(wrapSource, "A metaanalysis of COVID-19 patients").verified, true);
+  assert.equal(verifyPassageInText(wrapSource, "showed a 3-fold reduction (-0.5 SD, 5% rate)").verified, true);
+  // Still refuses dropping minus or percent!
+  assert.equal(verifyPassageInText(wrapSource, "reduction (0.5 SD, 5% rate)").verified, false);
+  assert.equal(verifyPassageInText(wrapSource, "reduction (-0.5 SD, 5 rate)").verified, false);
+
+  // 4. Short-excerpt rule: bare stat fragments rejected even with anchor; anchored table excerpt accepted.
+  const statSource = "Table 2 summarizes outcomes: OR 1.42 (95% CI 1.11-1.82, p < 0.05) in treated adults.";
+  assert.equal(verifyPassageInText(statSource, "p < 0.05").verified, false);
+  assert.equal(verifyPassageInText(statSource, "p < 0.05", { figureOrTable: "Table 2" }).verified, false);
+  assert.equal(verifyPassageInText(statSource, "OR 1.42").verified, false);
+  assert.equal(verifyPassageInText(statSource, "OR 1.42", { figureOrTable: "Table 2" }).verified, true);
+
+  // 5. Per-occurrence preceding & following sentence negation checks + benign prepositional clause + inconclusive ambiguity.
+  const negPrecedingCases = [
+    "Treatment did not increase overall survival across randomized cohorts.",
+    "The intervention does not significantly improve progression-free survival.",
+    "We found no significant increase in overall survival across clinical sites.",
+    "Overall survival improvement was not observed in the blinded validation cohort.",
+    "Treatment failed to increase overall survival across randomized cohorts.",
+    "Patients recovered without significant increase in overall survival across sites.",
+  ];
+  for (const s of negPrecedingCases) {
+    const res = verifyPassageInText(s, "increase overall survival across randomized cohorts");
+    const resAlt = verifyPassageInText(s, "improve progression-free survival");
+    const resAlt2 = verifyPassageInText(s, "increase in overall survival across");
+    const resAlt3 = verifyPassageInText(s, "Overall survival improvement");
+    const anyTarget =
+      s.includes("increase overall survival")
+        ? res
+        : s.includes("improve progression-free survival")
+          ? resAlt
+          : s.includes("increase in overall survival")
+            ? resAlt2
+            : resAlt3;
+    assert.equal(anyTarget.verified, false, `Expected preceding negation rejection for: ${s}`);
+    assert.equal(anyTarget.inconclusive, true);
+    assert.equal(anyTarget.negationDetected, true);
+  }
+
+  // Following-sentence negation rejected.
+  const followNeg1 = "Treatment increased overall survival in the subgroup, which did not reach statistical significance.";
+  const rFollow1 = verifyPassageInText(followNeg1, "Treatment increased overall survival in the subgroup");
+  assert.equal(rFollow1.verified, false);
+  assert.match(rFollow1.reason ?? "", /following negation/i);
+
+  const followNeg2 = "Tumor shrinkage was observed early, although durable remission was not observed at month 12.";
+  const rFollow2 = verifyPassageInText(followNeg2, "Tumor shrinkage was observed early");
+  assert.equal(rFollow2.verified, false);
+  assert.match(rFollow2.reason ?? "", /following negation/i);
+
+  // Benign prepositional clause ("Without adjustment, ...") IS allowed.
+  const benignSource = "Without adjustment, treatment increased overall survival across both cohorts.";
+  assert.equal(
+    verifyPassageInText(benignSource, "treatment increased overall survival across both cohorts").verified,
+    true,
+  );
+
+  // Ambiguous negation context returns inconclusive with explicit reason.
+  const ambiguousSource = "Although prior reports lacked consensus, treatment increased overall survival across cohorts.";
+  const ambRes = verifyPassageInText(ambiguousSource, "treatment increased overall survival across cohorts");
+  assert.equal(ambRes.verified, false);
+  assert.equal(ambRes.inconclusive, true);
+  assert.match(ambRes.reason ?? "", /ambiguous/i);
+
+  // Multi-occurrence: occurrence 1 is negated, occurrence 2 is genuinely unnegated -> verified!
+  const multiSource =
+    "Pilot cohort did not increase overall survival across sites. In contrast, the phase 3 trial showed that therapy did increase overall survival across sites in adults.";
+  assert.equal(verifyPassageInText(multiSource, "increase overall survival across sites").verified, true);
+});
+
+test("T4: startSearchRun passes denyReadFolders, keeps web scratch outside project/boards storage, scrubs using csvProfiles before Turn A, and stops on mid-discovery allowWebSearch=false", async () => {
+  const { rootDir, projectDir, cleanup } = await createTempProject({
+    question: "Does marker_secret_col99 predict therapeutic outcome in melanoma?",
+    claims: [
+      {
+        id: "clm-gap",
+        text: "Validate response in external cohort.",
+        needsData: "External dataset measuring marker_secret_col99 across cohorts",
+        evidence: [],
+        authoredBy: { actor: "scientist" },
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-20T00:00:00Z",
+      },
+    ],
+  });
+  try {
+    // Semicolon-delimited CSV with a technical column name `marker_secret_col99` that csvProfiles extracts.
+    await writeFile(
+      path.join(projectDir, "sources", "semi.csv"),
+      "sample_id;marker_secret_col99;arm\nS1;12.5;treated\nS2;8.1;control\n",
+      "utf8",
+    );
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      guidance: [
+        {
+          id: "g-leak",
+          text: "Compare marker_secret_col99 against published studies",
+          createdAt: "2026-12-20T00:00:00Z",
+        },
+        {
+          id: "g-clean",
+          text: "Prioritize randomized clinical trials in melanoma",
+          createdAt: "2026-12-20T00:00:00Z",
+        },
+      ],
+    });
+    await setAllowWebSearch(projectDir, true);
+
+    let capturedTurnARequest: RunRequest | undefined;
+    let capturedBriefRaw = "";
+    let downloadCalled = false;
+
+    const fake = createFakeAgentProgram("Codex", "gpt-5.4", async (req) => {
+      capturedTurnARequest = req;
+      capturedBriefRaw = await readFile(path.join(req.boardFolder, "search-brief.json"), "utf8");
+      const stagingDir = extractStagingDir(req);
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          fetch: [
+            {
+              id: "cand-1",
+              url: "https://example.org/melanoma-trial.pdf",
+              kind: "paper",
+              title: "Melanoma Clinical Trial",
+              reason: "External cohort",
+            },
+          ],
+        }),
+        "utf8",
+      );
+      // Scientist toggles allowWebSearch OFF mid-discovery before download!
+      await setAllowWebSearch(projectDir, false);
+    });
+
+    // Configure scratchRootFolder INSIDE boardsFolder (rootDir) to verify Turn A is STILL forced outside boardsFolder!
+    const runner = new V2AgentRunner({
+      agentPrograms: [fake.program],
+      packageCacheFolder: path.join(rootDir, "pkg-cache"),
+      pythonsFolder: path.join(rootDir, "pythons"),
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+      boardsFolder: rootDir,
+      scratchRootFolder: path.join(rootDir, "inside-boards-scratch"),
+    });
+
+    const launched = await runner.startSearchRun("proj-t4-privacy", projectDir, {
+      kind: "papers",
+      query: "marker_secret_col99 melanoma outcomes",
+      downloadPaperFn: async () => {
+        downloadCalled = true;
+        throw new Error("Download must NOT execute after allowWebSearch flipped to false mid-discovery");
+      },
+    });
+    const out = await launched.done;
+    assert.equal(out.stopped, true, "Mid-discovery allowWebSearch=false must stop before download");
+    assert.equal(downloadCalled, false);
+
+    assert.ok(capturedTurnARequest, "Turn A RunRequest must be captured");
+    assert.equal(capturedTurnARequest.webAccess, true);
+    assert.ok(Array.isArray(capturedTurnARequest.denyReadFolders) && capturedTurnARequest.denyReadFolders.length > 0);
+    // Turn A boardFolder must sit OUTSIDE rootDir (boardsFolder) and projectDir.
+    assert.equal(
+      path.relative(rootDir, capturedTurnARequest.boardFolder).startsWith(".."),
+      true,
+      `Turn A scratch dir ${capturedTurnARequest.boardFolder} must live outside boardsFolder ${rootDir}`,
+    );
+    assert.ok(
+      capturedTurnARequest.denyReadFolders.some((d) => d === projectDir || d.endsWith(path.basename(projectDir))),
+      "denyReadFolders must include projectDir",
+    );
+    assert.ok(
+      capturedTurnARequest.denyReadFolders.some((d) => d === rootDir),
+      "denyReadFolders must include boardsFolder",
+    );
+
+    // csvProfiles scrubbed `marker_secret_col99` from question, query, needsData, and focusNotes!
+    assert.equal(capturedBriefRaw.includes("marker_secret_col99"), false, `Technical column leaked: ${capturedBriefRaw}`);
+    const brief = JSON.parse(capturedBriefRaw) as { focusNotes?: string[] };
+    assert.deepEqual(brief.focusNotes, ["Prioritize randomized clinical trials in melanoma"]);
+
+    await runner.close();
+  } finally {
+    await cleanup();
+  }
+});
+
+test("T4: notes-only (.md/.txt) sources never unlock measured data support, zero-input data checks require explicit simulation/published-values, and refutesClaimOnFailure is stripped on agent checks", async () => {
+  const { projectDir, cleanup } = await createTempProject({
+    claims: [
+      {
+        id: "clm-1",
+        text: "Primary hypothesis.",
+        evidence: [],
+        authoredBy: { actor: "scientist" },
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-20T00:00:00Z",
+      },
+    ],
+  });
+  try {
+    // Remove default tabular assay.tsv so project ONLY has a .md notes file!
+    await rm(path.join(projectDir, "sources", "assay.tsv"), { force: true });
+    await writeFile(path.join(projectDir, "sources", "lab-notes.md"), "# Notes\nObserved delta ~ 4.2\n", "utf8");
+
+    const scriptBody = `import argparse, json
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--params", required=True)
+p.add_argument("--out", required=True)
+a = p.parse_args()
+Path(a.out).mkdir(parents=True, exist_ok=True)
+(Path(a.out) / "result.json").write_text(json.dumps({"verdict": "supports", "summary": "Simulated check.", "metrics": {"delta": 4.2}}))
+`;
+
+    const runId = "run-t4-notes-only";
+    const staging = path.join(projectDir, "work", "v2-runs", runId);
+    await mkdir(path.join(staging, "scripts"), { recursive: true });
+    await writeFile(path.join(staging, "scripts", "chk-notes-measured.py"), scriptBody, "utf8");
+    await writeFile(path.join(staging, "scripts", "chk-zero-untagged.py"), scriptBody, "utf8");
+    await writeFile(path.join(staging, "scripts", "chk-sim.py"), scriptBody, "utf8");
+    await writeFile(
+      path.join(staging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-notes-measured",
+            kind: "data",
+            title: "Measured check referencing only lab-notes.md",
+            role: "primary",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["lab-notes.md"],
+            evidenceSourceKind: "measured",
+            scriptFile: "scripts/chk-notes-measured.py",
+            params: {},
+          },
+          {
+            id: "chk-zero-untagged",
+            kind: "data",
+            title: "Zero-input check without evidenceSourceKind",
+            role: "primary",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: [],
+            scriptFile: "scripts/chk-zero-untagged.py",
+            params: {},
+          },
+          {
+            id: "chk-sim",
+            kind: "data",
+            title: "Explicit simulation check",
+            role: "break-it",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["lab-notes.md"],
+            evidenceSourceKind: "simulation",
+            refutesClaimOnFailure: true,
+            scriptFile: "scripts/chk-sim.py",
+            params: {},
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+
+    const res = await ingestAgentProposal(
+      projectDir,
+      runId,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+
+    assert.deepEqual(res.addedCheckIds, ["chk-sim"]);
+    assert.ok(
+      res.rejectedItems.some((r) => r.itemRef === "check:chk-notes-measured"),
+      "Notes-only .md input must NOT unlock measured data support",
+    );
+    assert.ok(
+      res.rejectedItems.some((r) => r.itemRef === "check:chk-zero-untagged"),
+      "Zero-input check without explicit simulation/published-values evidenceSourceKind must be rejected",
+    );
+
+    const saved = await readProject(projectDir);
+    assert.equal(saved.checks["chk-sim"]?.evidenceSourceKind, "simulation");
+    assert.equal(saved.checks["chk-sim"]?.refutesClaimOnFailure, undefined, "refutesClaimOnFailure must be stripped on agent checks");
+    assert.equal(saved.checks["chk-sim"]?.lastRun?.inputFileKinds?.["lab-notes.md"], "notes");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Fix #5: passage verification closes QUOTE_SELF_NEGATION bypass, skips scientific abbreviations, and preserves sentence boundaries & commas in word-normalized fallback", () => {
+  // 5a. Incidental "not" inside quoteRaw must NOT bypass surrounding direct-negation checks!
+  const precedingNegWithIncidentalNot =
+    "Treatment did not increase survival in patients not receiving steroids across trial sites.";
+  const res5aBefore = verifyPassageInText(
+    precedingNegWithIncidentalNot,
+    "increase survival in patients not receiving steroids",
+  );
+  assert.equal(res5aBefore.verified, false, "Direct preceding negation must still reject even when quote contains 'not'");
+  assert.match(res5aBefore.reason ?? "", /preceding negation/i);
+
+  const followingNegWithIncidentalNot =
+    "Treatment improved survival in patients not receiving steroids, but did not reach statistical significance in the full cohort.";
+  const res5aAfter = verifyPassageInText(
+    followingNegWithIncidentalNot,
+    "Treatment improved survival in patients not receiving steroids",
+  );
+  assert.equal(res5aAfter.verified, false, "Direct following negation clause must still reject even when quote contains 'not'");
+  assert.match(res5aAfter.reason ?? "", /following negation/i);
+
+  // Under R7 Decision 1 (single rule), omitting a leading contrast cue ("Although ...") returns inconclusive
+  // even when the excerpt itself contains a negation; quoting the complete sentence verifies cleanly!
+  const legitSelfNeg = "Although preliminary in cohort A, treatment did not increase survival (p = 0.72).";
+  const selfNegPartial = verifyPassageInText(legitSelfNeg, "treatment did not increase survival (p = 0.72)");
+  assert.equal(selfNegPartial.verified, false);
+  assert.equal(selfNegPartial.inconclusive, true);
+  assert.equal(
+    verifyPassageInText(legitSelfNeg, legitSelfNeg).verified,
+    true,
+    "Complete-sentence self-negated quote must verify cleanly",
+  );
+
+  // 5b. Common scientific abbreviations (et al., Fig., Figs., Eq., Eqs., vs., e.g., i.e., Dr., No., Ref., Suppl.)
+  // must NOT truncate sentence boundaries!
+  const abbrevBefore = "Smith et al. did not observe increased expression (Fig. 2) in treated cells.";
+  const res5bBefore = verifyPassageInText(abbrevBefore, "increased expression (Fig. 2) in treated cells");
+  assert.equal(res5bBefore.verified, false, "et al. must not cut off preceding 'did not'");
+
+  const abbrevAfter =
+    "Expression increased in treated cells (e.g. Fig. 2, Ref. 4, Suppl. 1), but did not reach significance (vs. Eq. 3, Dr. Lee, No. 2).";
+  const res5bAfter = verifyPassageInText(abbrevAfter, "Expression increased in treated cells");
+  assert.equal(res5bAfter.verified, false, "e.g./Fig./Ref./Suppl. must not cut off following ', but did not reach significance'");
+
+  const abbrevAfterIe =
+    "Compound X increased assay readout (i.e. Figs. 1-2 and Eqs. 3-4) was not observed in control wells.";
+  const res5bIe = verifyPassageInText(abbrevAfterIe, "Compound X increased assay readout");
+  assert.equal(res5bIe.verified, false, "i.e./Figs./Eqs. must not cut off immediate following negation");
+
+  const abbrevPositive = "See Figs. 1-2 and Eqs. 3-4: treatment significantly increased survival (p < 0.01).";
+  assert.equal(
+    verifyPassageInText(abbrevPositive, "treatment significantly increased survival (p < 0.01)").verified,
+    true,
+  );
+
+  // 5c. Word-normalized fallback (triggered by punctuation/spacing differences like `(p<=0.01)` vs `p <= 0.01`):
+  // previous sentence negation must NOT falsely reject, and "Without adjustment," must keep its comma!
+  const prevSentenceNeg =
+    "Prior studies did not show any effect. Treatment increased survival (p<=0.01) in cohort B.";
+  assert.equal(
+    verifyPassageInText(prevSentenceNeg, "Treatment increased survival p <= 0.01 in cohort B").verified,
+    true,
+    "Previous sentence negation must not bleed into word-normalized match in next sentence",
+  );
+
+  const withoutAdjustmentWordFallback =
+    "Without adjustment, treatment increased survival (p<=0.01) across clinical sites.";
+  assert.equal(
+    verifyPassageInText(withoutAdjustmentWordFallback, "treatment increased survival p <= 0.01 across clinical sites").verified,
+    true,
+    "Benign 'Without adjustment,' must preserve its comma in word-normalized fallback",
+  );
+
+  const sameSentenceFollowingNegWordFallback =
+    "Treatment increased survival (p<=0.01), but did not reach statistical significance in cohort B.";
+  const res5cNeg = verifyPassageInText(
+    sameSentenceFollowingNegWordFallback,
+    "Treatment increased survival p <= 0.01",
+  );
+  assert.equal(
+    res5cNeg.verified,
+    false,
+    "Same-sentence following negation clause must still be caught in word-normalized fallback",
+  );
+  assert.match(res5cNeg.reason ?? "", /following negation/i);
+});
+
+test("Fix #6 & Speedup #10b: non-.csv/.tsv delimited .txt tables extract unitIds + rowFingerprintCounts, and Poppler verification caches by stat without caching aborts", async () => {
+  const { projectDir, cleanup } = await createTempProject({
+    claims: [
+      {
+        id: "clm-1",
+        text: "Compound X shifts assay values.",
+        evidence: [],
+        authoredBy: { actor: "scientist" },
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-20T00:00:00Z",
+      },
+    ],
+  });
+  const rootDir = path.dirname(projectDir);
+  try {
+    // 1. Fix #6: delimited .txt table classified as "tabular" via content sniffing populates unitIds & rowFingerprintCounts!
+    await writeFile(path.join(projectDir, "sources", "measurements.txt"), SAMPLE_TSV, "utf8");
+    const runId = "run-fix6-txt-tabular";
+    const staging = path.join(projectDir, "work", "v2-runs", runId);
+    await mkdir(path.join(staging, "scripts"), { recursive: true });
+    await writeFile(path.join(staging, "scripts", "chk-txt-table.py"), TSV_CHECK_SCRIPT, "utf8");
+    await writeFile(
+      path.join(staging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-txt-table",
+            kind: "data",
+            title: "Analyze tab-delimited .txt measurements",
+            role: "primary",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["measurements.txt"],
+            unitColumn: "sample_id",
+            unitKind: "local",
+            scriptFile: "scripts/chk-txt-table.py",
+            params: { input_file: "measurements.txt" },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+
+    const res = await ingestAgentProposal(
+      projectDir,
+      runId,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+    assert.deepEqual(res.addedCheckIds, ["chk-txt-table"]);
+    const saved = await readProject(projectDir);
+    const txtCheck = saved.checks["chk-txt-table"];
+    assert.ok(txtCheck !== undefined);
+    assert.deepEqual(txtCheck.dataUnit.unitIds, ["S1", "S2", "S3", "S4"]);
+    assert.equal(Object.keys(txtCheck.dataUnit.rowFingerprintCounts).length, 4);
+
+    // 2. Speedup #10b: Poppler stat-keyed cache reuses pdfinfo + pdftotext across multiple passage checks on same PDF,
+    // invalidates when file changes, and never caches aborted runs!
+    const fakePdfTools = path.join(rootDir, "fake-pdf-tools");
+    const fakeBin = path.join(fakePdfTools, "bin");
+    const callLogPath = path.join(rootDir, "poppler-calls.log");
+    await mkdir(fakeBin, { recursive: true });
+
+    const pdfinfoScript = `#!/bin/sh
+echo "pdfinfo" >> "${callLogPath}"
+echo "Pages: 2"
+`;
+    const pdftotextScript = `#!/bin/sh
+echo "pdftotext:$1" >> "${callLogPath}"
+if [ "$1" = "-tsv" ]; then
+  printf "level\tpage_num\tpar_num\tblock_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+  printf "5\t1\t1\t1\t1\t1\t10\t10\t40\t12\t100\tCompound\n"
+  printf "5\t1\t1\t1\t1\t2\t55\t10\t20\t12\t100\tX\n"
+  printf "5\t1\t1\t1\t1\t3\t80\t10\t50\t12\t100\tincreased\n"
+  printf "5\t1\t1\t1\t1\t4\t135\t10\t40\t12\t100\treadout\n"
+  printf "5\t1\t1\t1\t1\t5\t180\t10\t35\t12\t100\tacross\n"
+  printf "5\t1\t1\t1\t1\t6\t220\t10\t35\t12\t100\tsites.\n"
+else
+  echo "Compound X increased readout across sites."
+fi
+`;
+    await writeFile(path.join(fakeBin, "pdfinfo"), pdfinfoScript, "utf8");
+    await writeFile(path.join(fakeBin, "pdftotext"), pdftotextScript, "utf8");
+    await chmod(path.join(fakeBin, "pdfinfo"), 0o755);
+    await chmod(path.join(fakeBin, "pdftotext"), 0o755);
+
+    const pdfSourcePath = path.join(projectDir, "sources", "paper-cache.pdf");
+    await writeFile(pdfSourcePath, "%PDF-1.4\n%fake-pdf-v1\n", "utf8");
+
+    // First verify an aborted signal throws immediately without populating cache.
+    const abortCtrl = new AbortController();
+    abortCtrl.abort("cancelled");
+    const abortRunId = "run-pdf-cache-abort";
+    const abortStaging = path.join(projectDir, "work", "v2-runs", abortRunId);
+    await mkdir(abortStaging, { recursive: true });
+    await writeFile(
+      path.join(abortStaging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-pdf-abort",
+            kind: "passage",
+            title: "Aborted PDF passage",
+            role: "primary",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["paper-cache.pdf"],
+            verdict: "supports",
+            passage: { sourceFile: "paper-cache.pdf", page: 1, quote: "Compound X increased readout across sites" },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        ingestAgentProposal(
+          projectDir,
+          abortRunId,
+          { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+          { sandboxMode: "workspace-only", pdfToolsFolder: fakePdfTools, signal: abortCtrl.signal },
+        ),
+      /aborted/i,
+    );
+
+    // Run 3 passage checks against the same PDF page in one proposal + a second ingestion -> Poppler called ONCE!
+    const run1Id = "run-pdf-cache-1";
+    const staging1 = path.join(projectDir, "work", "v2-runs", run1Id);
+    await mkdir(staging1, { recursive: true });
+    await writeFile(
+      path.join(staging1, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-pdf-1",
+            kind: "passage",
+            title: "First PDF passage",
+            role: "primary",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["paper-cache.pdf"],
+            verdict: "supports",
+            passage: { sourceFile: "paper-cache.pdf", page: 1, quote: "Compound X increased readout across sites" },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+    const r1 = await ingestAgentProposal(
+      projectDir,
+      run1Id,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only", pdfToolsFolder: fakePdfTools },
+    );
+    assert.deepEqual(r1.addedCheckIds, ["chk-pdf-1"]);
+    const callsAfterFirst = (await readFile(callLogPath, "utf8")).trim().split("\n").filter(Boolean);
+    assert.deepEqual(callsAfterFirst, ["pdfinfo", "pdftotext:-tsv"]);
+
+    const run2Id = "run-pdf-cache-2";
+    const staging2 = path.join(projectDir, "work", "v2-runs", run2Id);
+    await mkdir(staging2, { recursive: true });
+    await writeFile(
+      path.join(staging2, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-pdf-2",
+            kind: "passage",
+            title: "Second PDF passage (cache hit)",
+            role: "replication",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["paper-cache.pdf"],
+            verdict: "supports",
+            passage: { sourceFile: "paper-cache.pdf", page: 1, quote: "Compound X increased readout across sites" },
+          },
+          {
+            id: "chk-pdf-3",
+            kind: "passage",
+            title: "Third PDF passage (cache hit)",
+            role: "context",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["paper-cache.pdf"],
+            verdict: "supports",
+            passage: { sourceFile: "paper-cache.pdf", page: 1, quote: "Compound X increased readout across sites" },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+    const r2 = await ingestAgentProposal(
+      projectDir,
+      run2Id,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only", pdfToolsFolder: fakePdfTools },
+    );
+    assert.deepEqual(r2.addedCheckIds, ["chk-pdf-2", "chk-pdf-3"]);
+    const callsAfterCacheHit = (await readFile(callLogPath, "utf8")).trim().split("\n").filter(Boolean);
+    assert.equal(callsAfterCacheHit.length, 2, "Cached pdfinfo + pdftotext must NOT re-exec Poppler for unchanged PDF stat");
+
+    // Mutate PDF file size -> cache MUST invalidate and re-run Poppler!
+    await writeFile(pdfSourcePath, "%PDF-1.4\n%fake-pdf-v2-changed-size\n", "utf8");
+    const run3Id = "run-pdf-cache-3";
+    const staging3 = path.join(projectDir, "work", "v2-runs", run3Id);
+    await mkdir(staging3, { recursive: true });
+    await writeFile(
+      path.join(staging3, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-pdf-4",
+            kind: "passage",
+            title: "Fourth PDF passage (post-mutation)",
+            role: "context",
+            targetClaimIds: ["clm-1"],
+            declaredInputs: ["paper-cache.pdf"],
+            verdict: "supports",
+            passage: { sourceFile: "paper-cache.pdf", page: 1, quote: "Compound X increased readout across sites" },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+    const r3 = await ingestAgentProposal(
+      projectDir,
+      run3Id,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only", pdfToolsFolder: fakePdfTools },
+    );
+    assert.deepEqual(r3.addedCheckIds, ["chk-pdf-4"]);
+    const callsAfterMutation = (await readFile(callLogPath, "utf8")).trim().split("\n").filter(Boolean);
+    assert.equal(callsAfterMutation.length, 4, "Changed PDF stat must invalidate Poppler cache");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Duo R1 Builder C: MF #15 & SF Quotations — negation cues, NO/No. false positives, abbreviations, contrasting clauses, range dash, figureOrTable anchor, PDF fallback conflict", () => {
+  // 1. Missing negation cues ("None of", "was unable to", "couldn't", "without any", "no effect", "no difference").
+  const negCueCases: Array<[string, string]> = [
+    ["None of the treatments increased survival across clinical sites.", "treatments increased survival across clinical sites"],
+    ["The assay was unable to detect increased signal in treated samples.", "detect increased signal in treated samples"],
+    ["Compound X couldn't reduce tumor burden in aged mice.", "reduce tumor burden in aged mice"],
+    ["Therapy produced no effect on overall survival in cohort B.", "overall survival in cohort B"],
+    ["Groups showed no difference in viral load across replicate plates.", "viral load across replicate plates"],
+    ["Patients recovered without any detectable rise in liver enzymes.", "detectable rise in liver enzymes"],
+  ];
+  for (const [source, quote] of negCueCases) {
+    const res = verifyPassageInText(source, quote);
+    assert.equal(res.verified, false, `Expected negation rejection for: ${source}`);
+    assert.equal(res.negationDetected, true, `Expected negationDetected=true for: ${source}`);
+  }
+
+  // 2. False positives fixed: "NO" (nitric oxide) and "No." (number abbreviation) do NOT trigger negation,
+  //    while ALL-CAPS "NO SIGNIFICANT EFFECT" still triggers negation!
+  assert.equal(
+    verifyPassageInText("NO levels increased by 35% in treated endothelial cells.", "levels increased by 35% in treated endothelial cells").verified,
+    true,
+    "Uppercase nitric oxide 'NO' must not trigger negation false positive",
+  );
+  assert.equal(
+    verifyPassageInText("NO synthase mediated the rise in perfusion across tissues.", "synthase mediated the rise in perfusion across tissues").verified,
+    true,
+  );
+  assert.equal(
+    verifyPassageInText("Patient No. 4 showed higher overall survival after therapy.", "showed higher overall survival after therapy").verified,
+    true,
+    "'No. 4' number abbreviation must not trigger negation false positive",
+  );
+  assert.equal(
+    verifyPassageInText("NO SIGNIFICANT EFFECT ON SURVIVAL IN COHORT A.", "EFFECT ON SURVIVAL IN COHORT A").verified,
+    false,
+    "ALL-CAPS negation heading 'NO SIGNIFICANT EFFECT' must still be rejected",
+  );
+
+  // 3. R7 Decision 1: partial quotes omitting contrasting/negating clauses ("whereas ... did not", "; ... were not")
+  //    return inconclusive, while complete-sentence quotes verify cleanly!
+  const contrastPartial1 = verifyPassageInText(
+    "Treatment significantly increased survival, whereas body weight did not change.",
+    "Treatment significantly increased survival",
+  );
+  assert.equal(contrastPartial1.verified, false);
+  assert.equal(contrastPartial1.inconclusive, true);
+  assert.equal(
+    verifyPassageInText(
+      "Treatment significantly increased survival, whereas body weight did not change.",
+      "Treatment significantly increased survival, whereas body weight did not change.",
+    ).verified,
+    true,
+  );
+  const contrastPartial2 = verifyPassageInText(
+    "Drug X lowered blood pressure by 12 mmHg; liver enzymes were not elevated.",
+    "Drug X lowered blood pressure by 12 mmHg",
+  );
+  assert.equal(contrastPartial2.verified, false);
+  assert.equal(contrastPartial2.inconclusive, true);
+  assert.equal(
+    verifyPassageInText(
+      "Drug X lowered blood pressure by 12 mmHg; liver enzymes were not elevated.",
+      "Drug X lowered blood pressure by 12 mmHg; liver enzymes were not elevated.",
+    ).verified,
+    true,
+  );
+
+  // 4. Expanded scientific abbreviations (approx., Tab., Supp., min., pp., cf., avg.) do not truncate sentence bounds.
+  const abbrevNeg = "Compound X did not raise readout (approx. 5 min. at 37 C, Tab. 2, Supp. 1) in treated wells.";
+  assert.equal(
+    verifyPassageInText(abbrevNeg, "in treated wells").verified,
+    false,
+    "approx./min./Tab./Supp. must not split preceding 'did not' into a separate sentence",
+  );
+
+  // 5. Numeric range dashes ("5-10", "5–10", "5 - 10", "p = 0.01-0.05") vs negative signs ("-5", "- 5").
+  assert.equal(verifyPassageInText("Values ranged from 5–10 mg/L across sites.", "Values ranged from 5-10 mg/L").verified, true);
+  assert.equal(verifyPassageInText("Values ranged from 5 - 10 mg/L across sites.", "Values ranged from 5-10 mg/L").verified, true);
+  assert.equal(verifyPassageInText("Range was 5 - 10 mg/L across treated samples.", "-10 mg/L across treated samples").verified, false);
+  assert.equal(verifyPassageInText("Range was 5 - 10 mg/L across treated samples.", "- 10 mg/L across treated samples").verified, false);
+  assert.equal(verifyPassageInText("Significance spanned p = 0.01-0.05 across cohorts.", "-0.05 across cohorts").verified, false);
+  assert.equal(verifyPassageInText("Mean delta was - 5 units in treated mice.", "Mean delta was -5 units in treated mice").verified, true);
+
+  // 6. Short quotes referencing figureOrTable require the named anchor to actually appear on the page.
+  assert.equal(
+    verifyPassageInText("Values showed OR 1.42 in treated adults without any table label.", "OR 1.42", {
+      figureOrTable: "Table 2",
+    }).verified,
+    false,
+    "Missing Table 2 anchor on page must reject short-quote allowance",
+  );
+  assert.equal(
+    verifyPassageInText("Tab. 2 reports OR 1.42 in treated adults.", "OR 1.42", {
+      figureOrTable: "Table 2",
+    }).verified,
+    true,
+    "Matching Tab. 2 anchor on page must allow short quote",
+  );
+
+  // 7. Conflicting PDF extraction fallbacks never silently verify a quote that an earlier extraction found negated.
+  const conflict = verifyPassageAcrossExtractions(
+    [
+      "Treatment did not increase overall survival across randomized cohorts.",
+      "Treatment increase overall survival across randomized cohorts.",
+    ],
+    "increase overall survival across randomized cohorts",
+  );
+  assert.equal(conflict.verified, false);
+  assert.equal(conflict.inconclusive, true);
+  assert.match(conflict.reason ?? "", /conflicting PDF extraction/i);
+});
+
+test("Duo R1 Builder C: MF #1 sampleIdColumn + unitColumnByInput, MF #12 agent supersedesCheckId + Undo, MF #16 separate web scratch + deny private scratch, SF web scrubbing .txt, SF cutoff_param", async () => {
+  const { rootDir, projectDir, cleanup } = await createTempProject({
+    question: "Does secret_txt_col77 predict response in cohort?",
+    claims: [
+      {
+        id: "clm-main",
+        text: "Treatment shifts assay values.",
+        evidence: [],
+        authoredBy: { actor: "scientist" },
+        createdAt: "2026-12-20T00:00:00Z",
+        updatedAt: "2026-12-20T00:00:00Z",
+      },
+    ],
+  });
+
+  try {
+    // 1. MF #1: Confirmed sampleIdColumn preferred over agent unitColumn + populates unitColumnByInput!
+    const csvContent = "patient_key,row_num,dose,condition,value\nP1,1,2.0,vehicle,10.0\nP2,2,6.0,treated,18.0\nP3,3,2.5,vehicle,10.2\nP4,4,6.5,treated,18.4\n";
+    const csvPath = path.join(projectDir, "sources", "clinical.csv");
+    await writeFile(csvPath, csvContent, "utf8");
+    const csvHash = createHash("sha256").update(csvContent, "utf8").digest("hex");
+
+    // Also add a tab-delimited .txt table for SF Web scrubbing!
+    await writeFile(
+      path.join(projectDir, "sources", "extra-data.txt"),
+      "sample_id\tsecret_txt_col77\tvalue\nS1\t42.1\t10\nS2\t19.4\t18\n",
+      "utf8",
+    );
+
+    const now = "2026-12-20T00:00:00Z";
+    const baseProj = await readProject(projectDir);
+    const failedOldCheck = {
+      id: "chk-old-failed",
+      kind: "data" as const,
+      title: "Earlier failed primary check",
+      role: "primary" as const,
+      verdict: "failed" as const,
+      summary: "Script crashed",
+      declaredInputs: ["clinical.csv"],
+      dataUnit: { unitIds: [], inputHashes: [csvHash], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      authoredBy: { actor: "agent" as const },
+      createdAt: now,
+    };
+    await writeProject(projectDir, {
+      ...baseProj,
+      sourceSamplingRecords: {
+        "clinical.csv": {
+          sourceFile: "clinical.csv",
+          sourceHash: csvHash,
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "clinic_patient_id",
+          sampleIdColumn: "patient_key",
+          cohortId: "clinic-a",
+          confirmedBy: "scientist",
+          confirmedAt: now,
+        },
+      },
+      checks: { "chk-old-failed": failedOldCheck },
+      claims: baseProj.claims.map((c) =>
+        c.id === "clm-main" ? { ...c, evidence: [{ checkId: "chk-old-failed", role: "primary" as const }] } : c,
+      ),
+    });
+
+    // Snapshot BEFORE agent retry so we verify Undo restores cleanly (MF #12)!
+    const snap = await createRunSnapshot(projectDir, "run-before-retry", { runKind: "ask" });
+
+    const runId = "run-r1-retry";
+    const stagingDir = path.join(projectDir, "work", "v2-runs", runId);
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    await writeFile(path.join(stagingDir, "scripts", "chk-retry.py"), TSV_CHECK_SCRIPT.replace(/\\t/g, ","), "utf8");
+    await writeFile(
+      path.join(stagingDir, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-retry",
+            kind: "data",
+            title: "Retried primary check",
+            role: "primary",
+            targetClaimIds: ["clm-main"],
+            supersedesCheckId: "chk-old-failed",
+            declaredInputs: ["clinical.csv"],
+            unitColumn: "row_num", // Should be overridden by confirmed sampleIdColumn "patient_key"!
+            unitKind: "global",
+            scriptFile: "scripts/chk-retry.py",
+            params: { input_file: "clinical.csv", real_cutoff: 4.0 },
+            design: {
+              input_csv: "clinical.csv",
+              value_column: "value",
+              comparison: {
+                kind: "threshold",
+                threshold_column: "dose",
+                cutoff: 4.0,
+                cutoff_param: "bogus_missing_param", // SF Agent instructions: must be dropped!
+              },
+            },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+
+    const ingested = await ingestAgentProposal(
+      projectDir,
+      runId,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+    assert.deepEqual(ingested.addedCheckIds, ["chk-retry"]);
+    await finalizeRunSnapshot(projectDir, snap.snapshotId);
+
+    const afterRetry = await readProject(projectDir);
+    const newChk = afterRetry.checks["chk-retry"]!;
+    // MF #1 assertions
+    assert.equal(newChk.dataUnit.unitColumn, "patient_key", "Confirmed sampleIdColumn must take precedence over agent unitColumn");
+    assert.deepEqual(newChk.dataUnit.unitIds, ["P1", "P2", "P3", "P4"]);
+    assert.deepEqual(newChk.dataUnit.unitColumnByInput, { "clinical.csv": "patient_key" });
+    // SF Agent instructions assertion
+    assert.equal(
+      newChk.design?.comparison.kind === "threshold" ? newChk.design.comparison.cutoff_param : undefined,
+      undefined,
+      "Nonexistent cutoff_param must be dropped",
+    );
+    // MF #12 assertions
+    assert.equal(newChk.supersedesCheckId, "chk-old-failed");
+    assert.deepEqual(newChk.supersedesMeta, { claimId: "clm-main", role: "primary", kind: "data" });
+    assert.equal(afterRetry.checks["chk-old-failed"]?.verdict, "failed", "Old check must never be mutated");
+    const evalAfterRetry = evaluateProject(afterRetry, await readOnDiskCheckHashes(projectDir, afterRetry));
+    const claimEval = evalAfterRetry.claims.find((c) => c.claim.id === "clm-main")!;
+    assert.ok(claimEval.supersededCheckIds?.includes("chk-old-failed"));
+    assert.equal(claimEval.primaryStatus, "observed", "Superseded failed primary check must not hold claim stale");
+
+    // Undo must cleanly remove chk-retry and restore chk-old-failed as the sole check!
+    const undone = await undoFullAutoSnapshot(projectDir, snap.snapshotId);
+    assert.ok(undone.restoredChecksRemoved.includes("chk-retry"));
+    const afterUndo = await readProject(projectDir);
+    assert.equal(afterUndo.checks["chk-retry"], undefined);
+    assert.equal(afterUndo.checks["chk-old-failed"]?.verdict, "failed");
+
+    // 2. MF #16 & SF Web scrubbing: separate v2-web-discovery-workspaces root, deny v2-agent-workspaces, scrub .txt columns!
+    await setAllowWebSearch(projectDir, true);
+    let capturedReq: RunRequest | undefined;
+    let capturedBrief = "";
+    const fake = createFakeAgentProgram("Codex", "gpt-5.4", async (req) => {
+      capturedReq = req;
+      capturedBrief = await readFile(path.join(req.boardFolder, "search-brief.json"), "utf8");
+      const stg = extractStagingDir(req);
+      await writeFile(path.join(stg, "proposal.json"), JSON.stringify({ fetch: [] }), "utf8");
+    });
+    const privateScratch = path.join(rootDir, "app-data", "v2-agent-workspaces");
+    const boardsDir = path.join(rootDir, "boards-root");
+    await mkdir(privateScratch, { recursive: true });
+    await mkdir(boardsDir, { recursive: true });
+    const runner = new V2AgentRunner({
+      agentPrograms: [fake.program],
+      packageCacheFolder: path.join(rootDir, "pkg-cache"),
+      pythonsFolder: path.join(rootDir, "pythons"),
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+      boardsFolder: boardsDir,
+      scratchRootFolder: privateScratch,
+    });
+    const searchRun = await runner.startSearchRun("proj-r1-web", projectDir, {
+      recommendOnly: true,
+      kind: "papers",
+      query: "secret_txt_col77 clinical outcomes",
+    });
+    await searchRun.done;
+    await runner.close();
+
+    assert.ok(capturedReq, "Expected Turn A request");
+    assert.equal(capturedReq.webAccess, true);
+    assert.ok(
+      capturedReq.boardFolder.includes("v2-web-discovery-workspaces"),
+      `Web discovery workspace must live under v2-web-discovery-workspaces (got ${capturedReq.boardFolder})`,
+    );
+    assert.equal(
+      path.relative(privateScratch, capturedReq.boardFolder).startsWith(".."),
+      true,
+      "Web discovery workspace must be separate from private v2-agent-workspaces",
+    );
+    assert.ok(
+      capturedReq.denyReadFolders?.some((d) => d.endsWith("v2-agent-workspaces")),
+      "denyReadFolders must explicitly deny private analysis v2-agent-workspaces root",
+    );
+    assert.ok(
+      capturedReq.denyReadFolders?.some((d) => d.endsWith("boards-root")),
+      "denyReadFolders must explicitly deny boardsFolder",
+    );
+    assert.equal(
+      capturedBrief.includes("secret_txt_col77"),
+      false,
+      "Column name from content-verified tabular .txt file must be scrubbed before Turn A web search",
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Duo R2 Builder C: MF #10a-f passage negation rules & SF contrasting-clause quotation preservation", () => {
+  // MF #10a: absence / weak-evidence cues rejected
+  const weakEvidenceCases = [
+    "We found little evidence that treatment increased survival across sites.",
+    "There was no evidence that treatment increased survival across sites.",
+    "The cohort provided insufficient evidence that treatment increased survival across sites.",
+    "Due to lack of evidence that treatment increased survival across sites, dosing stopped.",
+    "Prior studies lacked evidence that treatment increased survival across sites.",
+    "Authors reported scant evidence that treatment increased survival across sites.",
+    "Only limited evidence that treatment increased survival across sites was observed.",
+    "There was weak evidence that treatment increased survival across sites.",
+    "The randomized trial failed to show that treatment increased survival across sites.",
+    "Subsequent analysis failed to demonstrate that treatment increased survival across sites.",
+    "Investigators failed to find that treatment increased survival across sites.",
+    "Our analysis did not support that treatment increased survival across sites.",
+    "This dataset does not support that treatment increased survival across sites.",
+  ];
+  for (const s of weakEvidenceCases) {
+    const res = verifyPassageInText(s, "treatment increased survival across sites");
+    assert.equal(res.verified, false, `MF #10a must reject weak/absent evidence: ${s}`);
+    assert.equal(res.negationDetected, true, `MF #10a must flag negationDetected for: ${s}`);
+  }
+
+  // MF #10b: post-quote / sentence-level refutation cues rejected even in "The hypothesis that <quote> was rejected."
+  const postRefutationCases = [
+    "The hypothesis that treatment increased survival in adults was rejected.",
+    "Claims that treatment increased survival in adults were rejected by independent review.",
+    "The model stating treatment increased survival in adults is rejected at alpha = 0.05.",
+    "Assumptions that treatment increased survival in adults are rejected in the sensitivity audit.",
+    "The hypothesis that treatment increased survival in adults was refuted.",
+    "Earlier reports that treatment increased survival in adults were refuted.",
+    "The proposal that treatment increased survival in adults was disproved.",
+    "The claim that treatment increased survival in adults was disproven.",
+    "The idea that treatment increased survival in adults was not supported.",
+    "Claims that treatment increased survival in adults were not supported.",
+    "The possibility that treatment increased survival in adults was ruled out.",
+    "Hypotheses that treatment increased survival in adults were ruled out.",
+    "The finding that treatment increased survival in adults could not be confirmed.",
+    "The report that treatment increased survival in adults was not confirmed.",
+    "The signal that treatment increased survival in adults was not replicated.",
+    "The trend that treatment increased survival in adults did not hold in cohort B.",
+    "The assertion that treatment increased survival in adults was false.",
+    "The conjecture that treatment increased survival in adults proved false.",
+  ];
+  for (const s of postRefutationCases) {
+    const res = verifyPassageInText(s, "treatment increased survival in adults");
+    assert.equal(res.verified, false, `MF #10b must reject post-quote refutation: ${s}`);
+    assert.equal(res.negationDetected, true, `MF #10b must flag negationDetected for: ${s}`);
+  }
+
+  // MF #10c: nonsignificantly and non-significantly caught
+  for (const adv of ["nonsignificantly", "non-significantly"]) {
+    const s = `Treatment ${adv} increased overall survival in the phase 2 cohort.`;
+    const res = verifyPassageInText(s, "increased overall survival in the phase 2 cohort");
+    assert.equal(res.verified, false, `MF #10c must reject "${adv}"`);
+    assert.equal(res.negationDetected, true, `MF #10c must flag negationDetected for "${adv}"`);
+  }
+
+  // MF #10d: single-letter genus/initial abbreviations do NOT truncate sentence boundaries
+  const genusCases: Array<{ source: string; quote: string }> = [
+    { source: "Compound X did not inhibit S. aureus biofilm formation in vitro.", quote: "aureus biofilm formation in vitro" },
+    { source: "Treatment did not reduce E. coli colony counts in mice.", quote: "coli colony counts in mice" },
+    { source: "Compound X did not extend C. elegans median lifespan.", quote: "elegans median lifespan" },
+    { source: "Intervention did not alter D. melanogaster larval survival.", quote: "melanogaster larval survival" },
+    { source: "Drug A did not upregulate H. sapiens target transcripts.", quote: "sapiens target transcripts" },
+  ];
+  for (const { source, quote } of genusCases) {
+    const res = verifyPassageInText(source, quote);
+    assert.equal(res.verified, false, `MF #10d must not split sentence at genus dot: ${source}`);
+    assert.equal(res.negationDetected, true, `MF #10d must preserve preceding negation across genus dot: ${source}`);
+  }
+
+  // MF #10e: ALL-CAPS heading "NO SIGNIFICANT EFFECT ON SURVIVAL IN COHORT A" treats NO as negation,
+  // while nitric-oxide biological terms ("NO SYNTHASE ...", "NO levels ...") remain non-negation!
+  const allCapsNeg = verifyPassageInText(
+    "NO SIGNIFICANT EFFECT ON SURVIVAL IN COHORT A",
+    "SIGNIFICANT EFFECT ON SURVIVAL IN COHORT A",
+  );
+  assert.equal(allCapsNeg.verified, false, "MF #10e must reject quote omitting ALL-CAPS NO negation");
+  assert.equal(allCapsNeg.negationDetected, true, "MF #10e must classify ALL-CAPS NO heading as definite negation");
+
+  const nitricOxideAllCaps = verifyPassageInText(
+    "NO SYNTHASE ACTIVITY INCREASED IN COHORT A",
+    "SYNTHASE ACTIVITY INCREASED IN COHORT A",
+  );
+  assert.equal(nitricOxideAllCaps.verified, true, "MF #10e must keep nitric-oxide 'NO SYNTHASE' as non-negation");
+
+  const nitricOxideMixed = verifyPassageInText(
+    "Endothelial NO levels increased overall vasodilation across treated patients.",
+    "levels increased overall vasodilation across treated patients",
+  );
+  assert.equal(nitricOxideMixed.verified, true, "MF #10e must keep 'NO levels' as nitric oxide");
+
+  // MF #10f: across extractions, an earlier AMBIGUOUS/inconclusive reading must NEVER be silently upgraded to verified!
+  const ambThenClean = verifyPassageAcrossExtractions(
+    [
+      "Although prior reports lacked consensus, treatment increased overall survival across cohorts.",
+      "Treatment increased overall survival across cohorts.",
+    ],
+    "treatment increased overall survival across cohorts",
+  );
+  assert.equal(ambThenClean.verified, false, "MF #10f must NOT upgrade earlier ambiguous reading to verified");
+  assert.equal(ambThenClean.inconclusive, true);
+  assert.match(ambThenClean.reason ?? "", /conflicting PDF extraction readings/i);
+
+  // Precedence negated > ambiguous when both appear without a verified reading
+  const ambThenNeg = verifyPassageAcrossExtractions(
+    [
+      "Although prior reports lacked consensus, treatment increased overall survival across cohorts.",
+      "We did not observe that treatment increased overall survival across cohorts.",
+    ],
+    "treatment increased overall survival across cohorts",
+  );
+  assert.equal(ambThenNeg.verified, false);
+  assert.equal(ambThenNeg.negationDetected, true, "MF #10f must preserve negated > ambiguous precedence");
+
+  // R7 Decision 1: partial quote omitting contrasting clause (", but did not affect tumor volume") returns inconclusive,
+  // while quoting the complete sentence verifies cleanly!
+  const contrastingSeparateOutcome = verifyPassageInText(
+    "Treatment increased survival, but did not affect tumor volume.",
+    "Treatment increased survival",
+  );
+  assert.equal(contrastingSeparateOutcome.verified, false);
+  assert.equal(contrastingSeparateOutcome.inconclusive, true);
+  assert.equal(
+    verifyPassageInText(
+      "Treatment increased survival, but did not affect tumor volume.",
+      "Treatment increased survival, but did not affect tumor volume.",
+    ).verified,
+    true,
+  );
+});
+
+test("Duo R3 Builder C: MF #8a/b/c, Decision 1 hedging/complete-sentence policy, and SF null-hypothesis rejection", () => {
+  // 1. MF #8a: ", but not significantly." MUST be rejected as negated.
+  const res8a = verifyPassageInText(
+    "Treatment increased survival, but not significantly.",
+    "Treatment increased survival",
+  );
+  assert.equal(res8a.verified, false, "MF #8a must reject ', but not significantly.'");
+  assert.equal(res8a.negationDetected, true, "MF #8a must classify ', but not significantly.' as negationDetected");
+
+  // 2. MF #8b: ", but our data did not support it." MUST be rejected as negated.
+  const res8b = verifyPassageInText(
+    "We hypothesized that treatment increased survival, but our data did not support it.",
+    "treatment increased survival",
+  );
+  assert.equal(res8b.verified, false, "MF #8b must reject ', but our data did not support it.'");
+  assert.equal(res8b.negationDetected, true, "MF #8b must classify ', but our data did not support it.' as negationDetected");
+
+  // 3. MF #8c: "We found NO significant improvement in overall survival." MUST be rejected as negated,
+  //    and source-page letter case (not proposed quote case) must govern NO evaluation.
+  const res8c = verifyPassageInText(
+    "We found NO significant improvement in overall survival.",
+    "significant improvement in overall survival",
+  );
+  assert.equal(res8c.verified, false, "MF #8c must reject uppercase 'NO' before lowercase 'significant'");
+  assert.equal(res8c.negationDetected, true, "MF #8c must classify uppercase 'NO significant' as negationDetected");
+
+  const res8cLowercaseQuote = verifyPassageInText(
+    "NO SIGNIFICANT EFFECT ON SURVIVAL IN COHORT A",
+    "significant effect on survival in cohort a",
+  );
+  assert.equal(res8cLowercaseQuote.verified, false, "MF #8c must use source page case, not quote case");
+  assert.equal(res8cLowercaseQuote.negationDetected, true);
+
+  // Positive-evidence nitric oxide still verifies cleanly:
+  assert.equal(
+    verifyPassageInText(
+      "Nitric oxide (NO) levels increased vasodilation across treated patients.",
+      "levels increased vasodilation across treated patients",
+    ).verified,
+    true,
+  );
+
+  // 4. Decision 1: hedging / uncertainty frames MUST return inconclusive (not verified).
+  const resHedging1 = verifyPassageInText(
+    "It remains unclear whether treatment increased survival.",
+    "treatment increased survival",
+  );
+  assert.equal(resHedging1.verified, false, "Decision 1 must not verify quote inside 'It remains unclear whether ...'");
+  assert.equal(resHedging1.inconclusive, true, "Decision 1 must return inconclusive for hedging/uncertainty frame");
+
+  const resHedging2 = verifyPassageInText(
+    "Whether treatment increased survival remains unclear.",
+    "treatment increased survival",
+  );
+  assert.equal(resHedging2.verified, false);
+  assert.equal(resHedging2.inconclusive, true);
+
+  const resHedging3 = verifyPassageInText(
+    "It is uncertain whether treatment increased survival.",
+    "treatment increased survival",
+  );
+  assert.equal(resHedging3.verified, false);
+  assert.equal(resHedging3.inconclusive, true);
+
+  // 5. SF Quotations wrongly rejected: "the null hypothesis was rejected" / "H0 was rejected" MUST verify!
+  const resNullRej = verifyPassageInText(
+    "Treatment increased survival, and the null hypothesis was rejected.",
+    "Treatment increased survival",
+  );
+  assert.equal(resNullRej.verified, true, "SF must exempt 'the null hypothesis was rejected' from refutation");
+
+  const resH0Rej = verifyPassageInText(
+    "Treatment increased survival, and H0 was rejected at alpha 0.05.",
+    "Treatment increased survival",
+  );
+  assert.equal(resH0Rej.verified, true, "SF must exempt 'H0 was rejected' from refutation");
+
+  // Meanwhile "the null hypothesis was NOT rejected" MUST still be rejected!
+  const resNullNotRej = verifyPassageInText(
+    "Treatment increased survival, and the null hypothesis was not rejected.",
+    "Treatment increased survival",
+  );
+  assert.equal(resNullNotRej.verified, false, "Negated null-hypothesis rejection must still fail");
+});
+
+test("Duo R4 Builder C: MF #12a leading subordinate non-significance, MF #12b scope qualification inconclusive, MF #12c surroundingContext & inconclusiveReason persistence, SF different-subject contrasts, citation boundaries, and universal PASSAGE_QUOTE_STYLE_RULE", async () => {
+  // 1. MF #12a: NEVER drop/strip leading subordinate clauses containing negation or non-significance!
+  for (const source of [
+    "While the difference did not reach significance, treatment increased survival.",
+    "Although the difference did not reach significance, treatment increased survival.",
+    "Though the effect was not statistically significant, treatment increased survival.",
+    "Even though overall benefit was not significant, treatment increased survival.",
+  ]) {
+    const res = verifyPassageInText(source, "treatment increased survival");
+    assert.equal(res.verified, false, `MF #12a must NOT verify quote stripping leading clause in: ${source}`);
+  }
+  // Quoting the full sentence verifies cleanly:
+  const full12a = verifyPassageInText(
+    "While the difference did not reach significance, treatment increased survival.",
+    "While the difference did not reach significance, treatment increased survival.",
+  );
+  assert.equal(full12a.verified, true);
+  assert.ok(full12a.surroundingContext?.includes("While the difference did not reach significance"));
+
+  // 2. MF #12b: Scope qualification repeating the same outcome/verb stem for another subgroup/species
+  //    MUST return inconclusive (never strip and verify)!
+  const res12b = verifyPassageInText(
+    "Treatment improved survival in mice, but did not improve survival in humans.",
+    "Treatment improved survival",
+  );
+  assert.equal(res12b.verified, false, "MF #12b must NOT verify scope-qualified quote");
+  assert.equal(res12b.inconclusive, true, "MF #12b must mark scope qualification as inconclusive");
+  assert.ok(res12b.surroundingContext?.includes("did not improve survival in humans"));
+
+  // R7 Decision 1: partial quote omitting contrasting clause returns inconclusive; full sentence verifies cleanly!
+  const separateOutcomePartial = verifyPassageInText(
+    "Treatment increased survival, but did not affect tumor volume.",
+    "Treatment increased survival",
+  );
+  assert.equal(separateOutcomePartial.verified, false);
+  assert.equal(separateOutcomePartial.inconclusive, true);
+  assert.equal(
+    verifyPassageInText(
+      "Treatment increased survival, but did not affect tumor volume.",
+      "Treatment increased survival, but did not affect tumor volume.",
+    ).verified,
+    true,
+  );
+
+  // 3. R7 Decision 1: partial quotes omitting ", whereas ..." return inconclusive; complete sentences verify cleanly!
+  for (const source of [
+    "Drug A increased survival, whereas Drug B did not.",
+    "Drug A increased survival, whereas Placebo did not.",
+    "Drug A increased survival, whereas Control did not.",
+    "Drug A increased survival, whereas Vehicle had no effect.",
+  ]) {
+    const partial = verifyPassageInText(source, "Drug A increased survival");
+    assert.equal(partial.verified, false, `Partial quote omitting contrast must not verify: ${source}`);
+    assert.equal(partial.inconclusive, true, `Partial quote omitting contrast must be inconclusive: ${source}`);
+    const full = verifyPassageInText(source, source);
+    assert.equal(full.verified, true, `Complete-sentence quote must verify cleanly: ${source}`);
+  }
+
+  // 4. SF Quotations: sentence boundaries before superscript/bracketed citation numbers!
+  for (const source of [
+    "Earlier pilot therapy did not improve survival.12 Drug B increased survival in adults.",
+    "Earlier pilot therapy did not improve survival.[12] Drug B increased survival in adults.",
+    "Earlier pilot therapy did not improve survival.12,13 Drug B increased survival in adults.",
+    "Drug B increased survival in adults.12 Earlier pilot therapy did not improve survival.",
+  ]) {
+    const res = verifyPassageInText(source, "Drug B increased survival in adults");
+    assert.equal(res.verified, true, `SF citation boundary must isolate adjacent sentences in: ${source}`);
+  }
+
+  // 5. MF #12c: Persist passage.surroundingContext AND passage.inconclusiveReason on created passage checks!
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r4-passage-ctx-"));
+  try {
+    const projectDir = path.join(root, "proj");
+    await createProjectFolder(projectDir, {
+      id: "proj-r4-passage",
+      title: "Passage Context Test",
+      question: "Does treatment improve survival?",
+      scopeNotes: "",
+    });
+    const noteText = [
+      "Background: prior trial.12",
+      "Drug A increased survival in adults, whereas Placebo did not.",
+      "Treatment improved survival in mice, but did not improve survival in humans.",
+    ].join(" ");
+    await writeFile(path.join(projectDir, "sources", "paper.txt"), noteText, "utf8");
+
+    const now = new Date().toISOString();
+    const baseProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProj,
+      claims: [
+        {
+          id: "clm-p1",
+          text: "Treatment improves survival.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const runId = "run-r4-passage-ctx";
+    const stagingDir = path.join(projectDir, "work", "v2-runs", runId);
+    await mkdir(stagingDir, { recursive: true });
+    await writeFile(
+      path.join(stagingDir, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-pass-verified",
+            kind: "passage",
+            title: "Verified drug A quote",
+            role: "primary",
+            verdict: "supports",
+            summary: "Drug A increased survival.",
+            targetClaimIds: ["clm-p1"],
+            declaredInputs: ["paper.txt"],
+            passage: {
+              sourceFile: "paper.txt",
+              page: 1,
+              quote: "Drug A increased survival in adults, whereas Placebo did not.",
+            },
+          },
+          {
+            id: "chk-pass-inconclusive",
+            kind: "passage",
+            title: "Scope-qualified quote",
+            role: "context",
+            verdict: "supports",
+            summary: "Treatment improved survival.",
+            targetClaimIds: ["clm-p1"],
+            declaredInputs: ["paper.txt"],
+            passage: {
+              sourceFile: "paper.txt",
+              page: 1,
+              quote: "Treatment improved survival",
+            },
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+
+    const ingested = await ingestAgentProposal(
+      projectDir,
+      runId,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+    assert.deepEqual(ingested.addedCheckIds.sort(), ["chk-pass-inconclusive", "chk-pass-verified"]);
+    const afterProj = await readProject(projectDir);
+    const verifiedChk = afterProj.checks["chk-pass-verified"];
+    assert.ok(verifiedChk?.passage);
+    assert.equal(verifiedChk.verdict, "supports");
+    assert.ok(
+      verifiedChk.passage.surroundingContext?.includes("Drug A increased survival in adults"),
+      `MF #12c: verified passage must persist surroundingContext (got ${JSON.stringify(verifiedChk.passage.surroundingContext)})`,
+    );
+    assert.equal(verifiedChk.passage.inconclusiveReason, undefined);
+
+    const incChk = afterProj.checks["chk-pass-inconclusive"];
+    assert.ok(incChk?.passage);
+    assert.equal(incChk.verdict, "inconclusive");
+    assert.ok(
+      incChk.passage.surroundingContext?.includes("did not improve survival in humans"),
+      `MF #12c: inconclusive passage must persist surroundingContext (got ${JSON.stringify(incChk.passage.surroundingContext)})`,
+    );
+    assert.ok(
+      typeof incChk.passage.inconclusiveReason === "string" && incChk.passage.inconclusiveReason.length > 0,
+      `MF #12c: inconclusive passage must persist inconclusiveReason (got ${JSON.stringify(incChk.passage.inconclusiveReason)})`,
+    );
+
+    // 6. SF Quotations: ALL quotation-capable prompts in agent-prompts.ts must include PASSAGE_QUOTE_STYLE_RULE!
+    const evalProj = evaluateProject(afterProj, await readOnDiskCheckHashes(projectDir, afterProj));
+    const evalClaim = evalProj.claims[0]!;
+    const dummyCsvProfile = {
+      fileName: "data.csv",
+      rowCount: 10,
+      columns: [{ name: "x", numericFraction: 1, nonEmptyCount: 10, distinctCount: 10, sampleValues: ["1"] }],
+    };
+    const promptsToCheck: Array<[string, string]> = [
+      ["intake-blank", createIntakePrompt("", "", ["paper.pdf"])],
+      ["intake-papers", createIntakePrompt("Q?", "", ["paper.pdf"])],
+      ["intake-mixed", createIntakePrompt("Q?", "", ["data.csv", "paper.pdf"], { csvProfiles: [dummyCsvProfile] })],
+      ["break-it", createBreakItPrompt(evalClaim, Object.values(afterProj.checks), "Cross-provider note")],
+      ["rivals", createRivalsPrompt(evalClaim, afterProj, [dummyCsvProfile])],
+      ["ask-mixed", createAskPrompt("Check paper", "ask", afterProj, evalProj, [], { csvProfiles: [dummyCsvProfile] })],
+      ["literature", createAskPrompt("Check literature", "literature", afterProj, evalProj, [])],
+      ["hypothesis-mixed", createHypothesisPrompt("X causes Y", afterProj, evalProj, [], { csvProfiles: [dummyCsvProfile] })],
+      ["hypothesis-papers", createHypothesisPrompt("X causes Y", afterProj, evalProj, [])],
+      ["papers-comparison", createPapersComparisonPrompt(afterProj, evalProj, [])],
+      ["read-new-sources-mixed", createReadNewSourcesPrompt(afterProj, evalProj, ["data.csv", "paper.pdf"], [{ name: "data.csv", sizeBytes: 100, kind: "csv", summary: "CSV" }])],
+      ["search-analysis", createSearchAnalysisPrompt(afterProj, evalProj, [{ relPath: "fetched/p.pdf", kind: "paper", title: "P", finalUrl: "https://example.org/p.pdf", reason: "test" }], [])],
+      ["worker-data", createWorkerTaskPrompt(afterProj, { id: "w1", title: "Data", goal: "Check", kind: "data", estimatedSpeed: "fast" }, [], ["data.csv", "paper.pdf"], { csvProfiles: [dummyCsvProfile] })],
+      ["worker-papers", createWorkerTaskPrompt(afterProj, { id: "w2", title: "Papers", goal: "Check", kind: "papers", estimatedSpeed: "fast" }, [], ["paper.pdf"])],
+    ];
+    for (const [label, promptText] of promptsToCheck) {
+      assert.ok(
+        promptText.includes("Quote complete sentences verbatim"),
+        `SF Quotations: prompt "${label}" must include PASSAGE_QUOTE_STYLE_RULE`,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

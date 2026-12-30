@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Linux — typecheck, build, verify bundle, and test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js >= 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install Linux sandbox and PDF dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils bubblewrap socat python3 python3-pip
+
+      - name: Configure and verify Ubuntu AppArmor profile for bwrap
+        run: |
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+            printf 'abi <abi/4.0>,\n\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Install Python Playwright, Chromium, and uv
+        run: |
+          python3 -m pip install --break-system-packages playwright==1.62.0 uv==0.11.16
+          python3 -m playwright install --with-deps chromium
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run full verification gate
+        run: npm run check
+
+  check-macos:
+    name: macOS — typecheck, build, verify bundle, and test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js >= 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install macOS PDF tools (poppler)
+        run: brew install poppler
+
+      - name: Install Python Playwright, Chromium, and uv
+        run: |
+          python3 -m pip install playwright==1.62.0 uv==0.11.16
+          python3 -m playwright install chromium
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run full verification gate
+        run: npm run check

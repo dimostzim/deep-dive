@@ -3,7 +3,12 @@
 // tiny paper, so Figure 1 of the tiny paper can be recreated from it. The real-run test uses it as a source.
 
 import { writeFile } from "node:fs/promises";
-import { STRAINS } from "./tiny-paper.ts";
+
+const STRAINS = [
+  { name: "A", doublingMinutes: 42, lagHours: 1.5 },
+  { name: "B", doublingMinutes: 51, lagHours: 2.0 },
+  { name: "C", doublingMinutes: 60, lagHours: 3.5 },
+] as const;
 
 const CULTURES = [1, 2, 3];
 const HOURS = Array.from({ length: 21 }, (_, index) => index * 0.5);

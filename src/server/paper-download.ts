@@ -13,7 +13,7 @@ import type { Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import type { DownloadedSourceKind } from "../shared/api.ts";
-import { parseHttpUrl } from "../shared/card-record.ts";
+import { parseHttpUrl } from "../shared/url.ts";
 
 export interface PaperDownloadOptions {
   /** Overall time limit for the download, including redirects and following a landing page's PDF link. */

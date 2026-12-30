@@ -19,8 +19,8 @@ const CHECK_TEXT = "Deep Dive checks its PDF tools";
 const APP_START_TIMEOUT_MS = 30_000;
 /** Longer than the app's own bound on closing its server on quit. */
 const APP_QUIT_TIMEOUT_MS = 15_000;
-/** A PDF tool reads the one-page check PDF in well under a second; one held by macOS on its prompt would wait for ever. */
-const TOOL_TIMEOUT_MS = 20_000;
+/** Cold macOS syspolicyd scanning of ~49 freshly written poppler dylibs can take ~50 s on first run (subsequent runs take <50 ms); a tool held by macOS on a Gatekeeper prompt waits forever. */
+const TOOL_TIMEOUT_MS = 90_000;
 /** The mark that a browser puts on a downloaded file, as Safari writes it. */
 const QUARANTINE = { name: "com.apple.quarantine", value: "0081;6b1d8d14;Safari;" };
 

@@ -4,9 +4,19 @@ Deep Dive helps you investigate research questions using papers and data. Start 
 
 It reads papers, runs Python analyses in parallel, and can search the web for relevant papers and public datasets.
 
-The **Answer** summarises what the evidence shows. Each entry in **Findings** comes from a data analysis (with runnable Python code and figures) or from a paper (with verified quotes and page numbers). In **Hypotheses**, you can propose explanations, edit follow-up tests and run them.
+The **Answer** summarises what the evidence shows (and is marked **out of date** with a **Refresh Answer** action whenever linked findings are dismissed, edited, or lose a source). Each entry in **Findings** comes from a data analysis (with runnable Python code and figures) or from a paper (with verified quotes and page numbers). In **Hypotheses**, you can propose explanations, edit follow-up tests and run them.
 
-You can stress-test findings, change parameters and rerun analyses without using AI, or undo the last run in one click. Export produces a standalone paper-style report (`DRAFT.html` and `DRAFT.md`) alongside the code, figures, data and a `python3 run_all.py` script that reproduces and verifies every result.
+You can stress-test findings, change parameters and rerun analyses without using AI, or undo the last run in one click. Export produces a standalone paper-style report (`DRAFT.html` with explicitly labeled **original exported figures**, and `DRAFT.md`) alongside the code, figures, data and a `python3 run_all.py` script that reproduces and verifies every data check.
+
+## Evidence rules and limitations
+
+- **Measured data vs literature vs simulations**: Only eligible measured data checks (`evidenceSourceKind: "measured"` with non-empty verified tabular or binary scientific data inputs linked as `primary` or `replication`) can confer **Supported** or **Replicated**. Paper-only findings display as **Reported** (or **Papers disagree** when distinct papers conflict). Checks tagged as `"simulation"` or `"published-values"`, zero-input checks, notes-only checks, and auxiliary-only checks (`control`, `break-it`, `context`) never confer measured-data **Supported** or **Replicated**.
+- **Replicated requires scientist-confirmed independent sampling**: **Replicated** requires at least two independent eligible measured datasets with scientist-confirmed sampling records (matching each file's exact SHA-256 hash, distinct cohort/population, and comparable non-overlapping sample IDs) plus healthy passing stress-tests. Untargeted stress tests (without an active `targetCheckId`) count toward **Replicated** only when they share at least one verified measured data file (matching normalized path and SHA-256 hash) with an active supporting primary or replication check; sharing only a PDF or notes file does not qualify. Without confirmed records or a qualifying stress test, multi-file findings stay **Supported** with an explanation.
+- **Edited findings**: Substantive edits to finding wording withhold **Supported** / **Replicated** as **Needs confirmation** until you confirm that the exact wording matches the current evidence shown.
+- **Exploratory predictions and script verdicts**: All current numeric predictions (`predicts`) are labeled **exploratory** (no prespecified status is assigned without a trusted pre-inspection record). Without `predicts`, analysis scripts supply their own verdict, and exploratory analyses carry no global multiple-testing correction.
+- **Staging hash limitation**: Check staging hashes verify which source files entered the sandbox, not that a Python script read every declared file.
+- **Replay boundaries (`run_all.py`)**: Standalone replay runs outside the desktop OS sandbox, re-executes data checks with per-check lockfile and figure verification, reports any `not_bundled` PDFs separately, and does not re-verify PDF passage quotes.
+- **Existing projects (v1.4 migration)**: Older projects load cleanly, though some findings may shift to stricter labels (for example, passage-only or unconfirmed multi-file **Replicated** findings shifting to **Reported** or **Supported**, and auxiliary-only data findings shifting to **Untested**).
 
 ## How it runs
 

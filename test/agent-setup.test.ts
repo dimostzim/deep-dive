@@ -28,7 +28,7 @@ import type { AgentProgram, RunningSetup } from "../src/agent-programs/agent-pro
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import { SetupConflict, SetupController } from "../src/server/setup-controller.ts";
-import type { AgentProgramReport, AgentProgramSetupReport, BoardReport } from "../src/shared/api.ts";
+import type { AgentProgramReport, AgentProgramSetupReport } from "../src/shared/api.ts";
 import { countProcessesRunning, waitUntilGone } from "./stand-in-helpers.ts";
 
 const STAND_IN_CLAUDE = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
@@ -86,7 +86,6 @@ async function startHarness(
     settingsFile: path.join(dataFolder, "settings.json"),
     rendererFolder,
     agentPrograms,
-    cardCheckIntervalMs: 500,
     openSourcePage: async () => {},
     openExternalLink: async (url) => {
       openedExternalLinks.push(url);
@@ -285,21 +284,16 @@ echo "Done installing"
   });
   const harness = await startHarness([claude]);
 
-  // Create a board so we can verify the board's status line and folder stay untouched during setup.
+  // Create a v2 project so we can verify the project's state and folder stay untouched during setup.
   const sourceFile = path.join(tempFolder, "notes.txt");
   await writeFile(sourceFile, "sample source\n");
-  const created = await harness.fetchJson<BoardReport>("/api/boards", {
+  const created = await harness.fetchJson<{ evaluated: { project: { id: string } } }>("/api/v2/projects", {
     method: "POST",
-    body: JSON.stringify({ name: "Setup Check", sourcePaths: [sourceFile], interestLine: "" }),
+    body: JSON.stringify({ title: "Setup Check", question: "Test question?", sourcePaths: [sourceFile], startIntake: false }),
   });
   assert.equal(created.status, 201);
-  // Wait for the initial run (which fails because Claude is not installed) to finish before installing.
-  for (let i = 0; i < 50; i++) {
-    const check = await harness.fetchJson<BoardReport>(`/api/boards/${encodeURIComponent(created.body.id)}`);
-    if (check.body.run === null && !check.body.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) break;
-    await new Promise((r) => setTimeout(r, 40));
-  }
-  const boardBefore = (await harness.fetchJson<BoardReport>(`/api/boards/${encodeURIComponent(created.body.id)}`)).body;
+  const projectId = created.body.evaluated.project.id;
+  const projectBefore = (await harness.fetchJson<{ activeRuns: unknown[] }>(`/api/v2/projects/${encodeURIComponent(projectId)}`)).body;
 
   const initialReports = (await harness.fetchJson<AgentProgramReport[]>("/api/agent-programs")).body;
   assert.equal(initialReports[0]!.setupAction, "install");
@@ -322,10 +316,10 @@ echo "Done installing"
   assert.equal(refreshed[0]!.setupAction, null);
   assert.equal(refreshed[0]!.models.length, 2);
 
-  // Neither the board status line, board folder, SSE events, nor console logs saw the installer URL/token or install progress.
-  const boardAfter = (await harness.fetchJson<BoardReport>(`/api/boards/${encodeURIComponent(created.body.id)}`)).body;
-  assert.equal(boardAfter.run, null);
-  assert.equal(boardAfter.endOfRunMessage, boardBefore.endOfRunMessage);
+  // Neither the project state, project folder, SSE events, nor console logs saw the installer URL/token or install progress.
+  const projectAfter = (await harness.fetchJson<{ activeRuns: unknown[] }>(`/api/v2/projects/${encodeURIComponent(projectId)}`)).body;
+  assert.deepEqual(projectAfter.activeRuns, []);
+  assert.deepEqual(projectAfter.activeRuns, projectBefore.activeRuns);
   const allCombined = JSON.stringify(events) + harness.consoleOutput.join("\n") + (await readAllFilesText(harness.boardsFolder));
   assert.doesNotMatch(allCombined, /INSTALL-SECRET-TOKEN|claude\.ai\/releases/);
 });
@@ -955,22 +949,31 @@ STAND_IN_VARIANT=signed-out exec "${STAND_IN_CODEX}" "$@"
 `,
   );
 
-  const codex = new CodexConnection(standIn, { stopGraceMs: STOP_GRACE_MS, setup: { signInTimeoutMs: 5000 } });
+  let loginCallbackAt: number | undefined;
+  const codex = new CodexConnection(standIn, { stopGraceMs: STOP_GRACE_MS, setup: { signInTimeoutMs: 8000 } });
   const harness = await startHarness([codex], {
     onOpenSignInLink: async () => {
+      loginCallbackAt = Date.now();
       await new Promise((resolve) => setTimeout(resolve, 80));
     },
   });
 
-  const startedAt = Date.now();
   const started = await harness.fetchJson<AgentProgramSetupReport>("/api/agent-programs/Codex/setup", {
     method: "POST",
     body: JSON.stringify({ action: "sign-in" }),
   });
   const events = await harness.collectSse(`/api/agent-programs/Codex/setup/${started.body.operationId}/events`);
-  const elapsedMs = Date.now() - startedAt;
-  assert.equal(events.at(-1)!.phase, "failed");
-  assert.ok(elapsedMs < 2000, `Expected prompt failure, took ${elapsedMs} ms`);
+  const completedAt = Date.now();
+  assert.ok(loginCallbackAt !== undefined, "Expected onOpenSignInLink callback to run");
+  const elapsedFromCallbackMs = completedAt - loginCallbackAt;
+  const final = events.at(-1)!;
+  assert.equal(final.phase, "failed");
+  assert.match(final.message, /stopped before sign-in finished/i, `Expected early-exit message, got: ${final.message}`);
+  assert.doesNotMatch(final.message, /timed out/i, `Expected early exit rather than timeout, got: ${final.message}`);
+  assert.ok(
+    elapsedFromCallbackMs < 2000,
+    `Expected prompt early-exit failure from login callback (< 2000 ms vs 8000 ms timeout), took ${elapsedFromCallbackMs} ms`,
+  );
 
   const closeStart = Date.now();
   await harness.close();
@@ -1198,4 +1201,50 @@ test("SetupController drops running handles and retains only plain final reports
   await controller.cancel("Stub-succeed", op1.operationId);
   assert.equal(submitCalls, 3);
   assert.equal(cancelCalls, 1);
+});
+
+test("keeping setup SSE stream connected (popover closed without Cancel) keeps setup running until explicit Cancel or completion", async () => {
+  const marker = String(9250 + (process.pid % 150));
+  const installer = await writeScript(
+    path.join(tempFolder, `background-install-${marker}.sh`),
+    `#!/bin/sh
+trap '' TERM
+perl -e 'setpgrp(0,0); exec "sleep", "${marker}"' &
+echo "Installing in background"
+sleep 60
+`,
+  );
+  const claude = new ClaudeCodeConnection(path.join(tempFolder, "no-claude-bg"), {
+    stopGraceMs: STOP_GRACE_MS,
+    setup: { installCommand: { command: installer, args: [] } },
+  });
+  const harness = await startHarness([claude]);
+
+  const started = await harness.fetchJson<AgentProgramSetupReport>("/api/agent-programs/Claude%20Code/setup", {
+    method: "POST",
+    body: JSON.stringify({ action: "install" }),
+  });
+  assert.equal(started.status, 201);
+
+  // Keep SSE connected (simulating closing the picker popover while useAgentProgramSetup preserves the stream).
+  const ssePromise = harness.collectSse(`/api/agent-programs/Claude%20Code/setup/${started.body.operationId}/events`);
+  await waitUntilProcessRunning(`sleep ${marker}`);
+
+  // Setup remains active on the server until explicit Cancel (DELETE).
+  const midReport = await harness.fetchJson<AgentProgramSetupReport>(
+    `/api/agent-programs/Claude%20Code/setup/${started.body.operationId}`,
+  );
+  assert.equal(midReport.status, 200);
+  assert.equal(midReport.body.phase, "running");
+
+  const cancelled = await harness.fetchJson<AgentProgramSetupReport>(
+    `/api/agent-programs/Claude%20Code/setup/${started.body.operationId}`,
+    { method: "DELETE" },
+  );
+  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.body.phase, "cancelled");
+
+  const events = await ssePromise;
+  assert.equal(events.at(-1)?.phase, "cancelled");
+  assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
 });

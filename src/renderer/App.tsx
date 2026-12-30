@@ -2,6 +2,7 @@ import { ArrowUpCircle, Moon, Sun } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AppUpdateReport, Theme } from "../shared/api.ts";
 import { openAppUpdateRelease, readAppUpdate, writeSettings } from "./api.ts";
+import { ErrorBoundary } from "./ErrorBoundary.tsx";
 import { LimitsPopover } from "./LimitsPopover.tsx";
 import { DraftWorkspace } from "./v2/DraftWorkspace.tsx";
 import { V2Home } from "./v2/V2Home.tsx";
@@ -136,18 +137,23 @@ export function App({ initialTheme }: { initialTheme: Theme }) {
         </div>
       </header>
       <main>
-        {view.kind === "home" ? (
-          <V2Home onOpenProject={(project) => setView({ kind: "v2", project })} />
-        ) : (
-          <DraftWorkspace
-            key={view.project.id}
-            projectId={view.project.id}
-            theme={theme}
-            runBarSlot={runBarSlot}
-            onBack={handleBackHome}
-            onTitleChange={handleV2TitleChange}
-          />
-        )}
+        <ErrorBoundary
+          resetKey={view.kind === "home" ? "home" : `v2:${view.project.id}`}
+          onBackHome={view.kind === "v2" ? handleBackHome : undefined}
+        >
+          {view.kind === "home" ? (
+            <V2Home onOpenProject={(project) => setView({ kind: "v2", project })} />
+          ) : (
+            <DraftWorkspace
+              key={view.project.id}
+              projectId={view.project.id}
+              theme={theme}
+              runBarSlot={runBarSlot}
+              onBack={handleBackHome}
+              onTitleChange={handleV2TitleChange}
+            />
+          )}
+        </ErrorBoundary>
       </main>
     </>
   );

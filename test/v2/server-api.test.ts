@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, open, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -18,11 +18,15 @@ import { V2AgentRunner } from "../../src/v2/agent-runner.ts";
 import type {
   V2CheckDetailResponse,
   V2ExportResponse,
+  V2ProgressSseEvent,
   V2ProjectStateResponse,
   V2ProjectSummary,
   V2UndoFullAutoResponse,
   V2UpdateParamsResponse,
+  V2UpsertSourceSamplingRecordResponse,
 } from "../../src/v2/api-types.ts";
+import { hasFreshMatchingDeterministicBreakIt } from "../../src/v2/autopilot.ts";
+import { computeClaimWordingBasis } from "../../src/v2/draft-renderer.ts";
 import { evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
 import { resolveRequirementsLockPath } from "../../src/v2/python-env.ts";
@@ -284,7 +288,6 @@ describe("Deep Dive v2 server API", () => {
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [mockClaude, mockCodex],
-      cardCheckIntervalMs: 50,
       openSourcePage: async (filePath, page) => {
         openedSources.push({ filePath, page });
       },
@@ -412,13 +415,11 @@ describe("Deep Dive v2 server API", () => {
     assert.equal(created.body.sources.length, 1);
     assert.equal(created.body.sources[0]?.name, "assay.csv");
 
-    // Verify v2 project folder is completely hidden from v1 /api/boards and /api/skipped-board-folders!
-    const v1Boards = await apiJson<unknown[]>("/api/boards");
-    assert.equal(v1Boards.status, 200);
-    assert.deepEqual(v1Boards.body, []);
-    const v1Skipped = await apiJson<string[]>("/api/skipped-board-folders");
-    assert.equal(v1Skipped.status, 200);
-    assert.deepEqual(v1Skipped.body, []);
+    // Verify removed legacy v1 routes return 404.
+    const v1Boards = await apiJson<{ error: string }>("/api/boards");
+    assert.equal(v1Boards.status, 404);
+    const v1Skipped = await apiJson<{ error: string }>("/api/skipped-board-folders");
+    assert.equal(v1Skipped.status, 404);
 
     // Verify v2 projects list reports the new project.
     const v2List = await apiJson<V2ProjectSummary[]>("/api/v2/projects");
@@ -1231,7 +1232,6 @@ out_dir.mkdir(parents=True, exist_ok=True)
         createMockProposalAgent("Claude", "claude-sonnet-4-6", async () => {}),
         createMockProposalAgent("Codex", "gpt-5.4", async () => {}),
       ],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -1424,7 +1424,6 @@ out_dir.mkdir(parents=True, exist_ok=True)
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [controlledClaude],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -1782,7 +1781,6 @@ out_dir.mkdir(parents=True, exist_ok=True)
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [r2Claude],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -1818,13 +1816,21 @@ out_dir.mkdir(parents=True, exist_ok=True)
 
     // 1. Astra M1 + Fable M2: Intake publishes finding -> Undo available -> Full Auto changes nothing ->
     //    previous intake Undo stays valid and reverts the intake finding!
-    const afterIntake = await waitForIdle();
+    let afterIntake: V2ProjectStateResponse | undefined;
+    for (let i = 0; i < 150; i += 1) {
+      const st = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+      if (
+        st.body.activeRuns.length === 0 &&
+        !st.body.autopilot.isRunning &&
+        st.body.evaluated.claims.some((c) => c.claim.id === "claim-intake-1")
+      ) {
+        afterIntake = st.body;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(afterIntake, "Intake must complete and publish claim-intake-1");
     assert.equal(afterIntake.undoAvailable, true, "Intake run must make Undo available");
-    assert.equal(
-      afterIntake.evaluated.claims.some((c) => c.claim.id === "claim-intake-1"),
-      true,
-      "Intake must publish claim-intake-1",
-    );
 
     const noopFullAuto = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/autopilot/start`, {
       method: "POST",
@@ -2604,6 +2610,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
         title: "Zero File With Question",
         question: "Does treatment raise assay values?",
         startIntake: false,
+        allowWebSearch: true,
       },
     });
     assert.equal(withQ.status, 201);
@@ -2626,6 +2633,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
         title: "Zero File Blank Question",
         question: "",
         startIntake: false,
+        allowWebSearch: true,
       },
     });
     assert.equal(blankQ.status, 201);
@@ -3308,8 +3316,8 @@ out_dir.mkdir(parents=True, exist_ok=True)
       "Matching v2: answerBasis on Q4 must NOT be flagged stale",
     );
 
-    // 2. Astra #10b (part 1): Dismissing Q2's only finding clears Q2's answerSummary & answerBasis
-    //    while preserving Q1's unaffected answerSummary.
+    // 2. Dismissing Q2's only finding preserves Q2's answerSummary visibly marked out of date
+    //    (answerStaleReason: "dismissed") without recomputing answerBasis, while leaving Q1 untouched.
     const dismissedQ2 = await apiJson<V2ProjectStateResponse>(
       `/api/v2/projects/${projectId}/claims/${q2Claim.id}/dismiss`,
       {
@@ -3319,10 +3327,19 @@ out_dir.mkdir(parents=True, exist_ok=True)
     );
     assert.equal(dismissedQ2.status, 200);
     const q2AfterDismiss = (dismissedQ2.body.questions ?? []).find((q) => q.id === "q-2");
-    assert.equal(q2AfterDismiss?.answerSummary, undefined, "Dismissing Q2's only finding must clear Q2 answerSummary");
-    assert.equal(q2AfterDismiss?.answerBasis, undefined, "Dismissing Q2's only finding must clear Q2 answerBasis");
+    assert.equal(
+      q2AfterDismiss?.answerSummary,
+      "Q2 dismissed conclusion that must vanish.",
+      "Dismissing Q2's finding must preserve Q2 answerSummary",
+    );
+    assert.equal(q2AfterDismiss?.answerStaleReason, "dismissed");
+    assert.ok(
+      dismissedQ2.body.staleQuestionAnswerIds?.includes("q-2"),
+      "Dismissed question must appear in staleQuestionAnswerIds",
+    );
     const q1AfterDismiss = (dismissedQ2.body.questions ?? []).find((q) => q.id === "q-1");
     assert.equal(q1AfterDismiss?.answerSummary, "Q1 live answer stays valid.");
+    assert.equal(q1AfterDismiss?.answerStaleReason, undefined);
     assert.equal(dismissedQ2.body.answerSummary, "Q1 live answer stays valid.");
 
     // 3. Astra #10a & #10b (part 2): Even if a dismissed question still carries an answerSummary on disk,
@@ -3509,7 +3526,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
         allowWebSearch: true,
       },
     });
-    assert.equal(blockedAskSearch.status, 409, "POST /ask with allowWebSearch: true must reject when persisted Web is OFF");
+    assert.equal(blockedAskSearch.status, 403, "POST /ask with allowWebSearch: true must reject with 403 when persisted Web is OFF");
     assert.equal(startSearchSpy.mock.callCount(), 0, "startSearchRun must NOT be called when persisted allowWebSearch is false");
 
     // Now enable persisted allowWebSearch -> POST /ask with allowWebSearch: true launches startSearchRun
@@ -3899,6 +3916,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
         title: "Non-Blocking Recommendation Queue",
         question: "Does treatment work across cohorts?",
         startIntake: false,
+        allowWebSearch: true,
       },
     });
     assert.equal(created.status, 201);
@@ -4257,7 +4275,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
   test("Council R1 (Astra #4, #5, #6 & Fable #3): queued Adds preserve separate question/provider batches and Stop cancels pending queued reads", async (t) => {
     const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
       method: "POST",
-      body: { title: "Queued Add Batching & Stop", question: "Q1?", startIntake: false },
+      body: { title: "Queued Add Batching & Stop", question: "Q1?", startIntake: false, allowWebSearch: true },
     });
     assert.equal(created.status, 201);
     const projectId = created.body.evaluated.project.id;
@@ -5248,6 +5266,997 @@ out_dir.mkdir(parents=True, exist_ok=True)
       }
     }
   });
+
+  test("v1.4 T5: copied project folders expose idMismatch keyed by folder slug and return 409 on DELETE and mutating routes", async () => {
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Original Study",
+        question: "Does X raise Y?",
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const origId = created.body.evaluated.project.id;
+    const copyId = `${origId}-copy`;
+    await cp(path.join(boardsFolder, origId), path.join(boardsFolder, copyId), { recursive: true });
+
+    // GET /api/v2/projects lists BOTH original and copy keyed by folder slug with idMismatch on the copy.
+    const listed = await apiJson<V2ProjectSummary[]>("/api/v2/projects");
+    assert.equal(listed.status, 200);
+    const origRow = listed.body.find((p) => p.id === origId);
+    const copyRow = listed.body.find((p) => p.id === copyId);
+    assert.ok(origRow !== undefined, "Original project must appear in list");
+    assert.ok(copyRow !== undefined, "Copied project folder must appear keyed by folder slug without colliding");
+    assert.equal(origRow.idMismatch, undefined);
+    assert.deepEqual(copyRow.idMismatch, { folderId: copyId, storedId: origId });
+    assert.ok(origRow.displayStatusCounts !== undefined, "V2ProjectSummary must populate displayStatusCounts");
+
+    // GET /api/v2/projects/:copyId remains readable and exposes idMismatch + displayStatusCounts.
+    const copyState = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${copyId}`);
+    assert.equal(copyState.status, 200);
+    assert.deepEqual(copyState.body.idMismatch, { folderId: copyId, storedId: origId });
+    assert.ok(copyState.body.displayStatusCounts !== undefined);
+
+    // DELETE and mutating routes on copied folder MUST reject with HTTP 409 and guidance on fixing project.json.id.
+    const delCopy = await apiJson<{ error: string }>(`/api/v2/projects/${copyId}`, { method: "DELETE" });
+    assert.equal(delCopy.status, 409);
+    assert.match(delCopy.body.error, /project\.json/i);
+    assert.match(delCopy.body.error, new RegExp(copyId));
+
+    const metaCopy = await apiJson<{ error: string }>(`/api/v2/projects/${copyId}/meta`, {
+      method: "PATCH",
+      body: { title: "Should Fail" },
+    });
+    assert.equal(metaCopy.status, 409);
+
+    const claimCopy = await apiJson<{ error: string }>(`/api/v2/projects/${copyId}/claims`, {
+      method: "POST",
+      body: { text: "Should Fail" },
+    });
+    assert.equal(claimCopy.status, 409);
+
+    // Original folder must remain completely untouched and deletable/mutable.
+    const metaOrig = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${origId}/meta`, {
+      method: "PATCH",
+      body: { title: "Original Still Mutable" },
+    });
+    assert.equal(metaOrig.status, 200);
+    assert.equal(metaOrig.body.evaluated.project.title, "Original Still Mutable");
+  });
+
+  test("v1.4 T5: PUT /sources/:sourceName/sampling-record confirms SHA-256 provenance and upgrades Supported -> Replicated", async () => {
+    const csvA = path.join(root, "cohort-a.csv");
+    const csvB = path.join(root, "cohort-b.csv");
+    const contentA = "sample_id,condition,value\nA1,vehicle,10.0\nA2,treated,18.0\nA3,vehicle,10.2\nA4,treated,17.8\n";
+    const contentB = "sample_id,condition,value\nB1,vehicle,9.8\nB2,treated,17.6\nB3,vehicle,10.1\nB4,treated,18.4\n";
+    await writeFile(csvA, contentA, "utf8");
+    await writeFile(csvB, contentB, "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Sampling Record Study",
+        question: "Does treatment replicate across independent cohorts?",
+        sourcePaths: [csvA, csvB],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const hashA = createHash("sha256").update(contentA, "utf8").digest("hex");
+    const hashB = createHash("sha256").update(contentB, "utf8").digest("hex");
+    const now = new Date().toISOString();
+
+    const repScript = "print('ok')\n";
+    const repScriptHash = createHash("sha256").update(repScript, "utf8").digest("hex");
+    const repParams = { alpha: 0.05 };
+    const repParamsHash = createHash("sha256").update(`${JSON.stringify(repParams, null, 2)}\n`, "utf8").digest("hex");
+    const repResult = { verdict: "supports" as const, summary: "Positive effect", metrics: { diff: 7.8 } };
+    const repResultText = `${JSON.stringify(repResult, null, 2)}\n`;
+    const repResultHash = createHash("sha256").update(repResultText, "utf8").digest("hex");
+
+    const makeCheck = (id: string, role: "primary" | "replication", file: string, hash: string, units: string[]): Check => ({
+      id,
+      kind: "data",
+      title: `Measured check on ${file}`,
+      role,
+      verdict: "supports",
+      summary: "Treatment raised values.",
+      evidenceSourceKind: "measured",
+      declaredInputs: [file],
+      scriptPath: `checks/${id}/script.py`,
+      paramsPath: `checks/${id}/params.json`,
+      outDir: `checks/${id}/out`,
+      dataUnit: {
+        unitKind: "global",
+        unitColumn: "sample_id",
+        unitColumnByInput: { [file]: "sample_id" },
+        unitIds: units,
+        inputHashes: [hash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: { [`fp-${id}-1`]: 1 },
+      },
+      result: repResult,
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: repScriptHash,
+        paramsHash: repParamsHash,
+        inputHashes: { [file]: hash },
+        inputFileKinds: { [file]: "tabular" },
+        resultHash: repResultHash,
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    });
+
+    const chkA = makeCheck("chk-a", "primary", "cohort-a.csv", hashA, ["A1", "A2", "A3", "A4"]);
+    const chkB = makeCheck("chk-b", "replication", "cohort-b.csv", hashB, ["B1", "B2", "B3", "B4"]);
+    await writeCheckFiles(projectDir, chkA, { script: repScript, params: repParams });
+    await writeCheckFiles(projectDir, chkB, { script: repScript, params: repParams });
+    await writeFile(path.join(projectDir, "checks/chk-a/out/result.json"), repResultText, "utf8");
+    await writeFile(path.join(projectDir, "checks/chk-b/out/result.json"), repResultText, "utf8");
+
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      requireBreakItForReplication: false,
+      checks: {
+        "chk-a": chkA,
+        "chk-b": chkB,
+      },
+      claims: [
+        {
+          id: "claim-rep",
+          text: "Treatment increases readout across cohorts.",
+          evidence: [
+            { checkId: "chk-a", role: "primary" },
+            { checkId: "chk-b", role: "replication" },
+          ],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Without scientist-confirmed sampling records, claim stays Supported (observed), NOT Replicated!
+    const beforeConfirm = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(beforeConfirm.status, 200);
+    assert.equal(beforeConfirm.body.evaluated.claims[0]?.primaryStatus, "observed");
+    assert.equal(beforeConfirm.body.displayStatusCounts?.supported, 1);
+    assert.equal(beforeConfirm.body.displayStatusCounts?.replicated, 0);
+
+    // Missing sourceHash must reject with HTTP 400 (MF #1)!
+    const missingHash = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("cohort-a.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "participant_id",
+          cohortId: "cohort-a",
+        },
+      },
+    );
+    assert.equal(missingHash.status, 400);
+
+    // Invalid sampleIdColumn not in tabular headers must reject with HTTP 400!
+    const badCol = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("cohort-a.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: hashA,
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "nonexistent_id_col",
+          cohortId: "cohort-a",
+        },
+      },
+    );
+    assert.equal(badCol.status, 400);
+
+    // Mismatched sourceHash must reject with HTTP 409!
+    const mismatch = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("cohort-a.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: "0000deadbeef",
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "participant_id",
+          cohortId: "cohort-a",
+        },
+      },
+    );
+    assert.equal(mismatch.status, 409);
+
+    // Confirm both sources with exact sourceHash, valid sampleIdColumn, distinct cohorts, and compatible sampleIdSystem -> upgrades to Replicated!
+    const putA = await apiJson<V2UpsertSourceSamplingRecordResponse>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("cohort-a.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: hashA,
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "sample_id",
+          cohortId: "cohort-a",
+        },
+      },
+    );
+    assert.equal(putA.status, 200);
+    assert.equal(putA.body.record.sourceHash, hashA);
+    assert.equal(putA.body.record.sampleIdColumn, "sample_id");
+    assert.equal(putA.body.record.confirmedBy, "scientist");
+
+    const putB = await apiJson<V2UpsertSourceSamplingRecordResponse>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("cohort-b.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: hashB,
+          sampledPopulation: "Clinic B adults",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "sample_id",
+          cohortId: "cohort-b",
+        },
+      },
+    );
+    assert.equal(putB.status, 200);
+    assert.equal(putB.body.record.sourceHash, hashB);
+    assert.equal(putB.body.record.sampleIdColumn, "sample_id");
+    assert.equal(putB.body.state.evaluated.claims[0]?.primaryStatus, "replicated");
+    assert.equal(putB.body.state.displayStatusCounts?.replicated, 1);
+    assert.equal(putB.body.state.displayStatusCounts?.supported, 0);
+    assert.equal(putB.body.state.sourceSamplingRecords?.["cohort-a.csv"]?.cohortId, "cohort-a");
+    assert.equal(
+      putB.body.state.sources.find((s) => s.name === "cohort-b.csv")?.samplingRecord?.cohortId,
+      "cohort-b",
+    );
+    const draftMd = await readFile(path.join(projectDir, "DRAFT.md"), "utf8");
+    assert.match(draftMd, /Replicated/);
+  });
+
+  test("v1.4 T5: manual edit sets wording confirmation hold, confirm-wording restores status without pinning, and failed params rerun preserves Undo", async () => {
+    const csvPath = path.join(root, "wording-assay.csv");
+    await writeFile(csvPath, ASSAY_CSV, "utf8");
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Wording & Undo Ordering Study",
+        question: "Does treatment raise readout?",
+        sourcePaths: [csvPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+    const csvHash = createHash("sha256").update(ASSAY_CSV, "utf8").digest("hex");
+
+    const script = [
+      "import argparse, json, pathlib, sys",
+      "parser = argparse.ArgumentParser()",
+      "parser.add_argument('--params', required=True)",
+      "parser.add_argument('--out', required=True)",
+      "args = parser.parse_args()",
+      "params = json.loads(pathlib.Path(args.params).read_text())",
+      "if params.get('should_fail'):",
+      "    sys.exit(2)",
+      "out = pathlib.Path(args.out)",
+      "out.mkdir(parents=True, exist_ok=True)",
+      "(out / 'figure.svg').write_text('<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>')",
+      "(out / 'result.json').write_text(json.dumps({'verdict': 'supports', 'summary': 'ok', 'metrics': {'scale': params['scale']}, 'figurePath': 'figure.svg'}))",
+      "",
+    ].join("\n");
+    const paramsText = `${JSON.stringify({ scale: 1, should_fail: false }, null, 2)}\n`;
+    const resultPayload = { verdict: "supports" as const, summary: "ok", metrics: { scale: 1 } };
+    const resultText = `${JSON.stringify(resultPayload, null, 2)}\n`;
+    const check: Check = {
+      id: "chk-word",
+      kind: "data",
+      title: "Primary assay",
+      role: "primary",
+      verdict: "supports",
+      summary: "ok",
+      evidenceSourceKind: "measured",
+      declaredInputs: ["wording-assay.csv"],
+      scriptPath: "checks/chk-word/script.py",
+      paramsPath: "checks/chk-word/params.json",
+      outDir: "checks/chk-word/out",
+      dataUnit: {
+        unitKind: "global",
+        unitIds: ["S1", "S2"],
+        inputHashes: [csvHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      result: resultPayload,
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: createHash("sha256").update(script, "utf8").digest("hex"),
+        paramsHash: createHash("sha256").update(paramsText, "utf8").digest("hex"),
+        inputHashes: { "wording-assay.csv": csvHash },
+        inputFileKinds: { "wording-assay.csv": "tabular" },
+        resultHash: createHash("sha256").update(resultText, "utf8").digest("hex"),
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const proj = await readProject(projectDir);
+    await writeCheckFiles(projectDir, check, { script, params: { scale: 1, should_fail: false } });
+    await writeFile(path.join(projectDir, "checks/chk-word/out/result.json"), resultText, "utf8");
+    await writeProject(projectDir, {
+      ...proj,
+      answerSummary: "Initial answer before edit.",
+      questions: [{ id: "q-1", text: proj.question, answerSummary: "Initial answer before edit.", createdAt: now, updatedAt: now }],
+      checks: { "chk-word": check },
+      claims: [
+        {
+          id: "claim-word",
+          text: "Treatment raises readout by > 5.0 units.",
+          evidence: [{ checkId: "chk-word", role: "primary" }],
+          reviewState: "unreviewed",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. Failed parameter rerun MUST preserve Undo; successful rerun MUST invalidate Undo!
+    const snap = await createRunSnapshot(projectDir, "run-before-params-order");
+    await finalizeRunSnapshot(projectDir, snap.snapshotId);
+    const failedRerun = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/checks/chk-word/params`, {
+      method: "PATCH",
+      body: { paramsPatch: { should_fail: true } },
+    });
+    assert.notEqual(failedRerun.status, 200);
+    const afterFailedRerun = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}`);
+    assert.equal(afterFailedRerun.body.undoAvailable, true, "Failed params rerun must preserve Undo");
+
+    const okRerun = await apiJson<V2UpdateParamsResponse>(`/api/v2/projects/${projectId}/checks/chk-word/params`, {
+      method: "PATCH",
+      body: { paramsPatch: { scale: 2, should_fail: false } },
+    });
+    assert.equal(okRerun.status, 200);
+    assert.equal(okRerun.body.state.undoAvailable, false, "Successful params rerun must invalidate Undo");
+
+    // 2. Substantive edit (changing > 5.0 to -5.0) triggers needsConfirmation & marks Answer stale ("edited").
+    const edited = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/claim-word`, {
+      method: "PATCH",
+      body: { text: "Treatment lowers readout by -5.0 units." },
+    });
+    assert.equal(edited.status, 200);
+    const editedClaim = edited.body.evaluated.claims.find((c) => c.claim.id === "claim-word")!;
+    assert.equal(editedClaim.primaryStatus, "stale");
+    assert.equal(editedClaim.needsWordingConfirmation, true);
+    assert.equal(edited.body.displayStatusCounts?.needsConfirmation, 1);
+    assert.equal(edited.body.questions?.[0]?.answerStaleReason, "edited");
+    assert.equal(edited.body.questions?.[0]?.answerSummary, "Initial answer before edit.");
+
+    // 3. confirm-wording requires expectedBasis (400 on missing/blank), rejects mismatched expectedBasis with 409,
+    //    and on match stores wordingConfirmedBasis without touching reviewState.
+    const missingBasisConfirm = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-word/confirm-wording`,
+      { method: "POST", body: {} },
+    );
+    assert.equal(missingBasisConfirm.status, 400, "Missing expectedBasis must return HTTP 400");
+
+    const staleConfirm = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-word/confirm-wording`,
+      { method: "POST", body: { expectedBasis: "w1:wrongbasis000000000000" } },
+    );
+    assert.equal(staleConfirm.status, 409);
+
+    // Re-set reviewState="unreviewed" on disk so we verify confirm-wording does NOT pin the claim.
+    const projBeforeConfirm = await readProject(projectDir);
+    const targetForBasis = projBeforeConfirm.claims.find((c) => c.id === "claim-word")!;
+    await writeProject(projectDir, {
+      ...projBeforeConfirm,
+      claims: projBeforeConfirm.claims.map((c) =>
+        c.id === "claim-word" ? { ...c, reviewState: "unreviewed" as const } : c,
+      ),
+    });
+    const exactBasis = computeClaimWordingBasis(targetForBasis, projBeforeConfirm.checks);
+    const confirmed = await apiJson<{ state: V2ProjectStateResponse }>(
+      `/api/v2/projects/${projectId}/claims/claim-word/confirm-wording`,
+      { method: "POST", body: { expectedBasis: exactBasis } },
+    );
+    assert.equal(confirmed.status, 200);
+    const afterConfirm = confirmed.body.state.evaluated.claims.find((c) => c.claim.id === "claim-word")!;
+    assert.equal(afterConfirm.primaryStatus, "observed");
+    assert.equal(afterConfirm.claim.wordingConfirmedBasis, exactBasis);
+    assert.equal(afterConfirm.claim.reviewState, "unreviewed", "confirm-wording must remain distinct from pinClaim");
+    assert.equal(confirmed.body.state.displayStatusCounts?.supported, 1);
+  });
+
+  test("v1.4 T5: reversible Dismiss, Refresh Answer synthesis, and sequential source removal A -> B", async (t) => {
+    const csvA = path.join(root, "seq-a.csv");
+    const csvB = path.join(root, "seq-b.csv");
+    const csvC = path.join(root, "seq-c.csv");
+    await writeFile(csvA, ASSAY_CSV, "utf8");
+    await writeFile(csvB, ASSAY_CSV, "utf8");
+    await writeFile(csvC, ASSAY_CSV, "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Dismiss Restore & Sequential Source Removal",
+        question: "Does mechanism M hold?",
+        sourcePaths: [csvA, csvB, csvC],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+    const h = createHash("sha256").update(ASSAY_CSV, "utf8").digest("hex");
+
+    const makePassage = (id: string, file: string, verdict: "supports" | "stale" = "supports"): Check => ({
+      id,
+      kind: "passage",
+      title: `Passage ${id}`,
+      role: "primary",
+      verdict,
+      summary: `Evidence from ${file}`,
+      declaredInputs: [file],
+      dataUnit: { unitIds: [], inputHashes: [h], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      passage: { sourceFile: file, sourceHash: h, page: 1, quote: "S1,SiteA,vehicle,10.0" },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    });
+
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      answerSummary: "Existing synthesized Answer.",
+      questions: [
+        {
+          id: "q-1",
+          text: proj.question,
+          answerSummary: "Existing synthesized Answer.",
+          answerBasis: "v2:aaaa1111bbbb2222",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      checks: {
+        "chk-a": makePassage("chk-a", "seq-a.csv"),
+        "chk-b": makePassage("chk-b", "seq-b.csv"),
+        "chk-stale-c": makePassage("chk-stale-c", "seq-c.csv", "stale"),
+      },
+      claims: [
+        {
+          id: "claim-dismiss",
+          text: "Dismissible finding.",
+          evidence: [{ checkId: "chk-a", role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-rejected",
+          text: "Contradicted retired finding.",
+          evidence: [],
+          retiredAt: now,
+          retiredKind: "contradicted",
+          retiredReason: "Refuted by data",
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-ab",
+          text: "Finding backed by A and B.",
+          evidence: [
+            { checkId: "chk-a", role: "primary" },
+            { checkId: "chk-b", role: "replication" },
+          ],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-a-and-stale",
+          text: "Finding backed by A and an ordinary stale check C.",
+          evidence: [
+            { checkId: "chk-a", role: "primary" },
+            { checkId: "chk-stale-c", role: "replication" },
+          ],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. Dismiss claim -> preserves answerSummary & answerBasis, sets answerStaleReason: "dismissed"
+    const dismissRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/claim-dismiss/dismiss`, {
+      method: "POST",
+      body: { reason: "Not relevant right now" },
+    });
+    assert.equal(dismissRes.status, 200);
+    assert.equal(dismissRes.body.questions?.[0]?.answerSummary, "Existing synthesized Answer.");
+    assert.equal(dismissRes.body.questions?.[0]?.answerBasis, "v2:aaaa1111bbbb2222");
+    assert.equal(dismissRes.body.questions?.[0]?.answerStaleReason, "dismissed");
+    assert.equal((dismissRes.body.guidance ?? []).some((g) => g.claimId === "claim-dismiss"), true);
+
+    // 2. Restore rejected (contradicted) claim -> HTTP 409!
+    const restoreRejected = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/claim-rejected/restore`,
+      { method: "POST", body: {} },
+    );
+    assert.equal(restoreRejected.status, 409);
+
+    // 3. Restore dismissed claim -> succeeds, removes dismissal Focus chip, sets answerStaleReason: "edited"!
+    const restoreRes = await apiJson<{
+      state: V2ProjectStateResponse;
+      removedGuidanceIds: string[];
+      removedSourceCheckIds: string[];
+      removedSourceFiles: string[];
+    }>(`/api/v2/projects/${projectId}/claims/claim-dismiss/restore`, { method: "POST", body: {} });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.body.removedGuidanceIds.length, 1);
+    assert.equal(
+      restoreRes.body.state.evaluated.claims.find((c) => c.claim.id === "claim-dismiss")?.claim.retiredAt,
+      undefined,
+    );
+    assert.equal(restoreRes.body.state.questions?.[0]?.answerStaleReason, "edited");
+
+    // 4. Refresh Answer calls runAnswerRefreshSynthesis and returns { state, clearedStaleReason, synthesisError }.
+    const refreshSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "runAnswerRefreshSynthesis",
+      async (_pId: string, pDir: string, opts?: { questionId?: string }) => {
+        const cur = await readProject(pDir);
+        const ts = new Date().toISOString();
+        const ev = evaluateProject(cur);
+        const basis = computeQuestionAnswerBasis(ev, opts?.questionId ?? "q-1");
+        const qs = (cur.questions ?? []).map((q) => {
+          if (q.id !== (opts?.questionId ?? "q-1")) return q;
+          const { answerStaleReason: _cleared, ...restQ } = q;
+          return { ...restQ, answerSummary: "Refreshed synthesized Answer.", answerBasis: basis, updatedAt: ts };
+        });
+        await writeProject(pDir, { ...cur, answerSummary: "Refreshed synthesized Answer.", questions: qs, updatedAt: ts });
+        return {
+          questionId: opts?.questionId ?? "q-1",
+          answerSummary: "Refreshed synthesized Answer.",
+          answerBasis: basis,
+          clearedStaleReason: true,
+          stopped: false,
+        };
+      },
+    );
+    const refreshed = await apiJson<{
+      state: V2ProjectStateResponse;
+      clearedStaleReason: boolean;
+      synthesisError?: string;
+    }>(`/api/v2/projects/${projectId}/questions/q-1/refresh-answer`, { method: "POST", body: {} });
+    assert.equal(refreshed.status, 200);
+    assert.equal(refreshSpy.mock.callCount(), 1);
+    assert.equal(refreshed.body.clearedStaleReason, true);
+    assert.equal(refreshed.body.state.questions?.[0]?.answerSummary, "Refreshed synthesized Answer.");
+    assert.equal(refreshed.body.state.questions?.[0]?.answerStaleReason, undefined);
+    refreshSpy.mock.restore();
+
+    // 5. Sequential source removal A -> B:
+    //    Remove A -> chk-a gets sourceRemovedFiles: ["seq-a.csv"], claim-ab & claim-a-and-stale stay LIVE, Answer marked stale ("source-removed").
+    const delA = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/sources`, {
+      method: "DELETE",
+      body: { sourceName: "seq-a.csv" },
+    });
+    assert.equal(delA.status, 200);
+    assert.deepEqual(delA.body.evaluated.project.checks["chk-a"]?.sourceRemovedFiles, ["seq-a.csv"]);
+    assert.equal(delA.body.evaluated.claims.find((c) => c.claim.id === "claim-ab")?.claim.retiredAt, undefined);
+    assert.equal(delA.body.evaluated.claims.find((c) => c.claim.id === "claim-a-and-stale")?.claim.retiredAt, undefined);
+    assert.equal(delA.body.questions?.[0]?.answerSummary, "Refreshed synthesized Answer.");
+    assert.equal(delA.body.questions?.[0]?.answerStaleReason, "source-removed");
+
+    //    Remove B -> chk-b gets sourceRemovedFiles: ["seq-b.csv"], claim-ab is NOW retired (retiredKind: "source-removed"),
+    //    while claim-a-and-stale (whose chk-stale-c is ordinary stale without sourceRemovedFiles) stays LIVE!
+    const delB = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/sources`, {
+      method: "DELETE",
+      body: { sourceName: "seq-b.csv" },
+    });
+    assert.equal(delB.status, 200);
+    assert.deepEqual(delB.body.evaluated.project.checks["chk-b"]?.sourceRemovedFiles, ["seq-b.csv"]);
+    const claimAB = delB.body.evaluated.claims.find((c) => c.claim.id === "claim-ab")!.claim;
+    assert.ok(claimAB.retiredAt !== undefined, "Sequential removal of A then B must retire claim-ab");
+    assert.equal(claimAB.retiredKind, "source-removed");
+    const claimStale = delB.body.evaluated.claims.find((c) => c.claim.id === "claim-a-and-stale")!.claim;
+    assert.equal(claimStale.retiredAt, undefined, "Ordinary stale check without removed source must NOT cause retirement");
+  });
+
+  test("v1.4 T5: SSE emits lightweight event: progress on progress ticks, Break-It forwards targetCheckId/supersedesCheckId, and autopilot dedup checks targetCheckRunHash & inputHashes", async (t) => {
+    const csvPath = path.join(root, "sse-progress.csv");
+    await writeFile(csvPath, ASSAY_CSV, "utf8");
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "SSE Progress & Dedup Study",
+        question: "Q1 question?",
+        sourcePaths: [csvPath],
+        startIntake: false,
+        allowWebSearch: true,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+
+    // Seed claim + Q2 + matching old failed duplicate-rows check so we can test Break-It forwarding & active questionId auto-recommendations.
+    const proj = await readProject(projectDir);
+    const primaryTargetCheck: Check = {
+      id: "chk-target-1",
+      kind: "data",
+      title: "Primary target",
+      role: "primary",
+      verdict: "supports",
+      summary: "Primary passed",
+      declaredInputs: ["sse-progress.csv"],
+      design: {
+        input_csv: "sse-progress.csv",
+        value_column: "value",
+        unit_column: "sample_id",
+        comparison: { kind: "two-group", condition_column: "condition", group_a: "treated", group_b: "control" },
+      },
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const oldFailedDup: Check = {
+      id: "chk-old-failed-1",
+      kind: "data",
+      title: "Duplicate rows check (sample_id)",
+      role: "break-it",
+      verdict: "failed",
+      summary: "Previous attempt failed",
+      declaredInputs: ["sse-progress.csv"],
+      targetCheckId: "chk-target-1",
+      supersedesMeta: { claimId: "claim-bi", role: "break-it", kind: "duplicate-rows" },
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    await writeProject(projectDir, {
+      ...proj,
+      questions: [
+        { id: "q-1", text: "Q1 question?", createdAt: now, updatedAt: now },
+        { id: "q-2", text: "Q2 follow-up question?", createdAt: now, updatedAt: now },
+      ],
+      checks: {
+        ...proj.checks,
+        "chk-target-1": primaryTargetCheck,
+        "chk-old-failed-1": oldFailedDup,
+      },
+      claims: [
+        {
+          id: "claim-bi",
+          text: "Primary effect.",
+          questionIds: ["q-2"],
+          evidence: [
+            { checkId: "chk-target-1", role: "primary" },
+            { checkId: "chk-old-failed-1", role: "break-it" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. POST /claims/:id/break-it forwards targetCheckId and supersedesCheckId to runDeterministicBreakIt.
+    let capturedBreakItReq: Record<string, unknown> | undefined;
+    const detBreakSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "runDeterministicBreakIt",
+      async (_pDir: string, _cId: string, req: Record<string, unknown>) => {
+        capturedBreakItReq = req;
+        const cur = await readProject(projectDir);
+        const ev = evaluateProject(cur);
+        return {
+          check: {} as Check,
+          project: cur,
+          evaluated: ev,
+          diff: {
+            before: ev,
+            after: ev,
+            addedClaimIds: [],
+            retiredClaimIds: [],
+            statusChanges: [],
+            addedCheckIds: [],
+            pendingChangeCount: 0,
+          },
+        };
+      },
+    );
+    const biRes = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/claim-bi/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "duplicate-rows",
+        sourceFile: "sse-progress.csv",
+        params: {},
+        targetCheckId: "chk-target-1",
+        supersedesCheckId: "chk-old-failed-1",
+      },
+    });
+    assert.equal(biRes.status, 200);
+    assert.equal(capturedBreakItReq?.targetCheckId, "chk-target-1");
+    assert.equal(capturedBreakItReq?.supersedesCheckId, "chk-old-failed-1");
+    detBreakSpy.mock.restore();
+
+    // 2. Unit check on hasFreshMatchingDeterministicBreakIt: ignores failed, stale, superseded, mismatched inputHashes, and mismatched targetCheckRunHash!
+    const matchingCheck: Check = {
+      id: "chk-det-1",
+      kind: "data",
+      title: "Det",
+      role: "break-it",
+      verdict: "supports",
+      summary: "ok",
+      declaredInputs: ["sse-progress.csv"],
+      targetCheckId: "chk-primary",
+      targetCheckRunHash: "sP:pP:rP",
+      dataUnit: { unitIds: [], inputHashes: ["h1"], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      lastRun: {
+        command: "python3",
+        args: [],
+        pythonVersion: "3.12",
+        scriptHash: "sD",
+        paramsHash: "pD",
+        inputHashes: { "sse-progress.csv": "h1" },
+        resultHash: "rD",
+        exitCode: 0,
+        durationMs: 1,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const claimForDedup: Claim = {
+      id: "c-d",
+      text: "x",
+      evidence: [{ checkId: "chk-det-1", role: "break-it" }],
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const projForDedup = { ...proj, checks: { "chk-det-1": matchingCheck }, claims: [claimForDedup] };
+    assert.equal(
+      hasFreshMatchingDeterministicBreakIt(claimForDedup, projForDedup, {}, {
+        scriptHash: "sD",
+        paramsHash: "pD",
+        expectedInputHashes: { "sse-progress.csv": "h1" },
+        expectedTargetRunHash: "sP:pP:rP",
+      }),
+      true,
+    );
+    assert.equal(
+      hasFreshMatchingDeterministicBreakIt(claimForDedup, projForDedup, {}, {
+        scriptHash: "sD",
+        paramsHash: "pD",
+        expectedInputHashes: { "sse-progress.csv": "h2-changed" },
+        expectedTargetRunHash: "sP:pP:rP",
+      }),
+      false,
+      "Must re-run when inputHashes changed",
+    );
+    assert.equal(
+      hasFreshMatchingDeterministicBreakIt(claimForDedup, projForDedup, {}, {
+        scriptHash: "sD",
+        paramsHash: "pD",
+        expectedInputHashes: { "sse-progress.csv": "h1" },
+        expectedTargetRunHash: "sP:pP-NEW:rP-NEW",
+      }),
+      false,
+      "Must re-run when targetCheckRunHash changed",
+    );
+    assert.equal(
+      hasFreshMatchingDeterministicBreakIt(
+        claimForDedup,
+        projForDedup,
+        { "chk-det-1": { checkId: "chk-det-1", isStale: true, reasons: ["stale"] } },
+        {
+          scriptHash: "sD",
+          paramsHash: "pD",
+          expectedInputHashes: { "sse-progress.csv": "h1" },
+          expectedTargetRunHash: "sP:pP:rP",
+        },
+      ),
+      false,
+      "Must re-run when existing check is stale",
+    );
+
+    // 3. SSE emits lightweight `event: progress` on progress-only ticks (and passes active questionId to auto-recommendations).
+    const pageResp = await fetch(server!.launchUrl);
+    const setCookie = pageResp.headers.get("set-cookie");
+    assert.ok(setCookie, "Expected session cookie from GET launchUrl");
+    const sseCookieHeader = setCookie.split(";")[0]!;
+    const sseAbort = new AbortController();
+    const sseResp = await fetch(`${server!.url}api/v2/projects/${projectId}/events`, {
+      headers: { Cookie: sseCookieHeader },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseResp.status, 200);
+    const reader = sseResp.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = "";
+    const parsedEvents: Array<{ event: string; data: unknown }> = [];
+    const readEventsUntil = async (predicate: () => boolean, timeoutMs = 4000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate() && Date.now() < deadline) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value: undefined }>((r) => setTimeout(() => r({ done: true, value: undefined }), 150)),
+        ]);
+        if (chunk.value) {
+          sseBuffer += decoder.decode(chunk.value, { stream: true });
+          const frames = sseBuffer.split("\n\n");
+          sseBuffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            let evName = "message";
+            let dataLine = "";
+            for (const line of frame.split("\n")) {
+              if (line.startsWith("event: ")) evName = line.slice(7).trim();
+              if (line.startsWith("data: ")) dataLine += line.slice(6);
+            }
+            if (dataLine) {
+              try {
+                parsedEvents.push({ event: evName, data: JSON.parse(dataLine) });
+              } catch {
+                // ignore malformed
+              }
+            }
+          }
+        }
+      }
+    };
+
+    // Initial connect emits `event: state`.
+    await readEventsUntil(() => parsedEvents.some((e) => e.event === "state"));
+    assert.ok(parsedEvents.some((e) => e.event === "state"), "Initial SSE connect must emit event: state");
+
+    // Launch a mock run that emits two progress ticks with identical structural signature -> triggers `event: progress`!
+    let autoRecQuestionId: string | undefined;
+    const autoRecSpy = t.mock.method(
+      V2AgentRunner.prototype,
+      "startSearchRun",
+      async (_pId: string, _pDir: string, opts?: { questionId?: string; background?: boolean }) => {
+        if (opts?.background === true) {
+          autoRecQuestionId = opts.questionId;
+        }
+        return {
+          runId: "auto-rec-q2",
+          report: {
+            id: "auto-rec-q2",
+            kind: "search" as const,
+            label: "Recommend",
+            background: true,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            startedAt: new Date().toISOString(),
+            progress: "Done",
+          },
+          done: Promise.resolve({
+            runId: "auto-rec-q2",
+            kind: "search" as const,
+            agentProgram: "Codex",
+            model: "gpt-5.4",
+            stopped: false,
+            executedCheckCount: 0,
+          }),
+          stop: async () => {},
+        };
+      },
+    );
+
+    let finishRun!: () => void;
+    const runGate = new Promise<void>((r) => {
+      finishRun = r;
+    });
+    let runnerInstance: V2AgentRunner | undefined;
+    const progressReport = {
+      id: "sse-prog-run",
+      kind: "orchestrate" as const,
+      label: "Investigating",
+      questionId: "q-2",
+      agentProgram: "Codex",
+      model: "gpt-5.4",
+      startedAt: new Date().toISOString(),
+      progress: "Step 1",
+    };
+    const origListRuns = V2AgentRunner.prototype.listActiveRuns;
+    let fakeRunActive = false;
+    t.mock.method(V2AgentRunner.prototype, "listActiveRuns", function (this: V2AgentRunner, pId: string) {
+      if (pId === projectId && fakeRunActive) return [{ ...progressReport }];
+      return origListRuns.call(this, pId);
+    });
+    t.mock.method(
+      V2AgentRunner.prototype,
+      "startOrchestratedAskRun",
+      async function (this: V2AgentRunner) {
+        runnerInstance = this;
+        fakeRunActive = true;
+        this.emit("changed", projectId);
+        return {
+          runId: "sse-prog-run",
+          report: { ...progressReport },
+          done: runGate.then(() => {
+            fakeRunActive = false;
+            return {
+              runId: "sse-prog-run",
+              kind: "orchestrate" as const,
+              agentProgram: "Codex",
+              model: "gpt-5.4",
+              stopped: false,
+              executedCheckCount: 0,
+            };
+          }),
+          stop: async () => {
+            fakeRunActive = false;
+            finishRun();
+          },
+        };
+      },
+    );
+
+    try {
+      const startAsk = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/ask`, {
+        method: "POST",
+        body: { prompt: "Analyze Q2", questionId: "q-2" },
+      });
+      assert.equal(startAsk.status, 202);
+      // Emit progress-only tick after throttle window -> must emit lightweight `event: progress`!
+      await new Promise((r) => setTimeout(r, 280));
+      progressReport.progress = "Step 2: reading table";
+      runnerInstance?.emit("changed", projectId);
+      await readEventsUntil(() => parsedEvents.some((e) => e.event === "progress"));
+      const progEvt = parsedEvents.find((e) => e.event === "progress")?.data as V2ProgressSseEvent | undefined;
+      assert.ok(progEvt !== undefined, "Progress-only tick must emit lightweight event: progress");
+      assert.equal(progEvt.runId, "sse-prog-run");
+      assert.equal(
+        progEvt.revision,
+        startAsk.body.revision,
+        "Fix #4: event: progress must stamp current revision without bumping it ahead of event: state",
+      );
+      assert.equal(progEvt.activeRuns[0]?.progress, "Step 2: reading table");
+
+      finishRun();
+      for (let i = 0; i < 60 && autoRecQuestionId === undefined; i += 1) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(
+        autoRecQuestionId,
+        "q-2",
+        "maybeStartAutoRecommendations must forward the active run's questionId",
+      );
+    } finally {
+      finishRun();
+      sseAbort.abort();
+      await reader.cancel().catch(() => {});
+      autoRecSpy.mock.restore();
+    }
+  });
 });
 
 test("Round 3 Council (Astra M1 & Fable M3): tampered lockfile rejects 409 before resolvePythonEnv and preserves Undo on 409/install failure", async () => {
@@ -5434,6 +6443,2479 @@ test("Round 3 Council (Astra M1 & Fable M3): tampered lockfile rejects 409 befor
     assert.equal(resolveCalls, 2);
     assert.ok(await getLatestUndoableSnapshot(projectDir), "Undo must remain available when resolvePythonEnv fails");
   } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Fix #7, Fix #9 & Speedup #10a: per-claim superseding on DELETE /sources, non-CSV binary data in autopilot, and countSourcesQuick + parallel GET /projects", async () => {
+  const { createServer } = await import("node:http");
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+  const { countSourcesQuick, V2AgentRunner } = await import("../../src/v2/agent-runner.ts");
+  const { V2AutopilotController } = await import("../../src/v2/autopilot.ts");
+  const { createProjectFolder, readProject, writeCheckFiles, writeProject } = await import("../../src/v2/store.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-fix7-10a-"));
+  const boardsDir = path.join(root, "boards");
+  const pythonsDir = path.join(root, "pythons");
+  const pkgCacheDir = path.join(root, "pkg-cache");
+  await Promise.all([mkdir(boardsDir), mkdir(pythonsDir), mkdir(pkgCacheDir)]);
+
+  const router = createV2ServerRouter({
+    boardsFolder: boardsDir,
+    agentPrograms: [],
+    packageCacheFolder: pkgCacheDir,
+    pythonsFolder: pythonsDir,
+    uvPath: "uv",
+    sandboxMode: "workspace-only",
+    openSourcePage: async () => {},
+  });
+  const httpServer = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Speedup #10a: countSourcesQuick works on sources-only directory without project.json.
+    const sourcesOnlyDir = path.join(root, "sources-only");
+    await mkdir(path.join(sourcesOnlyDir, "sources", "nested"), { recursive: true });
+    await writeFile(path.join(sourcesOnlyDir, "sources", "a.csv"), "x,y\n1,2\n", "utf8");
+    await writeFile(path.join(sourcesOnlyDir, "sources", "nested", "b.pdf"), "%PDF-1.4\n", "utf8");
+    assert.equal(await countSourcesQuick(sourcesOnlyDir), 2);
+
+    // 2. Fix #7: Per-claim computeSupersededCheckIdsForClaim in DELETE /sources/:name.
+    const now = "2026-12-20T00:00:00.000Z";
+    const projId = "per-claim-supersede";
+    const projDir = path.join(boardsDir, projId);
+    const script = "print('ok')\n";
+    const oldCheck: Check = {
+      id: "chk-old-shared",
+      kind: "data",
+      title: "Stale check on sourceA.csv",
+      role: "primary",
+      verdict: "stale",
+      summary: "Stale primary check",
+      dataUnit: { unitIds: [], inputHashes: ["hash-a"], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["sourceA.csv"],
+      scriptPath: "checks/chk-old-shared/script.py",
+      paramsPath: "checks/chk-old-shared/params.json",
+      outDir: "checks/chk-old-shared/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const newCheckForA: Check = {
+      id: "chk-new-for-a",
+      kind: "data",
+      title: "Fresh replacement on sourceB.csv for claim-a only",
+      role: "primary",
+      verdict: "supports",
+      summary: "Fresh primary check for claim-a",
+      supersedesCheckId: "chk-old-shared",
+      supersedesMeta: { claimId: "claim-a", role: "primary" },
+      dataUnit: { unitIds: [], inputHashes: ["hash-b"], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      declaredInputs: ["sourceB.csv"],
+      scriptPath: "checks/chk-new-for-a/script.py",
+      paramsPath: "checks/chk-new-for-a/params.json",
+      outDir: "checks/chk-new-for-a/out",
+      authoredBy: { actor: "scientist" },
+      createdAt: "2026-12-20T00:01:00.000Z",
+    };
+
+    await createProjectFolder(projDir, {
+      id: projId,
+      title: "Per-Claim Supersede Study",
+      question: "Does removing sourceA retire only claim-b?",
+      claims: [
+        {
+          id: "claim-a",
+          text: "Claim A has a fresh replacement check on sourceB.",
+          evidence: [
+            { checkId: "chk-old-shared", role: "primary" },
+            { checkId: "chk-new-for-a", role: "primary" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "claim-b",
+          text: "Claim B depends solely on chk-old-shared (NOT superseded on claim-b).",
+          evidence: [{ checkId: "chk-old-shared", role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      checks: {
+        "chk-old-shared": oldCheck,
+        "chk-new-for-a": newCheckForA,
+      },
+      createdAt: now,
+      updatedAt: "2026-12-20T00:05:00.000Z",
+    });
+    await writeFile(path.join(projDir, "sources", "sourceA.csv"), "id,val\n1,10\n", "utf8");
+    await writeFile(path.join(projDir, "sources", "sourceB.csv"), "id,val\n2,20\n", "utf8");
+    await writeCheckFiles(projDir, oldCheck, { script, params: {} });
+    await writeCheckFiles(projDir, newCheckForA, { script, params: {} });
+
+    const delResp = await fetch(`${baseUrl}/api/v2/projects/${projId}/sources`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceName: "sourceA.csv" }),
+    });
+    assert.equal(delResp.status, 200);
+    const afterDel = await readProject(projDir);
+    const claimA = afterDel.claims.find((c) => c.id === "claim-a")!;
+    const claimB = afterDel.claims.find((c) => c.id === "claim-b")!;
+    assert.equal(claimA.retiredAt, undefined, "claim-a has active replacement on sourceB and must stay live");
+    assert.notEqual(
+      claimB.retiredAt,
+      undefined,
+      "Fix #7: claim-b must be retired when sourceA is removed (claim-a superseding chk-old-shared must NOT hide it on claim-b)",
+    );
+
+    // 3. Speedup #10a: parallel listProjects preserves descending updatedAt order, accurate sourceCount, and loadError fallback!
+    const olderDir = path.join(boardsDir, "older-proj");
+    await createProjectFolder(olderDir, {
+      id: "older-proj",
+      title: "Older Project",
+      question: "Older question?",
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    });
+    await writeFile(path.join(olderDir, "sources", "s1.csv"), "a,b\n1,2\n", "utf8");
+    await writeFile(path.join(olderDir, "sources", "s2.csv"), "a,b\n3,4\n", "utf8");
+
+    const corruptDir = path.join(boardsDir, "corrupt-proj");
+    await mkdir(corruptDir, { recursive: true });
+    await writeFile(path.join(corruptDir, "project.json"), "{ invalid json", "utf8");
+
+    const listResp = await fetch(`${baseUrl}/api/v2/projects`);
+    assert.equal(listResp.status, 200);
+    const listed = (await listResp.json()) as Array<{ id: string; sourceCount: number; updatedAt: string; loadError?: string }>;
+    const byId = new Map(listed.map((p) => [p.id, p]));
+    assert.equal(byId.get(projId)?.sourceCount, 1);
+    assert.equal(byId.get("older-proj")?.sourceCount, 2);
+    assert.ok(byId.get("corrupt-proj")?.loadError !== undefined, "Corrupt project must retain loadError entry");
+    for (let i = 1; i < listed.length; i += 1) {
+      assert.ok(
+        listed[i - 1]!.updatedAt.localeCompare(listed[i]!.updatedAt) >= 0,
+        "listProjects must remain sorted by updatedAt descending",
+      );
+    }
+
+    // 4. Fix #9: binary data sources (.parquet with PAR1 magic) are classified as binary-data (not papers-only)
+    // so autopilot does NOT stop prematurely with papers-only data-insufficient when a competing claim lacks break-it!
+    const parquetProjDir = path.join(root, "parquet-autopilot-proj");
+    await createProjectFolder(parquetProjDir, {
+      id: "parquet-autopilot-proj",
+      title: "Parquet Study",
+      question: "Does treatment work in cohort.parquet?",
+      claims: [
+        {
+          id: "clm-p1",
+          text: "Hypothesis A explains the effect.",
+          competingGroupId: "grp-1",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-p2",
+          text: "Hypothesis B explains the effect.",
+          competingGroupId: "grp-1",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+    // Write minimal valid Parquet magic bytes ("PAR1") so classifyInputFileKind returns "binary-data".
+    await writeFile(path.join(parquetProjDir, "sources", "cohort.parquet"), Buffer.from("PAR1\0\0\0\0PAR1"));
+    const runnerForParquet = new V2AgentRunner({
+      agentPrograms: [],
+      packageCacheFolder: pkgCacheDir,
+      pythonsFolder: pythonsDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+    });
+    const inspected = await runnerForParquet.inspectSourcesQuick(parquetProjDir, { fetchedSources: [] });
+    assert.equal(inspected[0]?.fileKind, "binary-data");
+    // Confirm autopilot controller instantiates cleanly with our updated inspectSourcesQuick signature.
+    const ap = new V2AutopilotController({ agentRunner: runnerForParquet });
+    await ap.close();
+    await runnerForParquet.close();
+  } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R1 Builder C server-routes: MF #6/#9 break-it refutesClaimOnFailure + replan, SF quick-confound delimiter, SF copied-folder guidance", async () => {
+  const { createServer } = await import("node:http");
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r1-routes-"));
+  const boardsFolder = path.join(root, "boards");
+  const pkgCacheDir = path.join(root, "pkg-cache");
+  const pythonsDir = path.join(root, "pythons");
+  await Promise.all([
+    mkdir(boardsFolder, { recursive: true }),
+    mkdir(pkgCacheDir, { recursive: true }),
+    mkdir(pythonsDir, { recursive: true }),
+  ]);
+
+  const router = createV2ServerRouter({
+    boardsFolder,
+    packageCacheFolder: pkgCacheDir,
+    pythonsFolder: pythonsDir,
+    uvPath: "uv",
+    agentPrograms: [],
+    sandboxMode: "workspace-only",
+    openSourcePage: async () => {},
+  });
+
+  const httpServer = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function apiJson<T>(urlPath: string, opts?: { method?: string; body?: unknown }): Promise<{ status: number; body: T }> {
+    const resp = await fetch(`${baseUrl}${urlPath}`, {
+      method: opts?.method ?? "GET",
+      headers: opts?.body !== undefined ? { "Content-Type": "application/json" } : {},
+      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
+    const body = (await resp.json()) as T;
+    return { status: resp.status, body };
+  }
+
+  try {
+    // 1. SF Quick confound delimiter: semicolon-delimited CSV with 2 strata containing both groups!
+    const semiCsvPath = path.join(root, "semi-assay.csv");
+    const semiCsv = [
+      "sample_id;site;condition;value",
+      "S1;North;vehicle;10.0",
+      "S2;North;vehicle;10.5",
+      "S3;North;treated;18.0",
+      "S4;North;treated;18.5",
+      "S5;North;sham;16.0",
+      "S6;North;sham;16.5",
+      "S7;South;vehicle;9.8",
+      "S8;South;vehicle;10.2",
+      "S9;South;treated;17.8",
+      "S10;South;treated;18.2",
+      "S11;South;sham;15.8",
+      "S12;South;sham;16.2",
+      "",
+    ].join("\n");
+    await writeFile(semiCsvPath, semiCsv, "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "Semi Delimiter & BreakIt Study",
+        question: "Does treatment raise values?",
+        sourcePaths: [semiCsvPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+    const semiHash = createHash("sha256").update(semiCsv, "utf8").digest("hex");
+
+    const primaryCheck: Check = {
+      id: "chk-semi-primary",
+      kind: "data",
+      title: "Primary two-group semi check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Treated > vehicle",
+      evidenceSourceKind: "measured",
+      declaredInputs: ["semi-assay.csv"],
+      scriptPath: "checks/chk-semi-primary/script.py",
+      paramsPath: "checks/chk-semi-primary/params.json",
+      outDir: "checks/chk-semi-primary/out",
+      design: {
+        input_csv: "semi-assay.csv",
+        value_column: "value",
+        unit_column: "sample_id",
+        group_columns: ["site"],
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+          control_label: "sham",
+        },
+      },
+      dataUnit: {
+        unitKind: "global",
+        unitIds: ["S1", "S2", "S3", "S4"],
+        inputHashes: [semiHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      result: { verdict: "supports", summary: "ok", metrics: { diff: 8.0 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12",
+        scriptHash: "s1",
+        paramsHash: "p1",
+        inputHashes: { "semi-assay.csv": semiHash },
+        inputFileKinds: { "semi-assay.csv": "tabular" },
+        resultHash: "r1",
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      checks: { "chk-semi-primary": primaryCheck },
+      claims: [
+        {
+          id: "clm-semi",
+          text: "Treatment raises values.",
+          evidence: [{ checkId: "chk-semi-primary", role: "primary" }],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Quick confound on semicolon-delimited CSV must sniff ";" and succeed!
+    const qc = await apiJson<{ state: V2ProjectStateResponse; check: Check }>(
+      `/api/v2/projects/${projectId}/claims/clm-semi/quick-confound`,
+      { method: "POST", body: { column: "site" } },
+    );
+    assert.equal(qc.status, 200, "Quick confound on semicolon-delimited CSV must succeed");
+    assert.ok(qc.body.check.id.startsWith("breakit-subgroup-reversal-"));
+
+    // 2. MF #6: Scientist-initiated negative control with refutesClaimOnFailure: true + max_control_abs!
+    const negCtrl = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/clm-semi/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          sourceFile: "semi-assay.csv",
+          targetCheckId: "chk-semi-primary",
+          refutesClaimOnFailure: true,
+          params: {
+            input_csv: "semi-assay.csv",
+            delimiter: ";",
+            condition_column: "condition",
+            value_column: "value",
+            baseline_label: "vehicle",
+            active_label: "treated",
+            control_label: "sham",
+            max_control_abs: 0.5,
+          },
+        },
+      },
+    );
+    assert.equal(negCtrl.status, 200);
+    const projAfterCtrl = await readProject(projectDir);
+    const ctrlCheck = Object.values(projAfterCtrl.checks).find((c) => c.id.startsWith("breakit-negative-control-"));
+    assert.ok(ctrlCheck, "Expected negative control check to be created");
+    assert.equal(ctrlCheck.refutesClaimOnFailure, true, "Scientist-initiated negative control must persist refutesClaimOnFailure: true");
+    const ctrlParams = JSON.parse(await readFile(path.join(projectDir, ctrlCheck.paramsPath!), "utf8")) as Record<string, unknown>;
+    assert.equal(ctrlParams.refutes_claim_on_failure, true);
+    assert.equal(ctrlParams.max_control_abs, undefined, "Legacy max_control_abs must be normalized away");
+    assert.equal(ctrlParams.max_control_abs_effect, 0.5);
+
+    // 3. MF #9: Auto-plan deterministic Break-It ("Replan & rerun") when targetCheckId is given and params is omitted!
+    const replanned = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/clm-semi/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "duplicate-rows",
+          targetCheckId: "chk-semi-primary",
+        },
+      },
+    );
+    assert.equal(replanned.status, 200, "Auto-planned deterministic Break-It with omitted params must succeed");
+    const projAfterReplan = await readProject(projectDir);
+    const dupCheck = Object.values(projAfterReplan.checks).find((c) => c.id.startsWith("breakit-duplicate-rows-"));
+    assert.ok(dupCheck, "Expected auto-planned duplicate-rows check");
+    assert.equal(dupCheck.targetCheckId, "chk-semi-primary");
+    assert.notEqual(dupCheck.verdict, "failed");
+
+    // 4. SF Copied project guidance: idMismatch 409 message must instruct matching folder name!
+    const copyId = `${projectId}-copy`;
+    const copyDir = path.join(boardsFolder, copyId);
+    await mkdir(copyDir, { recursive: true });
+    await writeFile(
+      path.join(copyDir, "project.json"),
+      await readFile(path.join(projectDir, "project.json"), "utf8"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(copyDir, "claims.json"),
+      await readFile(path.join(projectDir, "claims.json"), "utf8"),
+      "utf8",
+    );
+    const blockedCopy = await apiJson<{ error: string }>(`/api/v2/projects/${copyId}/meta`, {
+      method: "PATCH",
+      body: { title: "Should be blocked" },
+    });
+    assert.equal(blockedCopy.status, 409);
+    assert.match(blockedCopy.body.error, /match the folder name/i);
+    assert.match(blockedCopy.body.error, /rename the folder/i);
+  } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R2 Builder C server-routes: MF #1 required sampleIdColumn + immediate ID refresh, MF #5a/d/e break-it replan/preservation/mismatch/refutes=false, SF refresh stopped:true", async () => {
+  const { createServer } = await import("node:http");
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r2-routes-"));
+  const boardsFolder = path.join(root, "boards");
+  const pkgCacheDir = path.join(root, "pkg-cache");
+  const pythonsDir = path.join(root, "pythons");
+  await Promise.all([
+    mkdir(boardsFolder, { recursive: true }),
+    mkdir(pkgCacheDir, { recursive: true }),
+    mkdir(pythonsDir, { recursive: true }),
+  ]);
+
+  let resolveHungRefresh: (() => void) | undefined;
+  const stoppableProg: AgentProgram = {
+    name: "claude-code",
+    defaultChoice: { model: "claude-sonnet-4-6" },
+    async listModels() {
+      return [{ name: "claude-sonnet-4-6", displayName: "Sonnet", efforts: [] }];
+    },
+    startRun: (): AgentRun => {
+      const done = new Promise<void>((resolve) => {
+        resolveHungRefresh = () => resolve();
+      });
+      return {
+        done,
+        stop: async () => {
+          resolveHungRefresh?.();
+        },
+      };
+    },
+  };
+
+  const router = createV2ServerRouter({
+    boardsFolder,
+    packageCacheFolder: pkgCacheDir,
+    pythonsFolder: pythonsDir,
+    uvPath: "uv",
+    agentPrograms: [stoppableProg],
+    openSourcePage: async () => {},
+    sandboxMode: "workspace-only",
+  });
+  const httpServer = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function apiJson<T>(
+    urlPath: string,
+    opts?: { method?: string; body?: unknown },
+  ): Promise<{ status: number; body: T }> {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      method: opts?.method ?? "GET",
+      headers: opts?.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    return { status: res.status, body: (await res.json()) as T };
+  }
+
+  try {
+    // --- 1. MF #1: Require sampleIdColumn on tabular sources & refresh existing checks' IDs immediately on save ---
+    const csvA = path.join(root, "r2-cohort-a.csv");
+    const csvB = path.join(root, "r2-cohort-b.csv");
+    const contentA = "row_idx,patient_id,condition,value\n1,PA1,vehicle,10.0\n2,PA2,treated,18.0\n3,PA3,vehicle,10.2\n4,PA4,treated,17.8\n";
+    const contentB = "row_idx,patient_id,condition,value\n1,PB1,vehicle,9.8\n2,PB2,treated,17.6\n3,PB3,vehicle,10.1\n4,PB4,treated,18.4\n";
+    await writeFile(csvA, contentA, "utf8");
+    await writeFile(csvB, contentB, "utf8");
+    const hashA = createHash("sha256").update(contentA, "utf8").digest("hex");
+    const hashB = createHash("sha256").update(contentB, "utf8").digest("hex");
+
+    const created1 = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "MF1 Refresh IDs Study",
+        question: "Does treatment replicate when sampleIdColumn is corrected after analysis?",
+        sourcePaths: [csvA, csvB],
+        startIntake: false,
+      },
+    });
+    assert.equal(created1.status, 201);
+    const p1Id = created1.body.evaluated.project.id;
+    const p1Dir = path.join(boardsFolder, p1Id);
+    const now = new Date().toISOString();
+    const dummyScript = "print('ok')\n";
+    const dummyScriptHash = createHash("sha256").update(dummyScript, "utf8").digest("hex");
+    const dummyParams = { alpha: 0.05 };
+    const dummyParamsHash = createHash("sha256").update(`${JSON.stringify(dummyParams, null, 2)}\n`, "utf8").digest("hex");
+    const dummyResult = { verdict: "supports" as const, summary: "Positive", metrics: { diff: 7.9 } };
+    const dummyResultText = `${JSON.stringify(dummyResult, null, 2)}\n`;
+    const dummyResultHash = createHash("sha256").update(dummyResultText, "utf8").digest("hex");
+
+    // Both checks initially extracted the WRONG column ("row_idx" with overlapping IDs ["1","2","3","4"])!
+    const makeWrongIdCheck = (id: string, role: "primary" | "replication", file: string, fileHash: string): Check => ({
+      id,
+      kind: "data",
+      title: `Check on ${file}`,
+      role,
+      verdict: "supports",
+      summary: "Effect confirmed.",
+      evidenceSourceKind: "measured",
+      declaredInputs: [file],
+      scriptPath: `checks/${id}/script.py`,
+      paramsPath: `checks/${id}/params.json`,
+      outDir: `checks/${id}/out`,
+      dataUnit: {
+        unitKind: "global",
+        unitColumn: "row_idx",
+        unitColumnByInput: { [file]: "row_idx" },
+        unitIds: ["1", "2", "3", "4"],
+        inputHashes: [fileHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: { [`fp-${id}`]: 1 },
+      },
+      result: dummyResult,
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12",
+        scriptHash: dummyScriptHash,
+        paramsHash: dummyParamsHash,
+        inputHashes: { [file]: fileHash },
+        inputFileKinds: { [file]: "tabular" },
+        resultHash: dummyResultHash,
+        exitCode: 0,
+        durationMs: 5,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    });
+    const chkA = makeWrongIdCheck("chk-mf1-a", "primary", "r2-cohort-a.csv", hashA);
+    const chkB = makeWrongIdCheck("chk-mf1-b", "replication", "r2-cohort-b.csv", hashB);
+    await writeCheckFiles(p1Dir, chkA, { script: dummyScript, params: dummyParams });
+    await writeCheckFiles(p1Dir, chkB, { script: dummyScript, params: dummyParams });
+    await writeFile(path.join(p1Dir, "checks/chk-mf1-a/out/result.json"), dummyResultText, "utf8");
+    await writeFile(path.join(p1Dir, "checks/chk-mf1-b/out/result.json"), dummyResultText, "utf8");
+
+    const p1 = await readProject(p1Dir);
+    await writeProject(p1Dir, {
+      ...p1,
+      requireBreakItForReplication: false,
+      checks: { [chkA.id]: chkA, [chkB.id]: chkB },
+      claims: [
+        {
+          id: "clm-mf1",
+          text: "Treatment increases readout across cohorts.",
+          evidence: [
+            { checkId: chkA.id, role: "primary" },
+            { checkId: chkB.id, role: "replication" },
+          ],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Missing sampleIdColumn on tabular source MUST return HTTP 400!
+    const missingCol = await apiJson<{ error: string }>(
+      `/api/v2/projects/${p1Id}/sources/${encodeURIComponent("r2-cohort-a.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: hashA,
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "participant_id",
+          cohortId: "cohort-a",
+        },
+      },
+    );
+    assert.equal(missingCol.status, 400, "Tabular sampling record without sampleIdColumn must return HTTP 400");
+
+    // Confirming sampleIdColumn: "patient_id" on both tables refreshes existing checks' unitIds/unitColumn/unitColumnByInput -> Replicated!
+    const confirmA = await apiJson<V2UpsertSourceSamplingRecordResponse>(
+      `/api/v2/projects/${p1Id}/sources/${encodeURIComponent("r2-cohort-a.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: hashA,
+          sampledPopulation: "Clinic A adults",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "patient_id",
+          cohortId: "cohort-a",
+        },
+      },
+    );
+    assert.equal(confirmA.status, 200);
+    const refreshedProjA = await readProject(p1Dir);
+    assert.equal(refreshedProjA.checks["chk-mf1-a"]?.dataUnit.unitColumn, "patient_id");
+    assert.deepEqual(refreshedProjA.checks["chk-mf1-a"]?.dataUnit.unitIds, ["PA1", "PA2", "PA3", "PA4"]);
+    assert.deepEqual(refreshedProjA.checks["chk-mf1-a"]?.dataUnit.unitColumnByInput, {
+      "r2-cohort-a.csv": "patient_id",
+    });
+
+    const confirmB = await apiJson<V2UpsertSourceSamplingRecordResponse>(
+      `/api/v2/projects/${p1Id}/sources/${encodeURIComponent("r2-cohort-b.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: hashB,
+          sampledPopulation: "Clinic B adults",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "patient_id",
+          cohortId: "cohort-b",
+        },
+      },
+    );
+    assert.equal(confirmB.status, 200);
+    assert.equal(
+      confirmB.body.state.evaluated.claims[0]?.primaryStatus,
+      "replicated",
+      "Correcting sampleIdColumn on existing checks must immediately enable Replicated status",
+    );
+
+    // --- 2. MF #5a, #5d, #5e: cutoff 5 -> 7 replan preserving custom offsets + scientist settings,
+    //        refutesClaimOnFailure: false override, and explicit mismatched baseline_cutoff: 5 rejected with 409! ---
+    const doseCsv = path.join(root, "dose-response.csv");
+    await writeFile(
+      doseCsv,
+      [
+        "sample_id,dose,condition,value",
+        "S1,2,vehicle,10.0",
+        "S2,3,vehicle,10.2",
+        "S3,4,sham,10.1",
+        "S4,5,sham,10.3",
+        "S5,6,treated,18.0",
+        "S6,7,treated,18.5",
+        "S7,8,treated,19.0",
+        "S8,9,treated,19.5",
+        "S9,10,treated,20.0",
+        "S10,1,vehicle,9.8",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const created2 = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "MF5 Break-It Replan Study",
+        question: "Does high dose raise values?",
+        sourcePaths: [doseCsv],
+        startIntake: false,
+      },
+    });
+    assert.equal(created2.status, 201);
+    const p2Id = created2.body.evaluated.project.id;
+    const p2Dir = path.join(boardsFolder, p2Id);
+    const doseUnit = await extractCsvDataUnit(path.join(p2Dir, "sources", "dose-response.csv"), {
+      unitColumn: "sample_id",
+      unitKind: "global",
+    });
+
+    const thresholdScript = [
+      "import argparse, csv, json, pathlib",
+      "parser = argparse.ArgumentParser()",
+      "parser.add_argument('--params', required=True)",
+      "parser.add_argument('--out', required=True)",
+      "args = parser.parse_args()",
+      "params = json.loads(pathlib.Path(args.params).read_text())",
+      "cutoff = float(params['cutoff'])",
+      "rows = list(csv.DictReader(open('sources/dose-response.csv')))",
+      "hi = [float(r['value']) for r in rows if float(r['dose']) > cutoff]",
+      "lo = [float(r['value']) for r in rows if float(r['dose']) <= cutoff]",
+      "diff = (sum(hi)/len(hi)) - (sum(lo)/len(lo))",
+      "pathlib.Path(args.out).mkdir(parents=True, exist_ok=True)",
+      "(pathlib.Path(args.out) / 'result.json').write_text(json.dumps({'verdict': 'supports', 'summary': f'diff={diff:.2f}', 'metrics': {'diff': diff}}))",
+      "",
+    ].join("\n");
+
+    const targetThresh: Check = {
+      id: "chk-thresh-primary",
+      kind: "data",
+      title: "Dose threshold primary",
+      role: "primary",
+      verdict: "supports",
+      summary: "High dose raises value.",
+      evidenceSourceKind: "measured",
+      declaredInputs: ["dose-response.csv"],
+      design: {
+        input_csv: "dose-response.csv",
+        value_column: "value",
+        comparison: {
+          kind: "threshold",
+          threshold_column: "dose",
+          cutoff: 5,
+          cutoff_param: "cutoff",
+        },
+        unit_column: "sample_id",
+        low_operator: "le",
+      },
+      dataUnit: doseUnit,
+      scriptPath: "checks/chk-thresh-primary/script.py",
+      paramsPath: "checks/chk-thresh-primary/params.json",
+      outDir: "checks/chk-thresh-primary/out",
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const targetTwoGroup: Check = {
+      id: "chk-twogroup-primary",
+      kind: "data",
+      title: "Two-group primary",
+      role: "primary",
+      verdict: "supports",
+      summary: "Treated exceeds vehicle.",
+      evidenceSourceKind: "measured",
+      declaredInputs: ["dose-response.csv"],
+      design: {
+        input_csv: "dose-response.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+          control_label: "sham",
+        },
+        unit_column: "sample_id",
+      },
+      dataUnit: doseUnit,
+      scriptPath: "checks/chk-twogroup-primary/script.py",
+      paramsPath: "checks/chk-twogroup-primary/params.json",
+      outDir: "checks/chk-twogroup-primary/out",
+      result: { verdict: "supports", summary: "Treated > vehicle", metrics: { diff: 8.5 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12",
+        scriptHash: dummyScriptHash,
+        paramsHash: dummyParamsHash,
+        inputHashes: { "dose-response.csv": doseUnit.inputHashes[0]! },
+        resultHash: dummyResultHash,
+        exitCode: 0,
+        durationMs: 5,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    await writeCheckFiles(p2Dir, targetThresh, { script: thresholdScript, params: { cutoff: 5 } });
+    await writeCheckFiles(p2Dir, targetTwoGroup, { script: dummyScript, params: dummyParams });
+    const p2Init = await readProject(p2Dir);
+    await writeProject(p2Dir, {
+      ...p2Init,
+      checks: { [targetThresh.id]: targetThresh, [targetTwoGroup.id]: targetTwoGroup },
+      claims: [
+        {
+          id: "clm-thresh",
+          text: "High dose raises outcome.",
+          evidence: [{ checkId: targetThresh.id, role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-twogroup",
+          text: "Treated raises outcome vs vehicle.",
+          evidence: [{ checkId: targetTwoGroup.id, role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Run targetThresh initially at cutoff 5 via params route so it has a real lastRun!
+    const runAt5 = await apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${p2Id}/checks/chk-thresh-primary/params`,
+      { method: "PATCH", body: { paramsPatch: { cutoff: 5 } } },
+    );
+    assert.equal(runAt5.status, 200);
+
+    // Create initial cutoff-sweep with CUSTOM relative offsets [-1, 0, +1] -> [4, 5, 6] and custom alpha & min_survival_fraction!
+    const sweep1 = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${p2Id}/claims/clm-thresh/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "cutoff-sweep",
+          sourceFile: "dose-response.csv",
+          targetCheckId: "chk-thresh-primary",
+          params: {
+            input_csv: "dose-response.csv",
+            threshold_column: "dose",
+            value_column: "value",
+            cutoffs: [4, 5, 6],
+            baseline_cutoff: 5,
+            alpha: 0.01,
+            min_survival_fraction: 0.8,
+            low_operator: "le",
+          },
+        },
+      },
+    );
+    assert.equal(sweep1.status, 200);
+    const p2AfterSweep1 = await readProject(p2Dir);
+    const sweep1Check = Object.values(p2AfterSweep1.checks).find((c) => c.id.startsWith("breakit-cutoff-sweep-"));
+    assert.ok(sweep1Check);
+
+    // Now move target cutoff 5 -> 7! sweep1Check becomes stale!
+    const runAt7 = await apiJson<V2UpdateParamsResponse>(
+      `/api/v2/projects/${p2Id}/checks/chk-thresh-primary/params`,
+      { method: "PATCH", body: { paramsPatch: { cutoff: 7 } } },
+    );
+    assert.equal(runAt7.status, 200);
+    assert.equal(runAt7.body.state.evaluated.checkFreshness[sweep1Check.id]?.isStale, true);
+
+    // (d) Explicit mismatched baseline_cutoff: 5 when target is 7 MUST be rejected with HTTP 409!
+    const staleExplicit = await apiJson<{ error: string }>(
+      `/api/v2/projects/${p2Id}/claims/clm-thresh/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "cutoff-sweep",
+          sourceFile: "dose-response.csv",
+          targetCheckId: "chk-thresh-primary",
+          supersedesCheckId: sweep1Check.id,
+          params: {
+            input_csv: "dose-response.csv",
+            threshold_column: "dose",
+            value_column: "value",
+            cutoffs: [4, 5, 6],
+            baseline_cutoff: 5,
+            low_operator: "le",
+          },
+        },
+      },
+    );
+    assert.equal(staleExplicit.status, 409, "Explicit baseline_cutoff: 5 when target moved to 7 must reject with HTTP 409");
+
+    // (a) Auto-planned replan with supersedesCheckId (omitted params) updates baseline_cutoff to 7,
+    //     shifts custom offsets [-1, 0, +1] -> [6, 7, 8], preserves alpha=0.01 & min_survival_fraction=0.8, and certifies current!
+    const replannedSweep = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${p2Id}/claims/clm-thresh/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "cutoff-sweep",
+          targetCheckId: "chk-thresh-primary",
+          supersedesCheckId: sweep1Check.id,
+        },
+      },
+    );
+    assert.equal(replannedSweep.status, 200);
+    const p2AfterReplan = await readProject(p2Dir);
+    const sweep2Check = Object.values(p2AfterReplan.checks).find(
+      (c) => c.id.startsWith("breakit-cutoff-sweep-") && c.id !== sweep1Check.id,
+    );
+    assert.ok(sweep2Check);
+    assert.equal(sweep2Check.supersedesCheckId, sweep1Check.id);
+    assert.equal(replannedSweep.body.evaluated.checkFreshness[sweep2Check.id]?.isStale, false);
+    const sweep2Params = JSON.parse(await readFile(path.join(p2Dir, sweep2Check.paramsPath!), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(sweep2Params.baseline_cutoff, 7);
+    assert.deepEqual(sweep2Params.cutoffs, [6, 7, 8]);
+    assert.equal(sweep2Params.alpha, 0.01);
+    assert.equal(sweep2Params.min_survival_fraction, 0.8);
+
+    // (b) Preserved scientist-configured settings on negative-control replacement (max_control_ratio, max_control_abs_effect, alpha, refutesClaimOnFailure)
+    const neg1 = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${p2Id}/claims/clm-twogroup/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          sourceFile: "dose-response.csv",
+          targetCheckId: "chk-twogroup-primary",
+          refutesClaimOnFailure: true,
+          params: {
+            input_csv: "dose-response.csv",
+            condition_column: "condition",
+            value_column: "value",
+            baseline_label: "vehicle",
+            active_label: "treated",
+            control_label: "sham",
+            max_control_ratio: 0.25,
+            max_control_abs: 0.6,
+            alpha: 0.02,
+          },
+        },
+      },
+    );
+    assert.equal(neg1.status, 200);
+    const p2AfterNeg1 = await readProject(p2Dir);
+    const neg1Check = Object.values(p2AfterNeg1.checks).find((c) => c.id.startsWith("breakit-negative-control-"));
+    assert.ok(neg1Check);
+    assert.equal(neg1Check.refutesClaimOnFailure, true);
+    // Mark neg1Check stale so auto-planned replacement supersedes it
+    await writeProject(p2Dir, {
+      ...p2AfterNeg1,
+      checks: {
+        ...p2AfterNeg1.checks,
+        [neg1Check.id]: { ...neg1Check, verdict: "stale" },
+      },
+    });
+    const neg2 = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${p2Id}/claims/clm-twogroup/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          targetCheckId: "chk-twogroup-primary",
+          supersedesCheckId: neg1Check.id,
+        },
+      },
+    );
+    assert.equal(neg2.status, 200);
+    const p2AfterNeg2 = await readProject(p2Dir);
+    const neg2Check = Object.values(p2AfterNeg2.checks).find(
+      (c) => c.id.startsWith("breakit-negative-control-") && c.id !== neg1Check.id,
+    );
+    assert.ok(neg2Check);
+    assert.equal(neg2Check.refutesClaimOnFailure, true, "Auto-planned replacement must preserve refutesClaimOnFailure: true");
+    const neg2Params = JSON.parse(await readFile(path.join(p2Dir, neg2Check.paramsPath!), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(neg2Params.max_control_ratio, 0.25);
+    assert.equal(neg2Params.max_control_abs_effect, 0.6);
+    assert.equal(neg2Params.max_control_abs, undefined);
+    assert.equal(neg2Params.alpha, 0.02);
+    assert.equal(neg2Params.refutes_claim_on_failure, true);
+
+    // (c) Explicit refutesClaimOnFailure: false overrides params.refutes_claim_on_failure: true!
+    const neg3 = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${p2Id}/claims/clm-twogroup/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          sourceFile: "dose-response.csv",
+          targetCheckId: "chk-twogroup-primary",
+          refutesClaimOnFailure: false,
+          params: {
+            input_csv: "dose-response.csv",
+            condition_column: "condition",
+            value_column: "value",
+            baseline_label: "vehicle",
+            active_label: "treated",
+            control_label: "sham",
+            refutes_claim_on_failure: true,
+          },
+        },
+      },
+    );
+    assert.equal(neg3.status, 200);
+    const p2AfterNeg3 = await readProject(p2Dir);
+    const neg3Check = Object.values(p2AfterNeg3.checks).find(
+      (c) => c.id.startsWith("breakit-negative-control-") && c.id !== neg1Check.id && c.id !== neg2Check.id,
+    );
+    assert.ok(neg3Check);
+    assert.equal(
+      neg3Check.refutesClaimOnFailure,
+      undefined,
+      "Explicit refutesClaimOnFailure: false must NOT set Check.refutesClaimOnFailure",
+    );
+    const neg3Params = JSON.parse(await readFile(path.join(p2Dir, neg3Check.paramsPath!), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(
+      neg3Params.refutes_claim_on_failure,
+      false,
+      "Explicit refutesClaimOnFailure: false must force params.refutes_claim_on_failure = false",
+    );
+
+    // (e) Legacy target check without structured design + supersedesCheckId reuses old params.json
+    //     instead of throwing HTTP 400 "has no structured design", letting findTargetDesignMismatches decide!
+    const p2ForLegacy = await readProject(p2Dir);
+    const { design: _dropDesign, ...legacyTargetWithoutDesign } = p2ForLegacy.checks["chk-thresh-primary"]!;
+    const legacySweepStale: Check = {
+      ...sweep2Check,
+      id: "breakit-cutoff-sweep-legacy-stale",
+      scriptPath: "checks/breakit-cutoff-sweep-legacy-stale/script.py",
+      paramsPath: "checks/breakit-cutoff-sweep-legacy-stale/params.json",
+      outDir: "checks/breakit-cutoff-sweep-legacy-stale/out",
+      verdict: "stale",
+    };
+    await writeCheckFiles(p2Dir, legacySweepStale, {
+      script: await readFile(path.join(p2Dir, sweep2Check.scriptPath!), "utf8"),
+      params: sweep2Params,
+    });
+    await writeProject(p2Dir, {
+      ...p2ForLegacy,
+      checks: {
+        ...p2ForLegacy.checks,
+        "chk-thresh-primary": legacyTargetWithoutDesign,
+        [legacySweepStale.id]: legacySweepStale,
+      },
+      claims: p2ForLegacy.claims.map((c) =>
+        c.id === "clm-thresh"
+          ? { ...c, evidence: [...c.evidence, { checkId: legacySweepStale.id, role: "break-it" as const }] }
+          : c,
+      ),
+    });
+    const legacyReplan = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${p2Id}/claims/clm-thresh/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "cutoff-sweep",
+          targetCheckId: "chk-thresh-primary",
+          supersedesCheckId: legacySweepStale.id,
+        },
+      },
+    );
+    assert.equal(
+      legacyReplan.status,
+      200,
+      "Legacy target without structured design must reuse superseded params.json instead of returning 400",
+    );
+
+    // --- 3. SF Refresh Answer stopped: true ---
+    const qId = created2.body.evaluated.project.questions?.[0]?.id ?? "q-1";
+    const refreshPromise = apiJson<{
+      state: V2ProjectStateResponse;
+      clearedStaleReason: boolean;
+      stopped?: boolean;
+    }>(`/api/v2/projects/${p2Id}/questions/${encodeURIComponent(qId)}/refresh-answer`, {
+      method: "POST",
+      body: { choice: { agentProgram: "claude-code", model: "claude-sonnet-4-6" } },
+    });
+    // Wait briefly until run registers as active, then stop it via POST /stop!
+    for (let i = 0; i < 40 && resolveHungRefresh === undefined; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(resolveHungRefresh !== undefined, "Expected refresh synthesis run to launch");
+    const stopRes = await apiJson<{ ok: boolean }>(`/api/v2/projects/${p2Id}/runs/stop`, { method: "POST" });
+    assert.equal(stopRes.status, 200);
+    const refreshRes = await refreshPromise;
+    assert.equal(refreshRes.status, 200);
+    assert.equal(refreshRes.body.stopped, true, "Stopped refresh-answer response must include stopped: true");
+  } finally {
+    resolveHungRefresh?.();
+    httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R3 Builder C server-routes: MF #2 smuggling + supersedes validation, MF #4a max_duplicate_fraction & cutoff grid untouched, SF Quick Confound targetCheckId/RunHash, SF Sampling rollback preserving Undo", async () => {
+  const { createServer } = await import("node:http");
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+  const { ingestAgentProposal } = await import("../../src/v2/agent-runner.ts");
+  const { createRunSnapshot, finalizeRunSnapshot, getLatestUndoableSnapshot } = await import("../../src/v2/snapshot.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r3-routes-"));
+  const boardsFolder = path.join(root, "boards");
+  const pkgCacheDir = path.join(root, "pkg-cache");
+  const pythonsDir = path.join(root, "pythons");
+  await Promise.all([
+    mkdir(boardsFolder, { recursive: true }),
+    mkdir(pkgCacheDir, { recursive: true }),
+    mkdir(pythonsDir, { recursive: true }),
+  ]);
+
+  const router = createV2ServerRouter({
+    boardsFolder,
+    packageCacheFolder: pkgCacheDir,
+    pythonsFolder: pythonsDir,
+    uvPath: "uv",
+    agentPrograms: [],
+    openSourcePage: async () => {},
+    sandboxMode: "workspace-only",
+  });
+  const httpServer = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function apiJson<T>(urlPath: string, opts?: { method?: string; body?: unknown }): Promise<{ status: number; body: T }> {
+    const resp = await fetch(`${baseUrl}${urlPath}`, {
+      method: opts?.method ?? "GET",
+      headers: opts?.body !== undefined ? { "Content-Type": "application/json" } : {},
+      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
+    const body = (await resp.json()) as T;
+    return { status: resp.status, body };
+  }
+
+  try {
+    const csvPath = path.join(root, "cohort.csv");
+    const csvText = [
+      "sample_id,batch,site,condition,dose,value",
+      "S1,B1,North,vehicle,3,10.0",
+      "S2,B2,North,vehicle,4,10.5",
+      "S3,B1,North,treated,6,18.0",
+      "S4,B2,North,treated,7,18.5",
+      "S5,B1,North,sham,5,10.2",
+      "S6,B2,South,vehicle,3,9.8",
+      "S7,B1,South,vehicle,4,10.1",
+      "S8,B2,South,treated,6,17.8",
+      "S9,B1,South,treated,7,18.2",
+      "S10,B2,South,sham,5,10.0",
+      "",
+    ].join("\n");
+    await writeFile(csvPath, csvText, "utf8");
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "R3 Builder C Routes Study",
+        question: "Does treatment raise value?",
+        sourcePaths: [csvPath],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+    const csvHash = createHash("sha256").update(csvText, "utf8").digest("hex");
+
+    const twoGroupTarget: Check = {
+      id: "chk-two-group",
+      kind: "data",
+      title: "Two-group primary",
+      role: "primary",
+      verdict: "supports",
+      summary: "Treated > vehicle",
+      evidenceSourceKind: "measured",
+      declaredInputs: ["cohort.csv"],
+      scriptPath: "checks/chk-two-group/script.py",
+      paramsPath: "checks/chk-two-group/params.json",
+      outDir: "checks/chk-two-group/out",
+      design: {
+        input_csv: "cohort.csv",
+        value_column: "value",
+        unit_column: "sample_id",
+        group_columns: ["site"],
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+          control_label: "sham",
+        },
+      },
+      dataUnit: {
+        unitKind: "global",
+        unitIds: ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"],
+        inputHashes: [csvHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      result: { verdict: "supports", summary: "ok", metrics: { diff: 8.0 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12",
+        scriptHash: "s-tg",
+        paramsHash: "p-tg",
+        inputHashes: { "cohort.csv": csvHash },
+        inputFileKinds: { "cohort.csv": "tabular" },
+        resultHash: "r-tg",
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const threshTarget: Check = {
+      ...twoGroupTarget,
+      id: "chk-thresh",
+      title: "Threshold primary",
+      scriptPath: "checks/chk-thresh/script.py",
+      paramsPath: "checks/chk-thresh/params.json",
+      outDir: "checks/chk-thresh/out",
+      design: {
+        input_csv: "cohort.csv",
+        value_column: "value",
+        unit_column: "sample_id",
+        low_operator: "le",
+        comparison: {
+          kind: "threshold",
+          threshold_column: "dose",
+          cutoff: 5,
+          cutoff_param: "cutoff",
+        },
+      },
+      lastRun: {
+        ...twoGroupTarget.lastRun!,
+        scriptHash: "s-th",
+        paramsHash: "p-th",
+        resultHash: "r-th",
+      },
+    };
+    await writeCheckFiles(projectDir, twoGroupTarget, { script: "print('tg')", params: {} });
+    await writeCheckFiles(projectDir, threshTarget, { script: "print('th')", params: { cutoff: 5 } });
+
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      checks: {
+        [twoGroupTarget.id]: twoGroupTarget,
+        [threshTarget.id]: threshTarget,
+      },
+      claims: [
+        {
+          id: "clm-main",
+          text: "Treatment raises values.",
+          evidence: [
+            { checkId: twoGroupTarget.id, role: "primary" },
+            { checkId: threshTarget.id, role: "replication" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-other",
+          text: "Other unrelated finding.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. MF #2 end-to-end: agent proposal tries to smuggle refutes_claim_on_failure: true in params
+    //    on a negative-control check -> stripped at ingest -> later scientist Rerun does NOT promote!
+    const runId = "run-r3-negctrl-smuggle";
+    const stagingDir = path.join(projectDir, "work", "v2-runs", runId);
+    await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+    await writeFile(
+      path.join(stagingDir, "scripts", "neg.py"),
+      [
+        "import json, pathlib, sys",
+        "out = pathlib.Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)",
+        "(out / 'result.json').write_text(json.dumps({'verdict': 'supports', 'summary': 'ok', 'metrics': {'ok': 1}, 'details': {'break_it_kind': 'negative-control'}}))",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(stagingDir, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "breakit-negative-control-smuggled",
+            kind: "data",
+            title: "Negative control (sham)",
+            role: "control",
+            targetClaimIds: ["clm-main"],
+            declaredInputs: ["cohort.csv"],
+            scriptFile: "scripts/neg.py",
+            params: {
+              input_csv: "cohort.csv",
+              condition_column: "condition",
+              value_column: "value",
+              baseline_label: "vehicle",
+              active_label: "treated",
+              control_label: "sham",
+              refutes_claim_on_failure: true,
+            },
+            refutesClaimOnFailure: true,
+          },
+        ],
+        changes: [],
+      }),
+      "utf8",
+    );
+    await ingestAgentProposal(
+      projectDir,
+      runId,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+    // Mark it stale + targeting chk-two-group so scientist Rerun supersedes it.
+    const projBeforeRerun = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projBeforeRerun,
+      checks: {
+        ...projBeforeRerun.checks,
+        "breakit-negative-control-smuggled": {
+          ...projBeforeRerun.checks["breakit-negative-control-smuggled"]!,
+          verdict: "stale",
+          targetCheckId: "chk-two-group",
+        },
+      },
+    });
+    const rerunSmuggled = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/clm-main/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          targetCheckId: "chk-two-group",
+          supersedesCheckId: "breakit-negative-control-smuggled",
+        },
+      },
+    );
+    assert.equal(rerunSmuggled.status, 200);
+    const projAfterSmuggleRerun = await readProject(projectDir);
+    const rerunNegCheck = Object.values(projAfterSmuggleRerun.checks).find(
+      (c) => c.id.startsWith("breakit-negative-control-") && c.id !== "breakit-negative-control-smuggled",
+    );
+    assert.ok(rerunNegCheck);
+    assert.equal(
+      rerunNegCheck.refutesClaimOnFailure,
+      undefined,
+      "MF #2: Scientist Rerun of agent check that tried to smuggle refutes_claim_on_failure must NOT promote refutesClaimOnFailure",
+    );
+
+    // MF #1a / MF #2: targetCheckId not active on claim rejects with 409; supersedesCheckId wrong kind/target rejects with 400!
+    const wrongClaim = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/clm-other/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          targetCheckId: "chk-two-group",
+          supersedesCheckId: "breakit-negative-control-smuggled",
+        },
+      },
+    );
+    assert.equal(wrongClaim.status, 409);
+    assert.match(wrongClaim.body.error, /is no longer an active primary\/replication check on finding/i);
+    const wrongKind = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/clm-main/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "duplicate-rows",
+          targetCheckId: "chk-two-group",
+          supersedesCheckId: "breakit-negative-control-smuggled",
+        },
+      },
+    );
+    assert.equal(wrongKind.status, 400);
+    const wrongTarget = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/clm-main/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "negative-control",
+          targetCheckId: "chk-thresh",
+          supersedesCheckId: "breakit-negative-control-smuggled",
+        },
+      },
+    );
+    assert.equal(wrongTarget.status, 400);
+
+    // 2. MF #4a: max_duplicate_fraction: 0.02 MUST be preserved on Rerun!
+    const dup1 = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/clm-main/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "duplicate-rows",
+        sourceFile: "cohort.csv",
+        targetCheckId: "chk-two-group",
+        params: {
+          input_csv: "cohort.csv",
+          id_column: "sample_id",
+          value_columns: ["value"],
+          max_duplicate_fraction: 0.02,
+        },
+      },
+    });
+    assert.equal(dup1.status, 200);
+    const projAfterDup1 = await readProject(projectDir);
+    const dup1Check = Object.values(projAfterDup1.checks).find((c) => c.id.startsWith("breakit-duplicate-rows-"))!;
+    assert.ok(dup1Check);
+    await writeProject(projectDir, {
+      ...projAfterDup1,
+      checks: { ...projAfterDup1.checks, [dup1Check.id]: { ...dup1Check, verdict: "stale" } },
+    });
+    const dup2 = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/clm-main/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "duplicate-rows",
+        targetCheckId: "chk-two-group",
+        supersedesCheckId: dup1Check.id,
+      },
+    });
+    assert.equal(dup2.status, 200);
+    const projAfterDup2 = await readProject(projectDir);
+    const dup2Check = Object.values(projAfterDup2.checks).find(
+      (c) => c.id.startsWith("breakit-duplicate-rows-") && c.id !== dup1Check.id,
+    )!;
+    assert.ok(dup2Check);
+    const dup2Params = JSON.parse(await readFile(path.join(projectDir, dup2Check.paramsPath!), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(dup2Params.max_duplicate_fraction, 0.02, "MF #4a: max_duplicate_fraction=0.02 must be preserved on Rerun");
+
+    // 3. SF cutoff grid: when baseline_cutoff did NOT change (still 5), keep custom [3, 4, 5, 6, 7] untouched!
+    const sweep1 = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/clm-main/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "cutoff-sweep",
+        sourceFile: "cohort.csv",
+        targetCheckId: "chk-thresh",
+        params: {
+          input_csv: "cohort.csv",
+          threshold_column: "dose",
+          value_column: "value",
+          baseline_cutoff: 5,
+          cutoffs: [3, 4, 5, 6, 7],
+          low_operator: "le",
+        },
+      },
+    });
+    assert.equal(sweep1.status, 200);
+    const projAfterSweep1 = await readProject(projectDir);
+    const sweep1Check = Object.values(projAfterSweep1.checks).find((c) => c.id.startsWith("breakit-cutoff-sweep-"))!;
+    await writeProject(projectDir, {
+      ...projAfterSweep1,
+      checks: { ...projAfterSweep1.checks, [sweep1Check.id]: { ...sweep1Check, verdict: "stale" } },
+    });
+    const sweep2 = await apiJson<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/clm-main/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "cutoff-sweep",
+        targetCheckId: "chk-thresh",
+        supersedesCheckId: sweep1Check.id,
+      },
+    });
+    assert.equal(sweep2.status, 200);
+    const projAfterSweep2 = await readProject(projectDir);
+    const sweep2Check = Object.values(projAfterSweep2.checks).find(
+      (c) => c.id.startsWith("breakit-cutoff-sweep-") && c.id !== sweep1Check.id,
+    )!;
+    const sweep2Params = JSON.parse(await readFile(path.join(projectDir, sweep2Check.paramsPath!), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.deepEqual(
+      sweep2Params.cutoffs,
+      [3, 4, 5, 6, 7],
+      "SF cutoff grid: unchanged baseline_cutoff must keep custom [3, 4, 5, 6, 7] grid untouched",
+    );
+
+    // 4. SF Quick Confound: attaches targetCheckId and targetCheckRunHash, AND works on custom column "batch" not in design.group_columns!
+    const qc = await apiJson<{ state: V2ProjectStateResponse; check: Check }>(
+      `/api/v2/projects/${projectId}/claims/clm-main/quick-confound`,
+      { method: "POST", body: { column: "batch" } },
+    );
+    assert.equal(qc.status, 200);
+    assert.equal(qc.body.check.targetCheckId, "chk-two-group", "SF Quick Confound must attach targetCheckId");
+    assert.ok(qc.body.check.targetCheckRunHash, "SF Quick Confound must attach targetCheckRunHash");
+
+    // 5. SF Sampling Save: if DRAFT.md write fails, project.json rolls back and Undo is NEVER cleared!
+    const snap = await createRunSnapshot(projectDir, "snap-r3-undo-test", { runKind: "ask" });
+    await finalizeRunSnapshot(projectDir, snap.snapshotId);
+    assert.ok(await getLatestUndoableSnapshot(projectDir), "Expected active undoable snapshot before sampling save");
+    // Replace DRAFT.md with a directory so atomic write to DRAFT.md fails!
+    const draftPath = path.join(projectDir, "DRAFT.md");
+    await rm(draftPath, { recursive: true, force: true });
+    await mkdir(draftPath, { recursive: true });
+    const failedSave = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("cohort.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: csvHash,
+          sampledPopulation: "Clinic cohort",
+          sampleIdSystem: "sample_id",
+          sampleIdColumn: "sample_id",
+          cohortId: "cohort-1",
+        },
+      },
+    );
+    assert.notEqual(failedSave.status, 200, "Saving when DRAFT.md write fails must report an error");
+    assert.ok(
+      await getLatestUndoableSnapshot(projectDir),
+      "SF Sampling Save: Undo snapshot must NOT be cleared when DRAFT.md write fails",
+    );
+    const projAfterFailedSave = await readProject(projectDir);
+    assert.equal(
+      projAfterFailedSave.sourceSamplingRecords?.["cohort.csv"],
+      undefined,
+      "SF Sampling Save: project.json must roll back when DRAFT.md write fails",
+    );
+    await rm(draftPath, { recursive: true, force: true });
+  } finally {
+    httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R4 Builder C server-routes: MF #1a unified sampling headers (# Program, R write.table, .txt.gz), MF #2 cross-finding targetCheckId 400, MF #5 estimand derivation & unit_column clear 409, MF #6 Quick Confound rerun preserves custom batch & fails clearly if removed", async () => {
+  const { createServer } = await import("node:http");
+  const { gzipSync } = await import("node:zlib");
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+  const { extractCsvDataUnit, sha256File, sha256Text, writeCheckFiles } = await import("../../src/v2/store.ts");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r4-srv-"));
+  const boardsFolder = path.join(root, "boards");
+  const pkgDir = path.join(root, "pkg");
+  const pyDir = path.join(root, "py");
+  await Promise.all([
+    mkdir(boardsFolder, { recursive: true }),
+    mkdir(pkgDir, { recursive: true }),
+    mkdir(pyDir, { recursive: true }),
+  ]);
+
+  const router = createV2ServerRouter({
+    boardsFolder,
+    packageCacheFolder: pkgDir,
+    pythonsFolder: pyDir,
+    uvPath: "uv",
+    agentPrograms: [],
+    openSourcePage: async () => {},
+    sandboxMode: "workspace-only",
+  });
+  const httpServer = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function apiJson<T>(
+    urlPath: string,
+    opts: { method?: string; body?: unknown } = {},
+  ): Promise<{ status: number; body: T }> {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      method: opts.method ?? "GET",
+      headers: opts.body !== undefined ? { "Content-Type": "application/json" } : {},
+      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
+    const text = await res.text();
+    return { status: res.status, body: (text ? JSON.parse(text) : undefined) as T };
+  }
+
+  try {
+    const csvWithBatch = [
+      "sample_id,site,batch,condition,value",
+      "S1,SiteA,B1,vehicle,10.0",
+      "S2,SiteA,B2,treated,22.0",
+      "S3,SiteA,B1,vehicle,10.5",
+      "S4,SiteA,B2,treated,21.5",
+      "S5,SiteB,B1,vehicle,11.0",
+      "S6,SiteB,B2,treated,23.0",
+      "S7,SiteB,B1,vehicle,10.2",
+      "S8,SiteB,B2,treated,22.4",
+      "",
+    ].join("\n");
+    const fcTsv = [
+      "# Program:featureCounts v2.0.6; Command:\"featureCounts -a gtf\"",
+      "Geneid\tChr\tStart\tEnd\tSample1\tSample2",
+      "G1\tchr1\t100\t200\t42\t88",
+      "G2\tchr1\t300\t400\t15\t31",
+      "",
+    ].join("\n");
+    const rTableCsv = [
+      "\"condition\",\"value\"",
+      "\"row1\",\"vehicle\",10.0",
+      "\"row2\",\"treated\",20.0",
+      "",
+    ].join("\n");
+    const plateReaderCsv = [
+      "SpectraMax Plate Reader Export v3.1",
+      "Run Date: 2026-12-01",
+      "well_id,condition,absorbance",
+      "A1,vehicle,0.12",
+      "A2,treated,0.84",
+      "",
+    ].join("\n");
+    const win1252Buf = Buffer.concat([
+      Buffer.from("sample_id,conc_", "ascii"),
+      Buffer.from([0xb5]), // Windows-1252 'µ'
+      Buffer.from("M,value\nS1,10,1.2\nS2,20,2.4\n", "ascii"),
+    ]);
+    const csvPath = path.join(root, "cohort.csv");
+    const fcPath = path.join(root, "counts.tsv");
+    const rTablePath = path.join(root, "r_table.csv");
+    const gzPath = path.join(root, "compressed.txt.gz");
+    const platePath = path.join(root, "plate.csv");
+    const win1252Path = path.join(root, "win1252.csv");
+    await Promise.all([
+      writeFile(csvPath, csvWithBatch, "utf8"),
+      writeFile(fcPath, fcTsv, "utf8"),
+      writeFile(rTablePath, rTableCsv, "utf8"),
+      writeFile(gzPath, gzipSync(Buffer.from("sample_id\tcondition\tvalue\nS1\tvehicle\t10\nS2\ttreated\t20\n", "utf8"))),
+      writeFile(platePath, plateReaderCsv, "utf8"),
+      writeFile(win1252Path, win1252Buf),
+    ]);
+
+    const created = await apiJson<V2ProjectStateResponse>("/api/v2/projects", {
+      method: "POST",
+      body: {
+        title: "R4 Server Tests",
+        question: "Does treatment work?",
+        sourcePaths: [csvPath, fcPath, rTablePath, gzPath, platePath, win1252Path],
+        startIntake: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const projectId = created.body.evaluated.project.id;
+    const projectDir = path.join(boardsFolder, projectId);
+    const now = new Date().toISOString();
+
+    // 0. MF #1a: Sampling confirmation accepts real headers on featureCounts `# Program`, R `write.table` (`__row_name`),
+    //    plate-reader title lines, Windows-1252, and `.txt.gz`!
+    const fcHash = await sha256File(path.join(projectDir, "sources", "counts.tsv"));
+    const fcSampling = await apiJson<{ record: { sampleIdColumn?: string } }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("counts.tsv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: fcHash,
+          sampledPopulation: "RNA-seq genes",
+          sampleIdSystem: "gene_id",
+          sampleIdColumn: "Geneid",
+          cohortId: "rnaseq-1",
+        },
+      },
+    );
+    assert.equal(fcSampling.status, 200, `featureCounts sampling confirmation failed: ${JSON.stringify(fcSampling.body)}`);
+    assert.equal(fcSampling.body.record.sampleIdColumn, "Geneid");
+
+    const rTableHash = await sha256File(path.join(projectDir, "sources", "r_table.csv"));
+    const rSampling = await apiJson<{ record: { sampleIdColumn?: string } }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("r_table.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: rTableHash,
+          sampledPopulation: "R table rows",
+          sampleIdSystem: "row_id",
+          sampleIdColumn: "__row_name",
+          cohortId: "r-1",
+        },
+      },
+    );
+    assert.equal(rSampling.status, 200, `R write.table sampling confirmation failed: ${JSON.stringify(rSampling.body)}`);
+    assert.equal(rSampling.body.record.sampleIdColumn, "__row_name");
+
+    const gzHash = await sha256File(path.join(projectDir, "sources", "compressed.txt.gz"));
+    const gzSampling = await apiJson<{ record: { sampleIdColumn?: string } }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("compressed.txt.gz")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: gzHash,
+          sampledPopulation: "Compressed TSV samples",
+          sampleIdSystem: "sample_id",
+          sampleIdColumn: "sample_id",
+          cohortId: "gz-1",
+        },
+      },
+    );
+    assert.equal(gzSampling.status, 200, `.txt.gz sampling confirmation failed: ${JSON.stringify(gzSampling.body)}`);
+    assert.equal(gzSampling.body.record.sampleIdColumn, "sample_id");
+
+    const plateHash = await sha256File(path.join(projectDir, "sources", "plate.csv"));
+    const plateSampling = await apiJson<{ record: { sampleIdColumn?: string } }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("plate.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: plateHash,
+          sampledPopulation: "Plate reader wells",
+          sampleIdSystem: "well_id",
+          sampleIdColumn: "well_id",
+          cohortId: "plate-1",
+        },
+      },
+    );
+    assert.equal(plateSampling.status, 200, `Plate-reader sampling confirmation failed: ${JSON.stringify(plateSampling.body)}`);
+    assert.equal(plateSampling.body.record.sampleIdColumn, "well_id");
+
+    const win1252Hash = await sha256File(path.join(projectDir, "sources", "win1252.csv"));
+    const win1252Sampling = await apiJson<{ record: { sampleIdColumn?: string } }>(
+      `/api/v2/projects/${projectId}/sources/${encodeURIComponent("win1252.csv")}/sampling-record`,
+      {
+        method: "PUT",
+        body: {
+          sourceHash: win1252Hash,
+          sampledPopulation: "Windows-1252 table",
+          sampleIdSystem: "conc_uM",
+          sampleIdColumn: "conc_\u00b5M",
+          cohortId: "win-1",
+        },
+      },
+    );
+    assert.equal(win1252Sampling.status, 200, `Windows-1252 sampling confirmation failed: ${JSON.stringify(win1252Sampling.body)}`);
+    assert.equal(win1252Sampling.body.record.sampleIdColumn, "conc_\u00b5M");
+
+    const dataUnit = await extractCsvDataUnit(path.join(projectDir, "sources", "cohort.csv"), {
+      unitColumn: "sample_id",
+    });
+
+    const primaryScript = "print('primary')\n";
+    const primParams = { input_csv: "sources/cohort.csv" };
+    const primParamsText = `${JSON.stringify(primParams, null, 2)}\n`;
+    const primResultObj = { verdict: "supports" as const, summary: "ok", metrics: { diff: 11.0 } };
+    const primResultText = `${JSON.stringify(primResultObj, null, 2)}\n`;
+    const cohortHash = await sha256File(path.join(projectDir, "sources", "cohort.csv"));
+    const prim1: Check = {
+      id: "chk-prim-1",
+      kind: "data",
+      title: "Adjusted primary",
+      role: "primary",
+      verdict: "supports",
+      summary: "ok",
+      declaredInputs: ["cohort.csv"],
+      dataUnit,
+      design: {
+        input_csv: "cohort.csv",
+        value_column: "value",
+        unit_column: "sample_id",
+        group_columns: ["site"], // deliberately only "site", NOT "batch"
+        estimand: "adjusted",
+        claimAssertion: "effect",
+        comparison: { kind: "two-group", condition_column: "condition", group_a: "treated", group_b: "vehicle" },
+      },
+      scriptPath: "checks/chk-prim-1/script.py",
+      paramsPath: "checks/chk-prim-1/params.json",
+      outDir: "checks/chk-prim-1/out",
+      result: primResultObj,
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12",
+        scriptHash: sha256Text(primaryScript),
+        paramsHash: sha256Text(primParamsText),
+        inputHashes: { "cohort.csv": cohortHash },
+        inputFileKinds: { "cohort.csv": "tabular" },
+        resultHash: sha256Text(primResultText),
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, prim1, { script: primaryScript, params: primParams });
+    await mkdir(path.join(projectDir, "checks", "chk-prim-1", "out"), { recursive: true });
+    await writeFile(path.join(projectDir, "checks", "chk-prim-1", "out", "result.json"), primResultText, "utf8");
+
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      checks: { [prim1.id]: prim1 },
+      claims: [
+        {
+          id: "clm-1",
+          text: "Finding 1.",
+          evidence: [{ checkId: prim1.id, role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-2",
+          text: "Finding 2 (different finding).",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // 1. MF #2: targetCheckId belonging to clm-1 MUST be rejected with HTTP 400 on clm-2!
+    const crossFindingRes = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/clm-2/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "duplicate-rows",
+          targetCheckId: "chk-prim-1",
+          sourceFile: "cohort.csv",
+          params: { input_csv: "cohort.csv", id_column: "sample_id", value_columns: ["value"] },
+        },
+      },
+    );
+    assert.equal(crossFindingRes.status, 409);
+    assert.match(crossFindingRes.body.error, /is no longer an active primary\/replication check on finding "clm-2"/);
+
+    // 2. MF #5: Explicit params with unit_column: "" or conflicting estimand -> HTTP 409;
+    //    omitted estimand -> derived "adjusted" so label-permutation returns inconclusive (not fragile)!
+    const clearedUnit = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/clm-1/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "label-permutation",
+          targetCheckId: "chk-prim-1",
+          sourceFile: "cohort.csv",
+          params: {
+            input_csv: "cohort.csv",
+            condition_column: "condition",
+            value_column: "value",
+            group_a: "treated",
+            group_b: "vehicle",
+            unit_column: "",
+          },
+        },
+      },
+    );
+    assert.equal(clearedUnit.status, 409);
+
+    const derivedRes = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/clm-1/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: "label-permutation",
+          targetCheckId: "chk-prim-1",
+          sourceFile: "cohort.csv",
+          params: {
+            input_csv: "cohort.csv",
+            condition_column: "condition",
+            value_column: "value",
+            group_a: "treated",
+            group_b: "vehicle",
+            n_permutations: 40,
+          },
+        },
+      },
+    );
+    assert.equal(derivedRes.status, 200);
+    const permChk = Object.values(derivedRes.body.evaluated.project.checks).find(
+      (c) => c.builtInBreakItKind === "label-permutation",
+    );
+    assert.ok(permChk);
+    assert.equal(permChk.verdict, "inconclusive");
+
+    // 3. MF #6: Quick Confound on custom column "batch" (when design.group_columns only declares ["site"]):
+    //    Rerun MUST preserve "batch" (never silently substitute "site"!), and if "batch" is removed from CSV,
+    //    Rerun MUST fail clearly with HTTP 409!
+    const qc = await apiJson<{ state: V2ProjectStateResponse; check: Check }>(
+      `/api/v2/projects/${projectId}/claims/clm-1/quick-confound`,
+      { method: "POST", body: { column: "batch" } },
+    );
+    assert.equal(qc.status, 200);
+    const qcId = qc.body.check.id;
+    const qcKind = qc.body.check.builtInBreakItKind as "leave-one-group-out" | "subgroup-reversal";
+    assert.ok(qcKind === "leave-one-group-out" || qcKind === "subgroup-reversal");
+
+    // Mark the Quick Confound check stale, then Rerun via POST /break-it with empty params:
+    const projBeforeRerun = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projBeforeRerun,
+      checks: {
+        ...projBeforeRerun.checks,
+        [qcId]: { ...projBeforeRerun.checks[qcId]!, verdict: "stale" },
+      },
+    });
+    const rerunQc = await apiJson<V2ProjectStateResponse>(
+      `/api/v2/projects/${projectId}/claims/clm-1/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: qcKind,
+          targetCheckId: "chk-prim-1",
+          supersedesCheckId: qcId,
+        },
+      },
+    );
+    assert.equal(rerunQc.status, 200, `Rerun of custom-column Quick Confound must succeed (got ${JSON.stringify(rerunQc.body)})`);
+    const rerunQcCheck = Object.values(rerunQc.body.evaluated.project.checks).find(
+      (c) => c.supersedesCheckId === qcId,
+    );
+    assert.ok(rerunQcCheck);
+    const rerunQcParams = JSON.parse(await readFile(path.join(projectDir, rerunQcCheck.paramsPath!), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    const colKey = qcKind === "leave-one-group-out" ? "group_column" : "stratum_column";
+    assert.equal(
+      rerunQcParams[colKey],
+      "batch",
+      `MF #6: Rerun of Quick Confound on 'batch' must preserve 'batch', NOT substitute 'site'`,
+    );
+
+    // Now remove "batch" column from cohort.csv and rerun the Quick Confound check -> must return HTTP 409!
+    const csvWithoutBatch = [
+      "sample_id,site,condition,value",
+      "S1,SiteA,vehicle,10.0",
+      "S2,SiteA,treated,22.0",
+      "S3,SiteB,vehicle,10.5",
+      "S4,SiteB,treated,21.5",
+      "",
+    ].join("\n");
+    await writeFile(path.join(projectDir, "sources", "cohort.csv"), csvWithoutBatch, "utf8");
+    const rerunRemovedCol = await apiJson<{ error: string }>(
+      `/api/v2/projects/${projectId}/claims/clm-1/break-it`,
+      {
+        method: "POST",
+        body: {
+          mode: "deterministic",
+          deterministicKind: qcKind,
+          targetCheckId: "chk-prim-1",
+          supersedesCheckId: rerunQcCheck.id,
+        },
+      },
+    );
+    assert.equal(rerunRemovedCol.status, 409);
+    assert.match(rerunRemovedCol.body.error, /batch.*no longer exists/i);
+  } finally {
+    httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await router.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R5 SF regressions: Quick Confound (.gz/plate-reader/superseded primary), Threshold vs arm permutation & cutoff_param, factor_columns: [], and external on-disk params.json edit", async () => {
+  const { createV2ServerRouter } = await import("../../src/v2/server-routes.ts");
+  const { createProjectFolder } = await import("../../src/v2/store.ts");
+  const { findTargetDesignMismatches, updateCheckParamsAndRerun } = await import("../../src/v2/check-runner.ts");
+  const { createLabelPermutationScript, createDuplicateRowsScript } = await import("../../src/v2/break-it.ts");
+  const { computeTargetCheckRunHash } = await import("../../src/v2/evaluator.ts");
+  const { gzipSync } = await import("node:zlib");
+  const http = await import("node:http");
+
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r5-sf-routes-"));
+  const boardsDir = path.join(root, "projects");
+  const pkgDir = path.join(root, "pkg");
+  const pyDir = path.join(root, "py");
+  await Promise.all([
+    mkdir(boardsDir, { recursive: true }),
+    mkdir(pkgDir, { recursive: true }),
+    mkdir(pyDir, { recursive: true }),
+  ]);
+
+  const projectId = "proj-r5-sf";
+  const projectDir = path.join(boardsDir, projectId);
+  await createProjectFolder(projectDir, {
+    id: projectId,
+    title: "Round 5 SF Regressions",
+    question: "Does drugA raise score?",
+    scopeNotes: "",
+  });
+
+  // 1. Gzipped CSV with plate-reader title line + Windows-1252 micro symbol in column value!
+  const plateCsvText = [
+    "Plate Reader Export 2026-12-29",
+    "sample_id,site,batch,condition,value",
+    "S1,SiteA,B1,placebo,10.0",
+    "S2,SiteA,B1,placebo,10.2",
+    "S3,SiteA,B1,drugA,18.0",
+    "S4,SiteA,B1,drugA,18.3",
+    "S5,SiteB,B2,placebo,10.1",
+    "S6,SiteB,B2,placebo,9.9",
+    "S7,SiteB,B2,drugA,18.2",
+    "S8,SiteB,B2,drugA,17.9",
+    "",
+  ].join("\n");
+  await writeFile(path.join(projectDir, "sources", "plate.csv.gz"), gzipSync(Buffer.from(plateCsvText, "latin1")));
+
+  // 2. Plain CSV for threshold + factor_columns + external params.json edit tests
+  await writeFile(
+    path.join(projectDir, "sources", "assay.csv"),
+    [
+      "sample_id,site,condition,dose,value",
+      "S1,SiteA,placebo,2,10.0",
+      "S2,SiteA,placebo,3,10.2",
+      "S3,SiteA,placebo,2,9.8",
+      "S4,SiteA,drugA,8,18.0",
+      "S5,SiteA,drugA,9,18.4",
+      "S6,SiteA,drugA,8,18.2",
+      "S7,SiteA,drugB,8,14.0",
+      "S8,SiteB,placebo,2,10.1",
+      "S9,SiteB,placebo,3,9.9",
+      "S10,SiteB,placebo,2,10.3",
+      "S11,SiteB,drugA,8,18.1",
+      "S12,SiteB,drugA,9,18.5",
+      "S13,SiteB,drugA,8,17.9",
+      "S14,SiteB,drugB,8,14.2",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const dummyAgent: AgentProgram = {
+    name: "Codex",
+    defaultChoice: { model: "gpt-5.4" },
+    async listModels() {
+      return [{ name: "gpt-5.4", displayName: "gpt-5.4", efforts: [] }];
+    },
+    startRun() {
+      return { done: Promise.resolve(), async stop() {} };
+    },
+  };
+  const router = createV2ServerRouter({
+    boardsFolder: boardsDir,
+    packageCacheFolder: pkgDir,
+    pythonsFolder: pyDir,
+    uvPath: "uv",
+    agentPrograms: [dummyAgent],
+    openSourcePage: async () => {},
+    sandboxMode: "workspace-only",
+  });
+  const httpServer = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    void router.handle(req, res, url).then((handled) => {
+      if (!handled) {
+        res.statusCode = 404;
+        res.end("not found");
+      }
+    });
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const apiJson = async <T>(
+    urlPath: string,
+    init: { method?: string; body?: unknown } = {},
+  ): Promise<{ status: number; body: T }> => {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      method: init.method ?? "GET",
+      headers: init.body !== undefined ? { "Content-Type": "application/json" } : {},
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+    const text = await res.text();
+    return { status: res.status, body: (text === "" ? undefined : JSON.parse(text)) as T };
+  };
+
+  try {
+    const now = "2026-12-29T14:00:00.000Z";
+    const plateHash = await readFile(path.join(projectDir, "sources", "plate.csv.gz")).then((b) =>
+      createHash("sha256").update(b).digest("hex"),
+    );
+    const assayHash = await readFile(path.join(projectDir, "sources", "assay.csv")).then((b) =>
+      createHash("sha256").update(b).digest("hex"),
+    );
+    const simplePrimaryScript = `import argparse, json
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--params", required=True)
+p.add_argument("--out", required=True)
+a = p.parse_args()
+params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+(out / "result.json").write_text(json.dumps({"verdict": "supports", "summary": f"ok {params.get('treatment', 'drugA')}", "metrics": {"diff": 8.0}}) + "\\n", encoding="utf-8")
+`;
+    const baseDataUnit = (h: string) => ({
+      unitColumn: "sample_id",
+      unitIds: ["S1", "S2", "S3", "S4"],
+      inputHashes: [h],
+      derivedFromHashes: [] as string[],
+      cohortIds: [] as string[],
+      rowFingerprintCounts: {},
+    });
+
+    // Superseded primary on clm-qc pointing to assay.csv, superseded by active primary pointing to plate.csv.gz!
+    const oldQcPrimary: Check = {
+      id: "chk-qc-old",
+      kind: "data",
+      title: "Old superseded primary",
+      role: "primary",
+      verdict: "stale",
+      summary: "Old.",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      design: {
+        input_csv: "assay.csv",
+        value_column: "value",
+        comparison: { kind: "two-group", condition_column: "condition", group_a: "drugA", group_b: "placebo" },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      },
+      scriptPath: "checks/chk-qc-old/script.py",
+      paramsPath: "checks/chk-qc-old/params.json",
+      outDir: "checks/chk-qc-old/out",
+      dataUnit: baseDataUnit(assayHash),
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const activeQcPrimary: Check = {
+      id: "chk-qc-active",
+      kind: "data",
+      title: "Active plate.csv.gz primary",
+      role: "primary",
+      verdict: "supports",
+      summary: "Active.",
+      supersedesCheckId: "chk-qc-old",
+      supersedesMeta: { claimId: "clm-qc", role: "primary" },
+      declaredInputs: ["plate.csv.gz"],
+      evidenceSourceKind: "measured",
+      design: {
+        input_csv: "plate.csv.gz",
+        value_column: "value",
+        comparison: { kind: "two-group", condition_column: "condition", group_a: "drugA", group_b: "placebo" },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      },
+      scriptPath: "checks/chk-qc-active/script.py",
+      paramsPath: "checks/chk-qc-active/params.json",
+      outDir: "checks/chk-qc-active/out",
+      dataUnit: baseDataUnit(plateHash),
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const threshPrimary: Check = {
+      id: "chk-thresh-r5",
+      kind: "data",
+      title: "Threshold primary",
+      role: "primary",
+      verdict: "supports",
+      summary: "Threshold.",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      design: {
+        input_csv: "assay.csv",
+        value_column: "value",
+        comparison: { kind: "threshold", threshold_column: "dose", cutoff: 5, cutoff_param: "dose_cutoff" },
+        unit_column: "sample_id",
+      },
+      scriptPath: "checks/chk-thresh-r5/script.py",
+      paramsPath: "checks/chk-thresh-r5/params.json",
+      outDir: "checks/chk-thresh-r5/out",
+      dataUnit: baseDataUnit(assayHash),
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const drugAPrimary: Check = {
+      id: "chk-ext-edit",
+      kind: "data",
+      title: "Primary drugA",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      design: {
+        input_csv: "assay.csv",
+        value_column: "value",
+        comparison: { kind: "two-group", condition_column: "condition", group_a: "drugA", group_b: "placebo" },
+        unit_column: "sample_id",
+        group_columns: ["site"],
+      },
+      scriptPath: "checks/chk-ext-edit/script.py",
+      paramsPath: "checks/chk-ext-edit/params.json",
+      outDir: "checks/chk-ext-edit/out",
+      dataUnit: baseDataUnit(assayHash),
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const drugAPerm: Check = {
+      id: "breakit-label-permutation-ext",
+      kind: "data",
+      title: "Label permutation (drugA)",
+      role: "break-it",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      targetCheckId: "chk-ext-edit",
+      builtInBreakItKind: "label-permutation",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/breakit-label-permutation-ext/script.py",
+      paramsPath: "checks/breakit-label-permutation-ext/params.json",
+      outDir: "checks/breakit-label-permutation-ext/out",
+      dataUnit: baseDataUnit(assayHash),
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const dupCheck: Check = {
+      id: "breakit-duplicate-rows-ext",
+      kind: "data",
+      title: "Duplicate rows",
+      role: "break-it",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      targetCheckId: "chk-ext-edit",
+      builtInBreakItKind: "duplicate-rows",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/breakit-duplicate-rows-ext/script.py",
+      paramsPath: "checks/breakit-duplicate-rows-ext/params.json",
+      outDir: "checks/breakit-duplicate-rows-ext/out",
+      dataUnit: baseDataUnit(assayHash),
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+
+    await writeCheckFiles(projectDir, oldQcPrimary, { script: simplePrimaryScript, params: {} });
+    await writeCheckFiles(projectDir, activeQcPrimary, { script: simplePrimaryScript, params: {} });
+    await writeCheckFiles(projectDir, threshPrimary, { script: simplePrimaryScript, params: { dose_cutoff: 5 } });
+    await writeCheckFiles(projectDir, drugAPrimary, { script: simplePrimaryScript, params: { treatment: "drugA" } });
+    await writeCheckFiles(projectDir, drugAPerm, {
+      script: createLabelPermutationScript(),
+      params: {
+        input_csv: "sources/assay.csv",
+        condition_column: "condition",
+        value_column: "value",
+        group_a: "drugA",
+        group_b: "placebo",
+        claim_assertion: "effect",
+        n_permutations: 200,
+        alpha: 0.05,
+        seed: 42,
+      },
+    });
+    await writeCheckFiles(projectDir, dupCheck, {
+      script: createDuplicateRowsScript(),
+      params: {
+        input_csv: "sources/assay.csv",
+        id_column: "sample_id",
+        value_columns: ["value"],
+        factor_columns: ["site", "condition"],
+      },
+    });
+
+    const p0 = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...p0,
+      checks: {
+        [oldQcPrimary.id]: oldQcPrimary,
+        [activeQcPrimary.id]: activeQcPrimary,
+        [threshPrimary.id]: threshPrimary,
+        [drugAPrimary.id]: drugAPrimary,
+        [drugAPerm.id]: drugAPerm,
+        [dupCheck.id]: dupCheck,
+      },
+      claims: [
+        {
+          id: "clm-qc",
+          text: "drugA raises value in plate.csv.gz.",
+          evidence: [
+            { checkId: oldQcPrimary.id, role: "primary" },
+            { checkId: activeQcPrimary.id, role: "primary" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-thresh",
+          text: "Dose >= 5 raises value.",
+          evidence: [{ checkId: threshPrimary.id, role: "primary" }],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-ext",
+          text: "drugA raises value in assay.csv.",
+          evidence: [
+            { checkId: drugAPrimary.id, role: "primary" },
+            { checkId: drugAPerm.id, role: "break-it" },
+            { checkId: dupCheck.id, role: "break-it" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    // Execute baseline checks so they have real lastRun hashes
+    await updateCheckParamsAndRerun(projectDir, activeQcPrimary.id, {});
+    await updateCheckParamsAndRerun(projectDir, threshPrimary.id, {});
+    const runDrugA = await updateCheckParamsAndRerun(projectDir, drugAPrimary.id, {});
+    const runPermA = await updateCheckParamsAndRerun(projectDir, drugAPerm.id, {});
+    assert.equal(runPermA.check.verdict, "supports");
+    const runDupA = await updateCheckParamsAndRerun(projectDir, dupCheck.id, {});
+    assert.equal(runDupA.check.verdict, "supports");
+
+    // A. SF Quick Confound: MUST skip superseded oldQcPrimary (assay.csv, no "batch" col) and run on active plate.csv.gz (with plate-reader title & .gz)!
+    const qcResp = await apiJson<{ state: V2ProjectStateResponse }>(`/api/v2/projects/${projectId}/claims/clm-qc/quick-confound`, {
+      method: "POST",
+      body: { column: "batch" },
+    });
+    assert.equal(qcResp.status, 200, `Quick confound on .gz plate-reader CSV failed: ${JSON.stringify(qcResp.body)}`);
+    const qcCreated = Object.values(qcResp.body.state.evaluated.project.checks).find(
+      (c) => c.targetCheckId === activeQcPrimary.id && (c.builtInBreakItKind === "subgroup-reversal" || c.builtInBreakItKind === "leave-one-group-out"),
+    );
+    assert.ok(qcCreated, "Expected Quick Confound check targeting active plate.csv.gz primary (skipping superseded check)");
+    assert.equal(qcCreated.verdict, "supports");
+
+    // B. SF Threshold vs arm permutation + literal cutoff_param rule:
+    const threshAfterRun = (await readProject(projectDir)).checks[threshPrimary.id]!;
+    const armOnThreshMismatches = findTargetDesignMismatches(
+      {
+        input_csv: "assay.csv",
+        condition_column: "condition",
+        value_column: "value",
+        group_a: "drugA",
+        group_b: "placebo",
+        n_permutations: 100,
+      },
+      threshAfterRun,
+      { dose_cutoff: 5 },
+      { builtInBreakItKind: "label-permutation" },
+    );
+    assert.ok(
+      armOnThreshMismatches.some((m) => m.includes("threshold target design")),
+      `Expected arm permutation on threshold target to mismatch, got: ${JSON.stringify(armOnThreshMismatches)}`,
+    );
+    // Literal `cutoff` is ignored on a non-cutoff-sweep check when cutoff_param is "dose_cutoff" (not "cutoff"):
+    const unrelatedCutoffMismatches = findTargetDesignMismatches(
+      { input_csv: "assay.csv", value_column: "value", cutoff: 999 },
+      threshAfterRun,
+      { dose_cutoff: 5 },
+    );
+    assert.deepEqual(unrelatedCutoffMismatches, []);
+    // HTTP POST /break-it rejecting label-permutation against threshold target with 409:
+    const armHttpResp = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/claims/clm-thresh/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "label-permutation",
+        targetCheckId: threshPrimary.id,
+      },
+    });
+    assert.equal(armHttpResp.status, 409);
+    assert.match(armHttpResp.body.error, /threshold design/i);
+
+    // C. SF `factor_columns: []` on duplicate-rows rerun MUST keep check stale (and HTTP POST rejects with 409)!
+    const clearedFactorsRerun = await updateCheckParamsAndRerun(projectDir, dupCheck.id, { factor_columns: [] });
+    assert.equal(clearedFactorsRerun.check.verdict, "stale", "Clearing factor_columns to [] must keep duplicate-rows stale");
+    assert.match(clearedFactorsRerun.check.summary, /factor_columns/i);
+    const clearedFactorsHttp = await apiJson<{ error: string }>(`/api/v2/projects/${projectId}/claims/clm-ext/break-it`, {
+      method: "POST",
+      body: {
+        mode: "deterministic",
+        deterministicKind: "duplicate-rows",
+        sourceFile: "assay.csv",
+        targetCheckId: drugAPrimary.id,
+        params: {
+          input_csv: "assay.csv",
+          id_column: "sample_id",
+          value_columns: ["value"],
+          factor_columns: [],
+        },
+      },
+    });
+    assert.equal(clearedFactorsHttp.status, 409);
+    assert.match(clearedFactorsHttp.body.error, /factor_columns/i);
+
+    // D. SF External on-disk params.json edit (`drugA` -> `drugB`): rerunning with `{}` MUST invalidate `design` and keep drugA permutation stale!
+    assert.ok(runDrugA.check.design);
+    await writeFile(
+      path.join(projectDir, "checks", drugAPrimary.id, "params.json"),
+      `${JSON.stringify({ treatment: "drugB" }, null, 2)}\n`,
+      "utf8",
+    );
+    const rerunAfterExtEdit = await updateCheckParamsAndRerun(projectDir, drugAPrimary.id, {});
+    assert.equal(
+      rerunAfterExtEdit.check.design,
+      undefined,
+      "External on-disk edit to params.json must invalidate cached design on rerun",
+    );
+    assert.equal(
+      rerunAfterExtEdit.after.project.checks[drugAPerm.id]?.verdict,
+      "stale",
+      "Dependent drugA permutation must be marked stale after external on-disk edit",
+    );
+    const permRerunAfterExt = await updateCheckParamsAndRerun(projectDir, drugAPerm.id, {});
+    assert.equal(
+      permRerunAfterExt.check.verdict,
+      "stale",
+      "drugA permutation must stay stale because external edit invalidated target design (target now drugB)",
+    );
+    assert.notEqual(
+      computeTargetCheckRunHash(rerunAfterExtEdit.check),
+      computeTargetCheckRunHash(runDrugA.check),
+    );
+  } finally {
+    httpServer.closeAllConnections?.();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await router.close();
     await rm(root, { recursive: true, force: true });

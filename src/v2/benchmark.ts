@@ -7,9 +7,11 @@ import { promisify } from "node:util";
 import {
   buildCutoffSweepParams,
   buildDuplicateRowsParams,
+  buildLabelPermutationParams,
   buildSubgroupReversalParams,
   createCutoffSweepScript,
   createDuplicateRowsScript,
+  createLabelPermutationScript,
   createSubgroupReversalScript,
 } from "./break-it.ts";
 import { runDataCheck, updateCheckParamsAndRerun } from "./check-runner.ts";
@@ -28,7 +30,7 @@ import {
   writeProject,
 } from "./store.ts";
 import { appendAgentCheck, proposeChange } from "./tracked-changes.ts";
-import type { Check, Claim, DataUnit, DraftProject, EvaluatedClaim, EvaluatedProject } from "./types.ts";
+import type { Check, Claim, DataUnit, DraftProject, EvaluatedClaim, EvaluatedProject, SourceSamplingRecord } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -44,7 +46,7 @@ const FIXED_TIMESTAMP = "2026-12-15T12:00:00Z";
 export const EXPECTED_CORE_ASSERTIONS = Object.freeze({
   "scenario-1-reference-board": 10,
   "scenario-2-coral-reefs-sensitivity": 5,
-  "scenario-3-shared-cohort-trap": 2,
+  "scenario-3-shared-cohort-trap": 4,
   "scenario-4-duplicate-sample-trap": 2,
   "scenario-5-cutoff-fragility-trap": 2,
   "scenario-6-simpsons-paradox-trap": 2,
@@ -1779,7 +1781,7 @@ function buildCoralReefFixtureCsv(mode: "fragile" | "stable"): string {
       [8.5, 34.5],
       [10.3, 8.0],
       [10.7, 9.0],
-      [12.5, 33.5],
+      [11.5, 33.5],
       [15.0, 34.5],
     ] as const) {
       addRow("Caribbean-Margin", site, d, b + sOff);
@@ -1913,11 +1915,11 @@ function buildCutoffTrapCsv(fragile: boolean): string {
       add(10.2 + i * 0.1, 10.0 + (i % 3) * 0.4);
     }
     for (let i = 0; i < 6; i += 1) {
-      add(12.2 + i * 0.5, 30.2 + (i % 3) * 0.4);
+      add(11.2 + i * 0.5, 30.2 + (i % 3) * 0.4);
     }
   } else {
     for (let i = 0; i < 6; i += 1) {
-      add(10.2 + i * 0.1, 14.0 + (i % 3) * 0.4);
+      add(10.2 + i * 0.3, 14.0 + (i % 3) * 0.4);
     }
     for (let i = 0; i < 6; i += 1) {
       add(12.2 + i * 0.5, 11.0 + (i % 3) * 0.4);
@@ -1974,6 +1976,7 @@ function makeDataCheck(init: {
   declaredInputs: string[];
   dataUnit: DataUnit;
   actor?: "scientist" | "agent";
+  refutesClaimOnFailure?: boolean;
 }): Check {
   return {
     id: init.id,
@@ -1982,6 +1985,7 @@ function makeDataCheck(init: {
     role: init.role,
     verdict: "inconclusive",
     summary: "Pending execution",
+    ...(init.refutesClaimOnFailure !== undefined ? { refutesClaimOnFailure: init.refutesClaimOnFailure } : {}),
     dataUnit: init.dataUnit,
     declaredInputs: init.declaredInputs,
     scriptPath: `checks/${init.id}/script.py`,
@@ -2109,6 +2113,8 @@ async function runScenario1ReferenceBoard(
     ctrlUnit,
     spuriousCtrlUnit,
     v1Hash,
+    lab2Hash,
+    lab3Hash,
     paper1Hash,
     paper2Hash,
   ] = await Promise.all([
@@ -2122,9 +2128,44 @@ async function runScenario1ReferenceBoard(
     extractCsvDataUnit(ctrlPath, { unitKind: "local", unitColumn: "plate", studyId: "lab-1-ctrl", cohortIds: ["lab-1-ctrl"] }),
     extractCsvDataUnit(spuriousCtrlPath, { unitKind: "local", unitColumn: "plate", studyId: "spurious-ctrl", cohortIds: ["spurious-ctrl"] }),
     sha256File(v1Path),
+    sha256File(lab2Path),
+    sha256File(lab3Path),
     sha256File(paper1Path),
     sha256File(paper2Path),
   ]);
+
+  const refSamplingRecords: Record<string, SourceSamplingRecord> = {
+    "growth-rates.csv": {
+      sourceFile: "growth-rates.csv",
+      sourceHash: v1Hash,
+      sampledPopulation: "Lab 1 TR-9 wild-type plates (P1-P3)",
+      sampleIdSystem: "plate",
+      sampleIdColumn: "plate",
+      cohortId: "lab-1-tr9",
+      confirmedBy: "scientist",
+      confirmedAt: FIXED_TIMESTAMP,
+    },
+    "second-lab-growth-rates.csv": {
+      sourceFile: "second-lab-growth-rates.csv",
+      sourceHash: lab2Hash,
+      sampledPopulation: "Lab 2 TR-9 wild-type plates (L2-P1..P2)",
+      sampleIdSystem: "plate",
+      sampleIdColumn: "plate",
+      cohortId: "lab-2-tr9",
+      confirmedBy: "scientist",
+      confirmedAt: FIXED_TIMESTAMP,
+    },
+    "third-lab-growth-rates.csv": {
+      sourceFile: "third-lab-growth-rates.csv",
+      sourceHash: lab3Hash,
+      sampledPopulation: "Lab 3 TR-9 wild-type plates (L3-P1..P4)",
+      sampleIdSystem: "plate",
+      sampleIdColumn: "plate",
+      cohortId: "lab-3-tr9",
+      confirmedBy: "scientist",
+      confirmedAt: FIXED_TIMESTAMP,
+    },
+  };
 
   // Register and run checks
   const chkV1 = makeDataCheck({
@@ -2224,6 +2265,7 @@ async function runScenario1ReferenceBoard(
   let project = await readProject(projectDir);
   project = {
     ...project,
+    sourceSamplingRecords: refSamplingRecords,
     claims: [mainClaim],
     checks: {
       [chkV1.id]: chkV1,
@@ -2476,6 +2518,9 @@ async function runScenario1ReferenceBoard(
   const lab1VsLab3 = classifyDataRelation(
     executedProject.checks[chkV1.id]!.dataUnit,
     executedProject.checks[chkLab3.id]!.dataUnit,
+    undefined,
+    undefined,
+    { sourceSamplingRecords: executedProject.sourceSamplingRecords },
   );
   const evalReplicated = evalClaimWithEvidence([
     { checkId: chkV1.id, role: "primary" },
@@ -2654,6 +2699,9 @@ async function runScenario1ReferenceBoard(
   const lab1VsLab2 = classifyDataRelation(
     lab2Run.project.checks[chkV1.id]!.dataUnit,
     lab2Run.check.dataUnit,
+    undefined,
+    undefined,
+    { sourceSamplingRecords: lab2Run.project.sourceSamplingRecords },
   );
   const claimAfterLab2 = getEvaluatedClaim(lab2Run.evaluated, mainClaim.id);
   const acceptedTextUnchanged = claimAfterLab2.claim.text === acceptedTextBefore;
@@ -3072,7 +3120,7 @@ async function runScenario2CoralReefs(
 }
 
 // ============================================================================
-// Scenario 3: Shared Cohort Trap (Paired Positive + Negative) — 2 assertions
+// Scenario 3: Shared Cohort & Independent Measured-Data Replication — 3 assertions
 // ============================================================================
 
 async function runScenario3SharedCohort(
@@ -3084,8 +3132,9 @@ async function runScenario3SharedCohort(
   await rm(projectDir, { recursive: true, force: true });
   await createProjectFolder(projectDir, {
     id: "shared-cohort-trap",
-    title: "Shared Cohort vs Independent Cohort Replication",
-    question: "Does the evaluator reject shared-cohort pseudo-replication and accept distinct cohorts with passing Break-It?",
+    title: "Shared Cohort vs Independent Measured-Data Replication",
+    question:
+      "Does the evaluator block shared-cohort, passage-only, and unconfirmed replication while awarding Replicated to scientist-confirmed independent measured datasets?",
     requireBreakItForReplication: true,
     createdAt: FIXED_TIMESTAMP,
   });
@@ -3093,21 +3142,61 @@ async function runScenario3SharedCohort(
   const p1Path = path.join(projectDir, "sources", "paper-ukb-a.txt");
   const p2Path = path.join(projectDir, "sources", "paper-ukb-b.txt");
   const p3Path = path.join(projectDir, "sources", "paper-finngen.txt");
-  const breakItCsvPath = path.join(projectDir, "sources", "cohort-stability.csv");
+  const ukbCsvPath = path.join(projectDir, "sources", "cohort-ukb.csv");
+  const finngenCsvPath = path.join(projectDir, "sources", "cohort-finngen.csv");
+  const unconfirmedCsvPath = path.join(projectDir, "sources", "cohort-unconfirmed.csv");
+
+  const buildBiobankCsv = (prefix: string, offset: number): string => {
+    const rows = ["Sample_ID,arm,biomarker"];
+    for (let i = 1; i <= 6; i += 1) {
+      rows.push(`${prefix}-C${i},control,${(10.0 + offset + (i % 3) * 0.2).toFixed(2)}`);
+      rows.push(`${prefix}-T${i},treated,${(16.5 + offset + (i % 3) * 0.2).toFixed(2)}`);
+    }
+    return `${rows.join("\n")}\n`;
+  };
 
   await Promise.all([
-    writeFile(p1Path, "UK Biobank 2024 analysis A: variant rs999 associated with biomarker elevation.\n", "utf8"),
-    writeFile(p2Path, "UK Biobank 2024 follow-up B: confirms rs999 association in the same cohort.\n", "utf8"),
-    writeFile(p3Path, "FinnGen 2024 independent biobank: replicates rs999 association.\n", "utf8"),
-    writeFile(breakItCsvPath, buildCutoffTrapCsv(false), "utf8"),
+    writeFile(p1Path, "UK Biobank 2024 analysis A: treatment elevates biomarker levels compared with control.\n", "utf8"),
+    writeFile(p2Path, "UK Biobank 2024 follow-up B: confirms treatment-vs-control biomarker elevation in the same cohort.\n", "utf8"),
+    writeFile(p3Path, "FinnGen 2024 independent biobank: replicates treatment-vs-control biomarker elevation.\n", "utf8"),
+    writeFile(ukbCsvPath, buildBiobankCsv("UKB", 0), "utf8"),
+    writeFile(finngenCsvPath, buildBiobankCsv("FG", 0.5), "utf8"),
+    writeFile(unconfirmedCsvPath, buildBiobankCsv("UNC", 1.0), "utf8"),
   ]);
 
-  const [h1, h2, h3, breakItUnit] = await Promise.all([
+  const [h1, h2, h3, ukbHash, finngenHash, ukbUnit, finngenUnit, unconfirmedUnit] = await Promise.all([
     sha256File(p1Path),
     sha256File(p2Path),
     sha256File(p3Path),
-    extractCsvDataUnit(breakItCsvPath, { unitKind: "global", unitColumn: "Sample_ID", cohortIds: ["ukb-2024"] }),
+    sha256File(ukbCsvPath),
+    sha256File(finngenCsvPath),
+    extractCsvDataUnit(ukbCsvPath, { unitKind: "global", unitColumn: "Sample_ID", cohortIds: ["ukb-2024"] }),
+    extractCsvDataUnit(finngenCsvPath, { unitKind: "global", unitColumn: "Sample_ID", cohortIds: ["finngen-2024"] }),
+    extractCsvDataUnit(unconfirmedCsvPath, { unitKind: "global", unitColumn: "Sample_ID", cohortIds: ["unconfirmed-2024"] }),
   ]);
+
+  const confirmedSamplingRecords: Record<string, SourceSamplingRecord> = {
+    "cohort-ukb.csv": {
+      sourceFile: "cohort-ukb.csv",
+      sourceHash: ukbHash,
+      sampledPopulation: "UK Biobank 2024 adult cohort",
+      sampleIdSystem: "participant_id",
+      sampleIdColumn: "Sample_ID",
+      cohortId: "ukb-2024",
+      confirmedBy: "scientist",
+      confirmedAt: FIXED_TIMESTAMP,
+    },
+    "cohort-finngen.csv": {
+      sourceFile: "cohort-finngen.csv",
+      sourceHash: finngenHash,
+      sampledPopulation: "FinnGen 2024 adult biobank cohort",
+      sampleIdSystem: "participant_id",
+      sampleIdColumn: "Sample_ID",
+      cohortId: "finngen-2024",
+      confirmedBy: "scientist",
+      confirmedAt: FIXED_TIMESTAMP,
+    },
+  };
 
   const chkUkbA = makePassageCheck({
     id: "chk-ukb-a",
@@ -3116,7 +3205,7 @@ async function runScenario3SharedCohort(
     sourceFile: "paper-ukb-a.txt",
     sourceHash: h1,
     page: 1,
-    quote: "rs999 elevates biomarker levels in UKB 2024.",
+    quote: "Treatment elevates biomarker levels compared with control in UKB 2024.",
     cohortIds: ["ukb-2024"],
   });
   const chkUkbB = makePassageCheck({
@@ -3126,30 +3215,93 @@ async function runScenario3SharedCohort(
     sourceFile: "paper-ukb-b.txt",
     sourceHash: h2,
     page: 2,
-    quote: "Re-analysis of UKB 2024 observes rs999 elevation.",
+    quote: "Re-analysis of UKB 2024 observes treatment-vs-control biomarker elevation.",
     cohortIds: ["ukb-2024"],
   });
-  const chkFinngen = makePassageCheck({
+  const chkFinngenPassage = makePassageCheck({
     id: "chk-finngen",
-    title: "FinnGen 2024 independent cohort",
+    title: "FinnGen 2024 independent cohort report",
     role: "replication",
     sourceFile: "paper-finngen.txt",
     sourceHash: h3,
     page: 3,
-    quote: "FinnGen 2024 independently replicates rs999 elevation.",
+    quote: "FinnGen 2024 independently replicates treatment-vs-control biomarker elevation.",
     cohortIds: ["finngen-2024"],
   });
-  const chkBreakIt = makeDataCheck({
-    id: "chk-cohort-breakit",
-    title: "Break-It threshold robustness",
-    role: "break-it",
-    declaredInputs: ["cohort-stability.csv"],
-    dataUnit: breakItUnit,
-  });
+  const chkUkbData: Check = {
+    ...makeDataCheck({
+      id: "chk-ukb-data",
+      title: "UKB 2024 measured biomarker cohort",
+      role: "primary",
+      declaredInputs: ["cohort-ukb.csv"],
+      dataUnit: ukbUnit,
+    }),
+    design: {
+      input_csv: "cohort-ukb.csv",
+      value_column: "biomarker",
+      unit_column: "Sample_ID",
+      claimAssertion: "effect",
+      comparison: { kind: "two-group", condition_column: "arm", group_a: "treated", group_b: "control" },
+    },
+  };
+  const chkFinngenData: Check = {
+    ...makeDataCheck({
+      id: "chk-finngen-data",
+      title: "FinnGen 2024 measured biomarker cohort",
+      role: "replication",
+      declaredInputs: ["cohort-finngen.csv"],
+      dataUnit: finngenUnit,
+    }),
+    design: {
+      input_csv: "cohort-finngen.csv",
+      value_column: "biomarker",
+      unit_column: "Sample_ID",
+      claimAssertion: "effect",
+      comparison: { kind: "two-group", condition_column: "arm", group_a: "treated", group_b: "control" },
+    },
+  };
+  const chkUnconfirmedData: Check = {
+    ...makeDataCheck({
+      id: "chk-unconfirmed-data",
+      title: "Unconfirmed cohort measured biomarker table",
+      role: "replication",
+      declaredInputs: ["cohort-unconfirmed.csv"],
+      dataUnit: unconfirmedUnit,
+    }),
+    design: {
+      input_csv: "cohort-unconfirmed.csv",
+      value_column: "biomarker",
+      unit_column: "Sample_ID",
+      claimAssertion: "effect",
+      comparison: { kind: "two-group", condition_column: "arm", group_a: "treated", group_b: "control" },
+    },
+  };
+  const chkBreakIt: Check = {
+    ...makeDataCheck({
+      id: "chk-cohort-breakit",
+      title: "Break-It label permutation on UKB primary cohort",
+      role: "break-it",
+      declaredInputs: ["cohort-ukb.csv"],
+      dataUnit: ukbUnit,
+    }),
+    targetCheckId: chkUkbData.id,
+    builtInBreakItKind: "label-permutation",
+  };
+  const chkUnrelatedBreakIt: Check = {
+    ...makeDataCheck({
+      id: "chk-unrelated-breakit",
+      title: "Break-It label permutation targeting another finding's unconfirmed check",
+      role: "break-it",
+      declaredInputs: ["cohort-unconfirmed.csv"],
+      dataUnit: unconfirmedUnit,
+    }),
+    targetCheckId: chkUnconfirmedData.id,
+    builtInBreakItKind: "label-permutation",
+  };
 
   const sharedClaim: Claim = {
     id: "clm-shared",
-    text: "Variant rs999 elevates biomarker levels (shared UKB cohort pair).",
+    text: "Treatment elevates biomarker levels compared with control (shared UKB cohort pair).",
     evidence: [
       { checkId: chkUkbA.id, role: "primary" },
       { checkId: chkUkbB.id, role: "replication" },
@@ -3159,13 +3311,49 @@ async function runScenario3SharedCohort(
     createdAt: FIXED_TIMESTAMP,
     updatedAt: FIXED_TIMESTAMP,
   };
-  const distinctClaim: Claim = {
-    id: "clm-distinct",
-    text: "Variant rs999 elevates biomarker levels (distinct UKB + FinnGen cohorts).",
+  const passageOnlyClaim: Claim = {
+    id: "clm-passage-only",
+    text: "Treatment elevates biomarker levels compared with control (two paper passages only).",
     evidence: [
       { checkId: chkUkbA.id, role: "primary" },
-      { checkId: chkFinngen.id, role: "replication" },
+      { checkId: chkFinngenPassage.id, role: "replication" },
       { checkId: chkBreakIt.id, role: "break-it" },
+    ],
+    authoredBy: { actor: "scientist" },
+    createdAt: FIXED_TIMESTAMP,
+    updatedAt: FIXED_TIMESTAMP,
+  };
+  const unconfirmedDataClaim: Claim = {
+    id: "clm-unconfirmed-data",
+    text: "Treatment elevates biomarker levels compared with control (second cohort lacks scientist-confirmed sampling record).",
+    evidence: [
+      { checkId: chkUkbData.id, role: "primary" },
+      { checkId: chkUnconfirmedData.id, role: "replication" },
+      { checkId: chkBreakIt.id, role: "break-it" },
+    ],
+    authoredBy: { actor: "scientist" },
+    createdAt: FIXED_TIMESTAMP,
+    updatedAt: FIXED_TIMESTAMP,
+  };
+  const replicatedDataClaim: Claim = {
+    id: "clm-replicated-data",
+    text: "Treatment elevates biomarker levels compared with control across scientist-confirmed independent UKB and FinnGen datasets.",
+    evidence: [
+      { checkId: chkUkbData.id, role: "primary" },
+      { checkId: chkFinngenData.id, role: "replication" },
+      { checkId: chkBreakIt.id, role: "break-it" },
+    ],
+    authoredBy: { actor: "scientist" },
+    createdAt: FIXED_TIMESTAMP,
+    updatedAt: FIXED_TIMESTAMP,
+  };
+  const unrelatedTargetClaim: Claim = {
+    id: "clm-unrelated-target",
+    text: "Treatment elevates biomarker levels compared with control (stress test targets another finding's check).",
+    evidence: [
+      { checkId: chkUkbData.id, role: "primary" },
+      { checkId: chkFinngenData.id, role: "replication" },
+      { checkId: chkUnrelatedBreakIt.id, role: "break-it" },
     ],
     authoredBy: { actor: "scientist" },
     createdAt: FIXED_TIMESTAMP,
@@ -3175,33 +3363,92 @@ async function runScenario3SharedCohort(
   let project = await readProject(projectDir);
   project = {
     ...project,
-    claims: [sharedClaim, distinctClaim],
+    sourceSamplingRecords: confirmedSamplingRecords,
+    claims: [sharedClaim, passageOnlyClaim, unconfirmedDataClaim, replicatedDataClaim, unrelatedTargetClaim],
     checks: {
       [chkUkbA.id]: chkUkbA,
       [chkUkbB.id]: chkUkbB,
-      [chkFinngen.id]: chkFinngen,
+      [chkFinngenPassage.id]: chkFinngenPassage,
+      [chkUkbData.id]: chkUkbData,
+      [chkFinngenData.id]: chkFinngenData,
+      [chkUnconfirmedData.id]: chkUnconfirmedData,
       [chkBreakIt.id]: chkBreakIt,
+      [chkUnrelatedBreakIt.id]: chkUnrelatedBreakIt,
     },
   };
   await writeProject(projectDir, project);
-  await writeCheckFiles(projectDir, chkBreakIt, {
-    script: createCutoffSweepScript(),
-    params: {
-      ...buildCutoffSweepParams({
-        input_csv: "sources/cohort-stability.csv",
-        threshold_column: "threshold_x",
-        value_column: "outcome_y",
-        cutoffs: [10, 11, 12],
-        baseline_cutoff: 10,
-      }),
-    },
-  });
+  await Promise.all([
+    writeCheckFiles(projectDir, chkUkbData, {
+      script: SIMPLE_BASELINE_EFFECT_SCRIPT,
+      params: { input_csv: "sources/cohort-ukb.csv", mode: "condition", condition_column: "arm", value_column: "biomarker", group_a: "treated", group_b: "control" },
+    }),
+    writeCheckFiles(projectDir, chkFinngenData, {
+      script: SIMPLE_BASELINE_EFFECT_SCRIPT,
+      params: { input_csv: "sources/cohort-finngen.csv", mode: "condition", condition_column: "arm", value_column: "biomarker", group_a: "treated", group_b: "control" },
+    }),
+    writeCheckFiles(projectDir, chkUnconfirmedData, {
+      script: SIMPLE_BASELINE_EFFECT_SCRIPT,
+      params: { input_csv: "sources/cohort-unconfirmed.csv", mode: "condition", condition_column: "arm", value_column: "biomarker", group_a: "treated", group_b: "control" },
+    }),
+    writeCheckFiles(projectDir, chkBreakIt, {
+      script: createLabelPermutationScript(),
+      params: {
+        ...buildLabelPermutationParams({
+          input_csv: "sources/cohort-ukb.csv",
+          condition_column: "arm",
+          value_column: "biomarker",
+          group_a: "treated",
+          group_b: "control",
+          claim_assertion: "effect",
+          n_permutations: 200,
+          seed: 42,
+        }),
+      },
+    }),
+    writeCheckFiles(projectDir, chkUnrelatedBreakIt, {
+      script: createLabelPermutationScript(),
+      params: {
+        ...buildLabelPermutationParams({
+          input_csv: "sources/cohort-unconfirmed.csv",
+          condition_column: "arm",
+          value_column: "biomarker",
+          group_a: "treated",
+          group_b: "control",
+          claim_assertion: "effect",
+          n_permutations: 200,
+          seed: 42,
+        }),
+      },
+    }),
+  ]);
 
-  const runRes = await runDataCheck(projectDir, chkBreakIt.id, { pythonCommand });
+  const runOpts = { pythonCommand };
+  await runDataCheck(projectDir, chkUkbData.id, runOpts);
+  await runDataCheck(projectDir, chkFinngenData.id, runOpts);
+  await runDataCheck(projectDir, chkUnconfirmedData.id, runOpts);
+  await runDataCheck(projectDir, chkBreakIt.id, runOpts);
+  const runRes = await runDataCheck(projectDir, chkUnrelatedBreakIt.id, runOpts);
+
   const sharedRel = classifyDataRelation(chkUkbA.dataUnit, chkUkbB.dataUnit);
-  const distinctRel = classifyDataRelation(chkUkbA.dataUnit, chkFinngen.dataUnit);
+  const unconfirmedRel = classifyDataRelation(
+    runRes.project.checks[chkUkbData.id]!.dataUnit,
+    runRes.project.checks[chkUnconfirmedData.id]!.dataUnit,
+    undefined,
+    undefined,
+    { sourceSamplingRecords: confirmedSamplingRecords },
+  );
+  const confirmedRel = classifyDataRelation(
+    runRes.project.checks[chkUkbData.id]!.dataUnit,
+    runRes.project.checks[chkFinngenData.id]!.dataUnit,
+    undefined,
+    undefined,
+    { sourceSamplingRecords: confirmedSamplingRecords },
+  );
   const evalShared = getEvaluatedClaim(runRes.evaluated, sharedClaim.id);
-  const evalDistinct = getEvaluatedClaim(runRes.evaluated, distinctClaim.id);
+  const evalPassageOnly = getEvaluatedClaim(runRes.evaluated, passageOnlyClaim.id);
+  const evalUnconfirmed = getEvaluatedClaim(runRes.evaluated, unconfirmedDataClaim.id);
+  const evalReplicated = getEvaluatedClaim(runRes.evaluated, replicatedDataClaim.id);
+  const evalUnrelatedTarget = getEvaluatedClaim(runRes.evaluated, unrelatedTargetClaim.id);
 
   recordAssertion(
     ctx,
@@ -3213,13 +3460,37 @@ async function runScenario3SharedCohort(
 
   recordAssertion(
     ctx,
-    "cohort-2-distinct-replicated",
-    "Two passage checks with distinct cohorts ['ukb-2024'] vs ['finngen-2024'] + passing Break-It reach K=2, replicated",
-    distinctRel.relation === "disjoint" &&
-      evalDistinct.predicates.K === 2 &&
-      evalDistinct.predicates.R === true &&
-      evalDistinct.primaryStatus === "replicated",
-    `relation=${distinctRel.relation}, K=${evalDistinct.predicates.K}, R=${String(evalDistinct.predicates.R)}, status=${evalDistinct.primaryStatus}`,
+    "cohort-2-passage-and-unconfirmed-blocked",
+    "Passage-only cohorts and unconfirmed second data cohort stay non-replicated (measuredDataK<2)",
+    evalPassageOnly.measuredDataK === 0 &&
+      evalPassageOnly.primaryStatus === "observed" &&
+      unconfirmedRel.relation === "unknown" &&
+      evalUnconfirmed.measuredDataK === 1 &&
+      evalUnconfirmed.primaryStatus === "observed",
+    `passageStatus=${evalPassageOnly.primaryStatus}, passageMeasuredK=${String(evalPassageOnly.measuredDataK)}, unconfirmedRel=${unconfirmedRel.relation}, unconfirmedStatus=${evalUnconfirmed.primaryStatus}, unconfirmedMeasuredK=${String(evalUnconfirmed.measuredDataK)}`,
+  );
+
+  recordAssertion(
+    ctx,
+    "cohort-3-confirmed-measured-replicated",
+    "Two scientist-confirmed independent measured datasets (UKB + FinnGen) with non-overlapping sample IDs + passing Break-It targeting UKB primary reach measuredDataK=2, R=true, replicated",
+    confirmedRel.relation === "disjoint" &&
+      evalReplicated.measuredDataK === 2 &&
+      evalReplicated.predicates.K === 2 &&
+      evalReplicated.predicates.R === true &&
+      evalReplicated.primaryStatus === "replicated",
+    `relation=${confirmedRel.relation}, measuredDataK=${String(evalReplicated.measuredDataK)}, K=${evalReplicated.predicates.K}, R=${String(evalReplicated.predicates.R)}, status=${evalReplicated.primaryStatus}`,
+  );
+
+  recordAssertion(
+    ctx,
+    "cohort-4-unrelated-breakit-blocked",
+    "Passing Break-It check targeting another finding's primary check cannot confer Replicated (R=false, observed)",
+    evalUnrelatedTarget.measuredDataK === 2 &&
+      evalUnrelatedTarget.predicates.R === false &&
+      evalUnrelatedTarget.primaryStatus === "observed" &&
+      evalUnrelatedTarget.staleReasons.some((r) => r.includes("not active on this finding")),
+    `measuredDataK=${String(evalUnrelatedTarget.measuredDataK)}, R=${String(evalUnrelatedTarget.predicates.R)}, status=${evalUnrelatedTarget.primaryStatus}, staleReasons=${JSON.stringify(evalUnrelatedTarget.staleReasons)}`,
   );
 }
 
@@ -3599,7 +3870,8 @@ async function runScenario6SimpsonsParadox(
     role: "break-it",
     declaredInputs: ["simpson-reversed.csv"],
     dataUnit: revUnit,
-    actor: "agent",
+    actor: "scientist",
+    refutesClaimOnFailure: true,
   });
   const chkOkBase = makeDataCheck({
     id: "chk-simp-ok-base",

@@ -2,16 +2,35 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, realpathSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   buildQuestionAnswerBasisInput,
   isQuestionAnswerBasisStale,
   QUESTION_ANSWER_BASIS_PREFIX,
 } from "./draft-renderer.ts";
+import {
+  checkQuotedTsvFieldStart,
+  classifyInputFileKindByExtension,
+  detectTabularDelimiter,
+  detectTabularLayout,
+  GzipDecompressionLimitError,
+  isNumericMissingValueSentinel,
+  MAX_TABULAR_FIELD_CHARS,
+  normalizeTabularHeaders,
+  parseTabularRecords,
+  readTabularPrefixDecoded,
+  streamDecodedTextChunks,
+  Utf8StreamDecodeError,
+  type TabularDelimiter,
+  type TabularTextEncoding,
+} from "./tabular-format.ts";
 import type {
   ActorKind,
   Check,
+  CheckDesignClaimAssertion,
+  CheckDesignEstimand,
+  CheckDesignLowOperator,
   CheckEnvironmentSpec,
   CheckKind,
   CheckOrigin,
@@ -30,7 +49,9 @@ import type {
   DraftProject,
   EvaluatedProject,
   EvidenceDirection,
+  EvidenceSourceKind,
   FetchedSourceRecord,
+  InputFileKind,
   KeyedTable,
   OnDiskCheckHashes,
   PassageEvidence,
@@ -39,13 +60,17 @@ import type {
   ProjectDirectionBrief,
   ProjectGuidanceItem,
   ProjectQuestion,
+  QuestionAnswerStaleReason,
   QuestionSuggestion,
   QuestionSuggestionKind,
+  SourceSamplingRecord,
   TrackedChange,
   TrackedChangeKind,
   TrackedChangeStatus,
 } from "./types.ts";
 import { V2_SCHEMA_VERSION } from "./types.ts";
+
+export { detectTabularDelimiter };
 
 export const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const DEFAULT_QUESTION_ID = "q-1";
@@ -58,6 +83,36 @@ const VALID_QUESTION_SUGGESTION_KINDS: ReadonlySet<string> = new Set<QuestionSug
 const VALID_ACTORS: ReadonlySet<string> = new Set<ActorKind>(["scientist", "agent"]);
 const VALID_CHECK_KINDS: ReadonlySet<string> = new Set<CheckKind>(["data", "passage"]);
 const VALID_CHECK_ORIGINS: ReadonlySet<string> = new Set<CheckOrigin>(["local", "fetched"]);
+const VALID_EVIDENCE_SOURCE_KINDS: ReadonlySet<string> = new Set<EvidenceSourceKind>([
+  "measured",
+  "simulation",
+  "published-values",
+]);
+const VALID_INPUT_FILE_KINDS: ReadonlySet<string> = new Set<InputFileKind>([
+  "tabular",
+  "binary-data",
+  "pdf",
+  "notes",
+  "other",
+]);
+const VALID_CHECK_DESIGN_ESTIMANDS: ReadonlySet<string> = new Set<CheckDesignEstimand>([
+  "mean-difference",
+  "adjusted",
+  "equivalence",
+  "non-parametric",
+]);
+const VALID_CHECK_DESIGN_CLAIM_ASSERTIONS: ReadonlySet<string> = new Set<CheckDesignClaimAssertion>([
+  "effect",
+  "no-difference",
+  "equivalence",
+]);
+const VALID_CHECK_DESIGN_LOW_OPERATORS: ReadonlySet<string> = new Set<CheckDesignLowOperator>(["lt", "le"]);
+const VALID_ANSWER_STALE_REASONS: ReadonlySet<string> = new Set<QuestionAnswerStaleReason>([
+  "dismissed",
+  "source-removed",
+  "synthesis-failed",
+  "edited",
+]);
 const VALID_RELEVANCE_ROLES: ReadonlySet<string> = new Set<ClaimRelevanceRole>([
   "direct",
   "limitation",
@@ -101,8 +156,35 @@ const DEFAULT_OUT_DIR = "out";
 const RESULT_FILE = "result.json";
 const MAX_SHA256_CACHE_ENTRIES = 2048;
 const MAX_ROW_FINGERPRINTS_CACHE_ENTRIES = 256;
-export const MAX_ROW_FINGERPRINT_KEYS = 100_000;
-const MAX_TSV_QUOTE_LOOKAHEAD_CHARS = 4 * 1024 * 1024;
+const MAX_RESULT_JSON_CACHE_ENTRIES = 512;
+const READ_PROJECT_CONCURRENCY = 16;
+const READ_HASHES_CONCURRENCY = 16;
+export const ROW_FINGERPRINT_CAP = 100_000;
+export const MAX_ROW_FINGERPRINT_KEYS = ROW_FINGERPRINT_CAP;
+const SHA256_LOWERCASE_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      const idx = nextIndex;
+      if (idx >= items.length) return;
+      nextIndex = idx + 1;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
 
 export class ProjectNotFoundError extends Error {
   constructor(message: string) {
@@ -165,11 +247,15 @@ export async function withCheckLock<T>(projectDir: string, checkId: string, fn: 
 
 export interface ExtractCsvDataUnitOptions {
   unitColumn?: string;
+  /** Optional scientist-confirmed sample ID column; preferred over heuristic unitColumn when present in headers. */
+  sampleIdColumn?: string;
+  /** Optional source filename relative to sources/ recorded in unitColumnByInput when unit IDs are extracted. */
+  sourceFile?: string;
   unitKind?: DataUnitKind;
   studyId?: string;
   cohortIds?: string[];
   derivedFromHashes?: string[];
-  delimiter?: "," | "\t";
+  delimiter?: TabularDelimiter;
   maxRowFingerprints?: number;
 }
 
@@ -192,6 +278,8 @@ export interface CreateProjectInit {
   directionBrief?: ProjectDirectionBrief;
   answerSummary?: string;
   fetchedSources?: FetchedSourceRecord[];
+  sourceSamplingRecords?: Record<string, SourceSamplingRecord>;
+  ancestryChecks?: Record<string, Check>;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -210,6 +298,7 @@ export interface UpdateProjectMetaPatch {
   directionBrief?: ProjectDirectionBrief | null;
   answerSummary?: string | null;
   fetchedSources?: FetchedSourceRecord[];
+  sourceSamplingRecords?: Record<string, SourceSamplingRecord> | null;
 }
 
 export interface CheckSupplementalFiles {
@@ -234,6 +323,8 @@ interface StoredProjectMetadata {
   directionBrief?: ProjectDirectionBrief;
   answerSummary?: string;
   fetchedSources?: FetchedSourceRecord[];
+  sourceSamplingRecords?: Record<string, SourceSamplingRecord>;
+  ancestryChecks?: Record<string, Check>;
   createdAt: string;
   updatedAt: string;
 }
@@ -356,13 +447,12 @@ function isWithinRoot(rootReal: string, candidate: string): boolean {
   return candidate === rootReal || candidate.startsWith(rootReal + path.sep);
 }
 
-/**
- * Resolves a validated relative path inside projectDir and rejects any symlink component
- * (existing or dangling) whose target escapes the project root.
- */
-export async function resolveSafeProjectPath(projectDir: string, relPath: string, label = "path"): Promise<string> {
+async function resolveSafeProjectPathWithRoot(
+  rootReal: string,
+  relPath: string,
+  label = "path",
+): Promise<string> {
   const safeRel = assertSafeRelativePath(relPath, label);
-  const rootReal = await realpath(projectDir);
   const segments = safeRel.split("/");
   let current = rootReal;
 
@@ -406,6 +496,16 @@ export async function resolveSafeProjectPath(projectDir: string, relPath: string
   }
 
   return current;
+}
+
+/**
+ * Resolves a validated relative path inside projectDir and rejects any symlink component
+ * (existing or dangling) whose target escapes the project root.
+ */
+export async function resolveSafeProjectPath(projectDir: string, relPath: string, label = "path"): Promise<string> {
+  const safeRel = assertSafeRelativePath(relPath, label);
+  const rootReal = await realpath(projectDir);
+  return resolveSafeProjectPathWithRoot(rootReal, safeRel, label);
 }
 
 /**
@@ -548,6 +648,20 @@ interface RowFingerprintsCacheEntry {
 }
 
 const rowFingerprintsCache = new Map<string, RowFingerprintsCacheEntry>();
+const validatedFrozenRowFingerprints = new WeakSet<object>();
+
+interface ResultJsonCacheEntry {
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  ino: bigint;
+  dev: bigint;
+  hash: string;
+  normalizedPayload?: unknown;
+  parseError: boolean;
+}
+
+const resultJsonCache = new Map<string, ResultJsonCacheEntry>();
 
 async function readRowFingerprintsCached(filePath: string): Promise<Record<string, number> | undefined> {
   const resolved = path.resolve(filePath);
@@ -659,185 +773,19 @@ export async function hashSourceFile(projectDir: string, sourceRelativePath: str
   return sha256File(fullPath);
 }
 
-export function detectTabularDelimiter(filePath: string): "," | "\t" {
-  return filePath.toLowerCase().endsWith(".tsv") ? "\t" : ",";
-}
-
-function isValidQuotedTsvFieldStart(text: string, startQuoteIdx: number): boolean {
-  let j = startQuoteIdx + 1;
-  while (j < text.length) {
-    if (text[j] === '"') {
-      if (text[j + 1] === '"') {
-        j += 2;
-        continue;
-      }
-      let k = j + 1;
-      while (k < text.length && text[k] === " ") {
-        k += 1;
-      }
-      return k >= text.length || text[k] === "\t" || text[k] === "\r" || text[k] === "\n";
-    }
-    j += 1;
-  }
-  return false;
-}
-
 /**
- * RFC-4180 CSV/TSV parser supporting quoted fields, escaped quotes, embedded newlines,
- * CRLF/LF line endings, and blank trailing lines.
- * For tab-delimited TSV files, bare quotes inside unquoted fields (e.g. `5"UTR` or `gene "A"`)
- * are preserved as literal characters while still supporting RFC-4180 quoted TSV fields.
+ * RFC-4180 CSV/TSV/semicolon parser supporting quoted fields, escaped quotes, embedded newlines,
+ * CRLF/LF line endings, and blank trailing lines. Delegates to canonical `tabular-format.ts`.
  */
-export function parseCsvRecords(rawText: string, delimiter: "," | "\t" = ","): string[][] {
-  const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
-  const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
-  const records: Array<{ fields: string[]; hadQuotedField: boolean }> = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-  let fieldStartedQuoted = false;
-  let fieldClosedQuote = false;
-  let rowHadQuotedField = false;
-  let i = 0;
-
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i += 2;
-          continue;
-        }
-        inQuotes = false;
-        fieldClosedQuote = true;
-        i += 1;
-        continue;
-      }
-      field += ch;
-      i += 1;
-      continue;
-    }
-
-    if (fieldClosedQuote) {
-      if (ch === delimiter) {
-        row.push(field);
-        field = "";
-        fieldStartedQuoted = false;
-        fieldClosedQuote = false;
-        i += 1;
-        continue;
-      }
-      if (ch === "\r" || ch === "\n") {
-        row.push(field);
-        field = "";
-        fieldStartedQuoted = false;
-        fieldClosedQuote = false;
-        records.push({ fields: row, hadQuotedField: rowHadQuotedField });
-        row = [];
-        rowHadQuotedField = false;
-        if (ch === "\r" && text[i + 1] === "\n") {
-          i += 2;
-        } else {
-          i += 1;
-        }
-        continue;
-      }
-      if (ch === " " || (delimiter !== "\t" && ch === "\t")) {
-        i += 1;
-        continue;
-      }
-      throw new Error(`Malformed ${formatLabel}: unexpected character "${ch}" after closing quote`);
-    }
-
-    if (ch === '"') {
-      if (field.length === 0 && !fieldStartedQuoted) {
-        if (delimiter !== "\t" || isValidQuotedTsvFieldStart(text, i)) {
-          inQuotes = true;
-          fieldStartedQuoted = true;
-          rowHadQuotedField = true;
-          i += 1;
-          continue;
-        }
-        field += ch;
-        i += 1;
-        continue;
-      }
-      if (delimiter === "\t") {
-        field += ch;
-        i += 1;
-        continue;
-      }
-      throw new Error(`Malformed ${formatLabel}: unexpected quote inside unquoted field`);
-    }
-    if (ch === delimiter) {
-      row.push(field);
-      field = "";
-      fieldStartedQuoted = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "\r" || ch === "\n") {
-      row.push(field);
-      field = "";
-      fieldStartedQuoted = false;
-      records.push({ fields: row, hadQuotedField: rowHadQuotedField });
-      row = [];
-      rowHadQuotedField = false;
-      if (ch === "\r" && text[i + 1] === "\n") {
-        i += 2;
-      } else {
-        i += 1;
-      }
-      continue;
-    }
-    field += ch;
-    i += 1;
-  }
-
-  if (inQuotes) {
-    throw new Error(`Malformed ${formatLabel}: unclosed quoted field`);
-  }
-  if (field.length > 0 || row.length > 0 || fieldStartedQuoted) {
-    row.push(field);
-    records.push({ fields: row, hadQuotedField: rowHadQuotedField });
-  }
-
-  return records
-    .filter((rec) => rec.hadQuotedField || !(rec.fields.length === 1 && rec.fields[0]!.trim() === ""))
-    .map((rec) => rec.fields);
+export function parseCsvRecords(rawText: string, delimiter: TabularDelimiter = ","): string[][] {
+  return parseTabularRecords(rawText, delimiter);
 }
 
-function checkQuotedTsvFieldStart(
-  text: string,
-  startQuoteIdx: number,
-  isEof: boolean,
-): "yes" | "no" | "need-more" {
-  let j = startQuoteIdx + 1;
-  while (j < text.length) {
-    if (text[j] === '"') {
-      if (j + 1 >= text.length) {
-        return isEof ? "yes" : "need-more";
-      }
-      if (text[j + 1] === '"') {
-        j += 2;
-        continue;
-      }
-      let k = j + 1;
-      while (k < text.length && text[k] === " ") {
-        k += 1;
-      }
-      if (k >= text.length) {
-        return isEof ? "yes" : "need-more";
-      }
-      return text[k] === "\t" || text[k] === "\r" || text[k] === "\n" ? "yes" : "no";
-    }
-    j += 1;
-  }
-  return isEof ? "no" : "need-more";
-}
-
-async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","): AsyncGenerator<string[]> {
+async function* streamCsvRecords(
+  filePath: string,
+  delimiter: TabularDelimiter = ",",
+  streamSpec?: { encoding: TabularTextEncoding; isGzip: boolean; skipLeadingChars?: number },
+): AsyncGenerator<string[]> {
   const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
   let row: string[] = [];
   let field = "";
@@ -846,9 +794,13 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
   let fieldClosedQuote = false;
   let rowHadQuotedField = false;
   let carry = "";
-  let seenFirstChunk = false;
 
-  const stream = createReadStream(filePath, { encoding: "utf8", highWaterMark: 256 * 1024 });
+  const chunks = streamDecodedTextChunks(
+    filePath,
+    streamSpec?.encoding ?? "utf-8",
+    streamSpec?.isGzip ?? false,
+    streamSpec?.skipLeadingChars ?? 0,
+  );
 
   const processBuffer = function* (text: string, isEof: boolean): Generator<string[], string> {
     let i = 0;
@@ -861,6 +813,11 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
           }
           if (text[i + 1] === '"') {
             field += '"';
+            if (field.length > MAX_TABULAR_FIELD_CHARS) {
+              throw new Error(
+                `Malformed ${formatLabel}: quoted field exceeds maximum size of ${MAX_TABULAR_FIELD_CHARS} characters`,
+              );
+            }
             i += 2;
             continue;
           }
@@ -870,6 +827,11 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
           continue;
         }
         field += ch;
+        if (field.length > MAX_TABULAR_FIELD_CHARS) {
+          throw new Error(
+            `Malformed ${formatLabel}: quoted field exceeds maximum size of ${MAX_TABULAR_FIELD_CHARS} characters`,
+          );
+        }
         i += 1;
         continue;
       }
@@ -920,8 +882,16 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
             continue;
           }
           const tsvQuote = checkQuotedTsvFieldStart(text, i, isEof);
-          if (tsvQuote === "need-more" && text.length - i < MAX_TSV_QUOTE_LOOKAHEAD_CHARS) {
+          if (tsvQuote === "need-more") {
             return text.slice(i);
+          }
+          if (tsvQuote === "too-large") {
+            throw new Error(
+              `Malformed TSV: quoted field exceeds maximum size of ${MAX_TABULAR_FIELD_CHARS} characters`,
+            );
+          }
+          if (tsvQuote === "unclosed") {
+            throw new Error("Malformed TSV: unclosed quoted field");
           }
           if (tsvQuote === "yes") {
             inQuotes = true;
@@ -936,6 +906,11 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
         }
         if (delimiter === "\t") {
           field += ch;
+          if (field.length > MAX_TABULAR_FIELD_CHARS) {
+            throw new Error(
+              `Malformed ${formatLabel}: field exceeds maximum size of ${MAX_TABULAR_FIELD_CHARS} characters`,
+            );
+          }
           i += 1;
           continue;
         }
@@ -968,19 +943,17 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
         continue;
       }
       field += ch;
+      if (field.length > MAX_TABULAR_FIELD_CHARS) {
+        throw new Error(
+          `Malformed ${formatLabel}: field exceeds maximum size of ${MAX_TABULAR_FIELD_CHARS} characters`,
+        );
+      }
       i += 1;
     }
     return "";
   };
 
-  for await (const rawChunk of stream) {
-    let chunk = typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
-    if (!seenFirstChunk) {
-      seenFirstChunk = true;
-      if (chunk.startsWith("\uFEFF")) {
-        chunk = chunk.slice(1);
-      }
-    }
+  for await (const chunk of chunks) {
     const gen = processBuffer(carry + chunk, false);
     while (true) {
       const step = gen.next();
@@ -1015,103 +988,141 @@ async function* streamCsvRecords(filePath: string, delimiter: "," | "\t" = ","):
 }
 
 export async function extractCsvDataUnit(filePath: string, options: ExtractCsvDataUnitOptions = {}): Promise<DataUnit> {
-  const delimiter = options.delimiter ?? detectTabularDelimiter(filePath);
-  const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
   const fileHash = await sha256File(filePath);
-
-  let headers: string[] | undefined;
-  let unitColIndex = -1;
-  let trimmedUnitColumn: string | undefined;
-  let sortedColumnEntries: Array<{ name: string; index: number }> = [];
   const maxRowFingerprints =
     options.maxRowFingerprints !== undefined
       ? Math.max(0, Math.floor(options.maxRowFingerprints))
-      : MAX_ROW_FINGERPRINT_KEYS;
-  const unitIdSet = new Set<string>();
-  const unitIds: string[] = [];
-  const rowFingerprintCounts: Record<string, number> = {};
-  let distinctFingerprintCount = 0;
-  let rowFingerprintsTruncated = false;
-  let rowIdx = 0;
+      : ROW_FINGERPRINT_CAP;
 
-  for await (const rec of streamCsvRecords(filePath, delimiter)) {
-    if (headers === undefined) {
-      headers = rec.map((h) => h.trim());
-      const seenHeaders = new Set<string>();
-      for (const h of headers) {
-        if (h.length === 0) {
-          throw new Error(`${formatLabel} file "${filePath}" contains an empty header column`);
+  const runExtractionPass = async (forceEncoding?: TabularTextEncoding): Promise<DataUnit> => {
+    const prefix = await readTabularPrefixDecoded(
+      filePath,
+      undefined,
+      undefined,
+      forceEncoding !== undefined ? { forceEncoding } : undefined,
+    );
+    if (prefix === null) {
+      throw new Error(`Tabular file "${filePath}" contains binary bytes and cannot be decoded as text`);
+    }
+    const layout = detectTabularLayout(prefix.text, options.sourceFile ?? filePath, options.delimiter, {
+      wasTruncated: prefix.wasTruncated,
+    });
+    const delimiter: TabularDelimiter = layout.delimiter;
+    const formatLabel = delimiter === "\t" ? "TSV" : "CSV";
+
+    let headers: string[] | undefined;
+    let unitColIndex = -1;
+    let trimmedUnitColumn: string | undefined;
+    let usedConfirmedSampleIdCol = false;
+    let hasMissingUnitIds = false;
+    let sortedColumnEntries: Array<{ name: string; index: number }> = [];
+    const unitIdSet = new Set<string>();
+    const unitIds: string[] = [];
+    const rowFingerprintCounts: Record<string, number> = {};
+    let distinctFingerprintCount = 0;
+    let rowFingerprintsTruncated = false;
+    let rowIdx = 0;
+
+    for await (const rec of streamCsvRecords(filePath, delimiter, {
+      encoding: prefix.encoding,
+      isGzip: prefix.isGzip,
+      skipLeadingChars: layout.bodyStartOffset,
+    })) {
+      if (headers === undefined) {
+        headers = normalizeTabularHeaders(layout.hasRRowNames ? ["__row_name", ...rec] : rec);
+
+        const preferredSampleIdCol =
+          options.sampleIdColumn !== undefined && options.sampleIdColumn.trim().length > 0
+            ? options.sampleIdColumn.trim()
+            : undefined;
+        if (preferredSampleIdCol !== undefined && headers.includes(preferredSampleIdCol)) {
+          trimmedUnitColumn = preferredSampleIdCol;
+          unitColIndex = headers.indexOf(preferredSampleIdCol);
+          usedConfirmedSampleIdCol = true;
+        } else if (options.unitColumn !== undefined) {
+          trimmedUnitColumn = options.unitColumn.trim();
+          unitColIndex = headers.indexOf(trimmedUnitColumn);
+          if (unitColIndex === -1) {
+            throw new Error(
+              `Requested unitColumn "${trimmedUnitColumn}" not found in ${formatLabel} "${filePath}" (available: ${headers.join(", ")})`,
+            );
+          }
         }
-        if (seenHeaders.has(h)) {
-          throw new Error(`${formatLabel} file "${filePath}" contains duplicate header column "${h}"`);
-        }
-        seenHeaders.add(h);
+
+        // Sort headers by Unicode code-unit order so reordered columns hash identically across locales.
+        sortedColumnEntries = headers
+          .map((name, index) => ({ name, index }))
+          .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        continue;
       }
 
-      if (options.unitColumn !== undefined) {
-        trimmedUnitColumn = options.unitColumn.trim();
-        unitColIndex = headers.indexOf(trimmedUnitColumn);
-        if (unitColIndex === -1) {
-          throw new Error(
-            `Requested unitColumn "${trimmedUnitColumn}" not found in ${formatLabel} "${filePath}" (available: ${headers.join(", ")})`,
-          );
-        }
-      }
-
-      // Sort headers by Unicode code-unit order so reordered columns hash identically across locales.
-      sortedColumnEntries = headers
-        .map((name, index) => ({ name, index }))
-        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      continue;
-    }
-
-    rowIdx += 1;
-    if (rec.length !== headers.length) {
-      throw new Error(
-        `${formatLabel} file "${filePath}" row ${rowIdx + 1} has ${rec.length} columns; expected ${headers.length}`,
-      );
-    }
-    if (unitColIndex !== -1) {
-      const unitValue = rec[unitColIndex]!.trim();
-      if (unitValue.length === 0) {
+      rowIdx += 1;
+      if (rec.length !== headers.length) {
         throw new Error(
-          `${formatLabel} file "${filePath}" row ${rowIdx + 1} has a blank identifier in unitColumn "${trimmedUnitColumn}"`,
+          `${formatLabel} file "${filePath}" row ${rowIdx + 1} has ${rec.length} columns; expected ${headers.length}`,
         );
       }
-      if (!unitIdSet.has(unitValue)) {
-        unitIdSet.add(unitValue);
-        unitIds.push(unitValue);
+      if (unitColIndex !== -1) {
+        const unitValue = rec[unitColIndex]!.trim();
+        if (isNumericMissingValueSentinel(unitValue)) {
+          if (usedConfirmedSampleIdCol) {
+            hasMissingUnitIds = true;
+          } else {
+            throw new Error(
+              `${formatLabel} file "${filePath}" row ${rowIdx + 1} has a blank identifier in unitColumn "${trimmedUnitColumn}"`,
+            );
+          }
+        } else if (!unitIdSet.has(unitValue)) {
+          unitIdSet.add(unitValue);
+          unitIds.push(unitValue);
+        }
+      }
+      const canonicalPairs: Array<[string, string]> = sortedColumnEntries.map(({ name, index }) => [name, rec[index]!]);
+      const rowHash = sha256Text(JSON.stringify(canonicalPairs));
+      if (Object.hasOwn(rowFingerprintCounts, rowHash)) {
+        rowFingerprintCounts[rowHash] = rowFingerprintCounts[rowHash]! + 1;
+      } else if (distinctFingerprintCount < maxRowFingerprints) {
+        rowFingerprintCounts[rowHash] = 1;
+        distinctFingerprintCount += 1;
+      } else {
+        rowFingerprintsTruncated = true;
       }
     }
-    const canonicalPairs: Array<[string, string]> = sortedColumnEntries.map(({ name, index }) => [name, rec[index]!]);
-    const rowHash = sha256Text(JSON.stringify(canonicalPairs));
-    if (Object.hasOwn(rowFingerprintCounts, rowHash)) {
-      rowFingerprintCounts[rowHash] = rowFingerprintCounts[rowHash]! + 1;
-    } else if (distinctFingerprintCount < maxRowFingerprints) {
-      rowFingerprintCounts[rowHash] = 1;
-      distinctFingerprintCount += 1;
-    } else {
-      rowFingerprintsTruncated = true;
+
+    if (headers === undefined) {
+      throw new Error(`${formatLabel} file "${filePath}" is empty`);
     }
-  }
 
-  if (headers === undefined) {
-    throw new Error(`${formatLabel} file "${filePath}" is empty`);
-  }
+    const safeSourceFile =
+      options.sourceFile !== undefined && options.sourceFile.trim().length > 0
+        ? assertSafeRelativePath(options.sourceFile.trim(), "sourceFile")
+        : undefined;
 
-  const dataUnit: DataUnit = {
-    ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
-    ...(trimmedUnitColumn !== undefined ? { unitColumn: trimmedUnitColumn } : {}),
-    ...(options.studyId !== undefined && options.studyId.trim().length > 0 ? { studyId: options.studyId.trim() } : {}),
-    unitIds,
-    inputHashes: [fileHash],
-    derivedFromHashes: dedupeNonEmptyStrings(options.derivedFromHashes ?? []),
-    cohortIds: dedupeNonEmptyStrings(options.cohortIds ?? []),
-    rowFingerprintCounts,
-    ...(rowFingerprintsTruncated ? { rowFingerprintsTruncated: true } : {}),
+    return {
+      ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
+      ...(trimmedUnitColumn !== undefined ? { unitColumn: trimmedUnitColumn } : {}),
+      ...(trimmedUnitColumn !== undefined && safeSourceFile !== undefined
+        ? { unitColumnByInput: { [safeSourceFile]: trimmedUnitColumn } }
+        : {}),
+      ...(options.studyId !== undefined && options.studyId.trim().length > 0 ? { studyId: options.studyId.trim() } : {}),
+      unitIds,
+      inputHashes: [fileHash],
+      derivedFromHashes: dedupeNonEmptyStrings(options.derivedFromHashes ?? []),
+      cohortIds: dedupeNonEmptyStrings(options.cohortIds ?? []),
+      rowFingerprintCounts,
+      ...(rowFingerprintsTruncated ? { rowFingerprintsTruncated: true } : {}),
+      ...(hasMissingUnitIds ? { hasMissingUnitIds: true } : {}),
+    };
   };
 
-  return dataUnit;
+  try {
+    return await runExtractionPass();
+  } catch (err) {
+    if (err instanceof Utf8StreamDecodeError) {
+      return await runExtractionPass("windows-1252");
+    }
+    throw err;
+  }
 }
 
 function validateAuthorStamp(stamp: unknown, label: string): void {
@@ -1139,10 +1150,27 @@ function validateDataUnit(unit: unknown, label: string): void {
   if (unit.unitColumn !== undefined && typeof unit.unitColumn !== "string") {
     throw new Error(`${label}.unitColumn must be a string`);
   }
+  if (unit.unitColumnByInput !== undefined) {
+    if (!isPlainObject(unit.unitColumnByInput)) {
+      throw new Error(`${label}.unitColumnByInput must be an object`);
+    }
+    for (const [src, col] of Object.entries(unit.unitColumnByInput)) {
+      assertSafeRelativePath(src, `${label}.unitColumnByInput key`);
+      assertNonEmptyString(col, `${label}.unitColumnByInput["${src}"]`);
+    }
+  }
   if (unit.studyId !== undefined && typeof unit.studyId !== "string") {
     throw new Error(`${label}.studyId must be a string`);
   }
   assertStringArray(unit.unitIds, `${label}.unitIds`);
+  if (unit.unitIdHashes !== undefined) {
+    const hashes = assertStringArray(unit.unitIdHashes, `${label}.unitIdHashes`);
+    for (let i = 0; i < hashes.length; i += 1) {
+      if (!SHA256_LOWERCASE_HEX_PATTERN.test(hashes[i]!)) {
+        throw new Error(`${label}.unitIdHashes[${i}] must be a 64-character lowercase hex SHA-256 digest`);
+      }
+    }
+  }
   assertStringArray(unit.inputHashes, `${label}.inputHashes`);
   assertStringArray(unit.derivedFromHashes, `${label}.derivedFromHashes`);
   assertStringArray(unit.cohortIds, `${label}.cohortIds`);
@@ -1150,13 +1178,27 @@ function validateDataUnit(unit: unknown, label: string): void {
   if (!isPlainObject(unit.rowFingerprintCounts)) {
     throw new Error(`${label}.rowFingerprintCounts must be an object`);
   }
-  for (const [hash, count] of Object.entries(unit.rowFingerprintCounts)) {
-    if (hash.length === 0 || typeof count !== "number" || !Number.isInteger(count) || count <= 0) {
-      throw new Error(`${label}.rowFingerprintCounts["${hash}"] must be a positive integer`);
+  const counts = unit.rowFingerprintCounts;
+  if (!validatedFrozenRowFingerprints.has(counts)) {
+    for (const hash in counts) {
+      if (!Object.hasOwn(counts, hash)) continue;
+      const count = counts[hash];
+      if (hash.length === 0 || typeof count !== "number" || !Number.isInteger(count) || count <= 0) {
+        throw new Error(`${label}.rowFingerprintCounts["${hash}"] must be a positive integer`);
+      }
+    }
+    if (Object.isFrozen(counts)) {
+      validatedFrozenRowFingerprints.add(counts);
     }
   }
   if (unit.rowFingerprintsTruncated !== undefined && typeof unit.rowFingerprintsTruncated !== "boolean") {
     throw new Error(`${label}.rowFingerprintsTruncated must be a boolean`);
+  }
+  if (unit.rowFingerprintsMissing !== undefined && typeof unit.rowFingerprintsMissing !== "boolean") {
+    throw new Error(`${label}.rowFingerprintsMissing must be a boolean`);
+  }
+  if (unit.hasMissingUnitIds !== undefined && typeof unit.hasMissingUnitIds !== "boolean") {
+    throw new Error(`${label}.hasMissingUnitIds must be a boolean`);
   }
 }
 
@@ -1246,6 +1288,34 @@ export function validateMetricPrediction(
  * optional-field handling (dropping non-object `details`, `null` optional fields, and extra
  * non-schema metadata keys) so check execution and on-disk staleness checks stay 100% consistent.
  */
+function canonicalizeJsonNumbers(value: unknown): unknown {
+  if (typeof value === "number") {
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJsonNumbers(item));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[k] = canonicalizeJsonNumbers(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Deterministic JSON serializer matching Python's `_canonical_json` in `export-runner.ts`
+ * (normalizing `-0` -> `0` and whole-number floats as integers without `.0`).
+ */
+export function canonicalJsonStringify(value: unknown, indent?: number): string {
+  const canonical = canonicalizeJsonNumbers(value);
+  return indent === undefined ? JSON.stringify(canonical) : `${JSON.stringify(canonical, null, indent)}\n`;
+}
+
 export function normalizeCheckResultPayload(raw: unknown): {
   payload: unknown;
   droppedDetailsWarning?: string;
@@ -1256,21 +1326,24 @@ export function normalizeCheckResultPayload(raw: unknown): {
   const normalized: Record<string, unknown> = {};
   if (raw.verdict !== undefined) normalized.verdict = raw.verdict;
   if (raw.summary !== undefined) normalized.summary = raw.summary;
-  if (raw.metrics !== undefined) normalized.metrics = raw.metrics;
+  if (raw.metrics !== undefined) normalized.metrics = canonicalizeJsonNumbers(raw.metrics);
 
   if (raw.intervals !== undefined && raw.intervals !== null) {
     if (isPlainObject(raw.intervals)) {
       const cleanedIntervals: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(raw.intervals)) {
         if (isPlainObject(v) && Object.hasOwn(v, "low") && Object.hasOwn(v, "high")) {
-          cleanedIntervals[k] = { low: v.low, high: v.high };
+          cleanedIntervals[k] = {
+            low: canonicalizeJsonNumbers(v.low),
+            high: canonicalizeJsonNumbers(v.high),
+          };
         } else {
-          cleanedIntervals[k] = v;
+          cleanedIntervals[k] = canonicalizeJsonNumbers(v);
         }
       }
       normalized.intervals = cleanedIntervals;
     } else {
-      normalized.intervals = raw.intervals;
+      normalized.intervals = canonicalizeJsonNumbers(raw.intervals);
     }
   }
 
@@ -1279,10 +1352,10 @@ export function normalizeCheckResultPayload(raw: unknown): {
       const cleanedTable: Record<string, unknown> = {};
       if (raw.table.keyColumn !== undefined) cleanedTable.keyColumn = raw.table.keyColumn;
       if (raw.table.columns !== undefined) cleanedTable.columns = raw.table.columns;
-      if (raw.table.rows !== undefined) cleanedTable.rows = raw.table.rows;
+      if (raw.table.rows !== undefined) cleanedTable.rows = canonicalizeJsonNumbers(raw.table.rows);
       normalized.table = cleanedTable;
     } else {
-      normalized.table = raw.table;
+      normalized.table = canonicalizeJsonNumbers(raw.table);
     }
   }
 
@@ -1296,7 +1369,7 @@ export function normalizeCheckResultPayload(raw: unknown): {
   let droppedDetailsWarning: string | undefined;
   if (raw.details !== undefined) {
     if (isPlainObject(raw.details)) {
-      normalized.details = raw.details;
+      normalized.details = canonicalizeJsonNumbers(raw.details);
     } else {
       const actualType = Array.isArray(raw.details) ? "array" : raw.details === null ? "null" : typeof raw.details;
       droppedDetailsWarning = `Dropped non-object result.details (${actualType})`;
@@ -1334,6 +1407,9 @@ function validateCheckDesign(design: unknown, label: string): void {
     if (typeof comp.cutoff !== "number" || !Number.isFinite(comp.cutoff)) {
       throw new Error(`${label}.comparison.cutoff must be a finite number`);
     }
+    if (comp.cutoff_param !== undefined) {
+      assertNonEmptyString(comp.cutoff_param, `${label}.comparison.cutoff_param`);
+    }
   } else {
     throw new Error(`Invalid ${label}.comparison.kind: "${String(comp.kind)}"`);
   }
@@ -1353,6 +1429,30 @@ function validateCheckDesign(design: unknown, label: string): void {
       }
       seenCols.add(col);
     }
+  }
+  if (
+    design.estimand !== undefined &&
+    (typeof design.estimand !== "string" || !VALID_CHECK_DESIGN_ESTIMANDS.has(design.estimand))
+  ) {
+    throw new Error(`Invalid ${label}.estimand: "${String(design.estimand)}"`);
+  }
+  if (
+    design.claimAssertion !== undefined &&
+    (typeof design.claimAssertion !== "string" || !VALID_CHECK_DESIGN_CLAIM_ASSERTIONS.has(design.claimAssertion))
+  ) {
+    throw new Error(`Invalid ${label}.claimAssertion: "${String(design.claimAssertion)}"`);
+  }
+  if (design.visit_column !== undefined) {
+    assertNonEmptyString(design.visit_column, `${label}.visit_column`);
+  }
+  if (design.block_column !== undefined) {
+    assertNonEmptyString(design.block_column, `${label}.block_column`);
+  }
+  if (
+    design.low_operator !== undefined &&
+    (typeof design.low_operator !== "string" || !VALID_CHECK_DESIGN_LOW_OPERATORS.has(design.low_operator))
+  ) {
+    throw new Error(`Invalid ${label}.low_operator: "${String(design.low_operator)}"`);
   }
 }
 
@@ -1409,6 +1509,12 @@ function validatePassageEvidence(passage: unknown, label: string): void {
   }
   if (passage.figureOrTable !== undefined && typeof passage.figureOrTable !== "string") {
     throw new Error(`${label}.figureOrTable must be a string`);
+  }
+  if (passage.surroundingContext !== undefined && typeof passage.surroundingContext !== "string") {
+    throw new Error(`${label}.surroundingContext must be a string`);
+  }
+  if (passage.inconclusiveReason !== undefined && typeof passage.inconclusiveReason !== "string") {
+    throw new Error(`${label}.inconclusiveReason must be a string`);
   }
   if (passage.cropPath !== undefined) {
     assertSafeRelativePath(passage.cropPath, `${label}.cropPath`);
@@ -1522,6 +1628,17 @@ function validateCheckRunRecord(lastRun: unknown, label: string): void {
     assertSafeRelativePath(src, `${label}.inputHashes key`);
     assertNonEmptyString(hash, `${label}.inputHashes["${src}"]`);
   }
+  if (lastRun.inputFileKinds !== undefined) {
+    if (!isPlainObject(lastRun.inputFileKinds)) {
+      throw new Error(`${label}.inputFileKinds must be an object`);
+    }
+    for (const [src, kind] of Object.entries(lastRun.inputFileKinds)) {
+      assertSafeRelativePath(src, `${label}.inputFileKinds key`);
+      if (typeof kind !== "string" || !VALID_INPUT_FILE_KINDS.has(kind)) {
+        throw new Error(`Invalid ${label}.inputFileKinds["${src}"]: "${String(kind)}"`);
+      }
+    }
+  }
   if (typeof lastRun.exitCode !== "number" || !Number.isInteger(lastRun.exitCode)) {
     throw new Error(`${label}.exitCode must be an integer`);
   }
@@ -1561,7 +1678,14 @@ function validateEvidenceLinks(links: unknown, label: string): void {
   }
 }
 
-export function validateCheck(check: Check): void {
+export interface ValidateCheckOptions {
+  /** True only when reading legacy on-disk check.json files that may contain exitCode === 0 with verdict === "failed". */
+  allowLegacyExitZeroFailed?: boolean;
+  /** Canonical project directory used to recognize previously loaded legacy exit-0 failed checks across object clones. */
+  projectDir?: string;
+}
+
+export function validateCheck(check: Check, options?: ValidateCheckOptions): void {
   if (!isPlainObject(check)) {
     throw new Error("check must be an object");
   }
@@ -1589,6 +1713,69 @@ export function validateCheck(check: Check): void {
   }
   if (check.origin !== undefined && (typeof check.origin !== "string" || !VALID_CHECK_ORIGINS.has(check.origin))) {
     throw new Error(`Invalid check("${check.id}").origin: "${String(check.origin)}"`);
+  }
+  if (
+    check.evidenceSourceKind !== undefined &&
+    (typeof check.evidenceSourceKind !== "string" || !VALID_EVIDENCE_SOURCE_KINDS.has(check.evidenceSourceKind))
+  ) {
+    throw new Error(`Invalid check("${check.id}").evidenceSourceKind: "${String(check.evidenceSourceKind)}"`);
+  }
+  if (check.targetCheckId !== undefined) {
+    assertValidId(check.targetCheckId, `check("${check.id}").targetCheckId`);
+  }
+  if (check.targetCheckRunHash !== undefined) {
+    assertNonEmptyString(check.targetCheckRunHash, `check("${check.id}").targetCheckRunHash`);
+  }
+  if (check.builtInBreakItKind !== undefined) {
+    assertNonEmptyString(check.builtInBreakItKind, `check("${check.id}").builtInBreakItKind`);
+  }
+  if (check.supersedesCheckId !== undefined) {
+    const oldId = assertValidId(check.supersedesCheckId, `check("${check.id}").supersedesCheckId`);
+    if (oldId === check.id) {
+      throw new Error(`check("${check.id}").supersedesCheckId cannot reference itself`);
+    }
+  }
+  if (check.supersedesMeta !== undefined) {
+    if (!isPlainObject(check.supersedesMeta)) {
+      throw new Error(`check("${check.id}").supersedesMeta must be an object`);
+    }
+    assertValidId(check.supersedesMeta.claimId, `check("${check.id}").supersedesMeta.claimId`);
+    if (check.supersedesMeta.claimIds !== undefined) {
+      const claimIds = assertStringArray(check.supersedesMeta.claimIds, `check("${check.id}").supersedesMeta.claimIds`);
+      if (claimIds.length === 0) {
+        throw new Error(`check("${check.id}").supersedesMeta.claimIds must be non-empty when provided`);
+      }
+      for (let i = 0; i < claimIds.length; i += 1) {
+        assertValidId(claimIds[i], `check("${check.id}").supersedesMeta.claimIds[${i}]`);
+      }
+    }
+    if (check.supersedesMeta.claimRoles !== undefined) {
+      if (!isPlainObject(check.supersedesMeta.claimRoles)) {
+        throw new Error(`check("${check.id}").supersedesMeta.claimRoles must be an object`);
+      }
+      for (const [claimIdKey, claimRoleVal] of Object.entries(check.supersedesMeta.claimRoles)) {
+        assertValidId(claimIdKey, `check("${check.id}").supersedesMeta.claimRoles key`);
+        if (typeof claimRoleVal !== "string" || !VALID_CHECK_ROLES.has(claimRoleVal)) {
+          throw new Error(
+            `Invalid check("${check.id}").supersedesMeta.claimRoles["${claimIdKey}"]: "${String(claimRoleVal)}"`,
+          );
+        }
+      }
+    }
+    if (typeof check.supersedesMeta.role !== "string" || !VALID_CHECK_ROLES.has(check.supersedesMeta.role)) {
+      throw new Error(
+        `Invalid check("${check.id}").supersedesMeta.role: "${String(check.supersedesMeta.role)}"`,
+      );
+    }
+    if (check.supersedesMeta.kind !== undefined) {
+      assertNonEmptyString(check.supersedesMeta.kind, `check("${check.id}").supersedesMeta.kind`);
+    }
+  }
+  if (check.sourceRemovedFiles !== undefined) {
+    const removed = assertStringArray(check.sourceRemovedFiles, `check("${check.id}").sourceRemovedFiles`);
+    for (const file of removed) {
+      assertSafeRelativePath(file, `check("${check.id}").sourceRemovedFiles entry`);
+    }
   }
   if (check.scriptPath !== undefined) {
     assertSafeRelativePath(check.scriptPath, `check("${check.id}").scriptPath`);
@@ -1624,6 +1811,20 @@ export function validateCheck(check: Check): void {
   }
   if (check.lastRun !== undefined) {
     validateCheckRunRecord(check.lastRun, `check("${check.id}").lastRun`);
+  }
+  const isKnownLegacyExitZeroFailed =
+    options?.projectDir !== undefined &&
+    legacyExitZeroFailedChecks.has(resolveLegacyCheckKeySync(options.projectDir, check.id));
+  if (
+    check.kind === "data" &&
+    check.lastRun?.exitCode === 0 &&
+    (check.verdict === "failed" || check.result?.verdict === "failed") &&
+    options?.allowLegacyExitZeroFailed !== true &&
+    !isKnownLegacyExitZeroFailed
+  ) {
+    throw new Error(
+      `check("${check.id}"): exitCode 0 cannot record verdict "failed" (use non-zero exitCode for failures or "inconclusive"/"contradicts" for valid completed runs)`,
+    );
   }
   validateAuthorStamp(check.authoredBy, `check("${check.id}").authoredBy`);
   assertNonEmptyString(check.createdAt, `check("${check.id}").createdAt`);
@@ -1693,6 +1894,12 @@ function validateProjectQuestions(questions: unknown, label: string): void {
     }
     if (item.answerBasis !== undefined && typeof item.answerBasis !== "string") {
       throw new Error(`${label}[${i}].answerBasis must be a string`);
+    }
+    if (
+      item.answerStaleReason !== undefined &&
+      (typeof item.answerStaleReason !== "string" || !VALID_ANSWER_STALE_REASONS.has(item.answerStaleReason))
+    ) {
+      throw new Error(`Invalid ${label}[${i}].answerStaleReason: "${String(item.answerStaleReason)}"`);
     }
     if (item.previousQuestion !== undefined && typeof item.previousQuestion !== "string") {
       throw new Error(`${label}[${i}].previousQuestion must be a string`);
@@ -1822,6 +2029,7 @@ export function editProjectQuestionInProject(
     previousQuestion: _clearedPrev,
     answerSummary: oldAnswer,
     answerBasis: oldBasis,
+    answerStaleReason: oldStaleReason,
     ...targetBase
   } = target;
   const editedQuestion: ProjectQuestion = {
@@ -1829,6 +2037,7 @@ export function editProjectQuestionInProject(
     text: trimmed,
     ...(!changed && oldAnswer !== undefined ? { answerSummary: oldAnswer } : {}),
     ...(!changed && oldBasis !== undefined ? { answerBasis: oldBasis } : {}),
+    ...(!changed && oldStaleReason !== undefined ? { answerStaleReason: oldStaleReason } : {}),
     updatedAt: now,
   };
   const nextQuestions = existing.map((q, i) => (i === idx ? editedQuestion : q));
@@ -1991,6 +2200,12 @@ export function validateClaim(claim: Claim): void {
   }
   if (claim.reviewState !== undefined && claim.reviewState !== "unreviewed") {
     throw new Error(`Invalid claim("${claim.id}").reviewState: "${String(claim.reviewState)}"`);
+  }
+  if (claim.textEditedAfterEvidenceAt !== undefined) {
+    assertNonEmptyString(claim.textEditedAfterEvidenceAt, `claim("${claim.id}").textEditedAfterEvidenceAt`);
+  }
+  if (claim.wordingConfirmedBasis !== undefined) {
+    assertNonEmptyString(claim.wordingConfirmedBasis, `claim("${claim.id}").wordingConfirmedBasis`);
   }
   validateAuthorStamp(claim.authoredBy, `claim("${claim.id}").authoredBy`);
   assertNonEmptyString(claim.createdAt, `claim("${claim.id}").createdAt`);
@@ -2309,7 +2524,49 @@ function validateDirectionBrief(brief: unknown, label: string): void {
   }
 }
 
-export function validateProject(project: DraftProject): void {
+export function validateSourceSamplingRecord(record: unknown, label: string): SourceSamplingRecord {
+  if (!isPlainObject(record)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const sourceFile = assertSafeRelativePath(record.sourceFile, `${label}.sourceFile`);
+  const sourceHash = assertNonEmptyString(record.sourceHash, `${label}.sourceHash`).trim();
+  const sampledPopulation = assertNonEmptyString(record.sampledPopulation, `${label}.sampledPopulation`).trim();
+  const sampleIdSystem = assertNonEmptyString(record.sampleIdSystem, `${label}.sampleIdSystem`).trim();
+  const sampleIdColumn =
+    record.sampleIdColumn !== undefined
+      ? assertNonEmptyString(record.sampleIdColumn, `${label}.sampleIdColumn`).trim()
+      : undefined;
+  const cohortId = assertNonEmptyString(record.cohortId, `${label}.cohortId`).trim();
+  if (record.confirmedBy !== "scientist") {
+    throw new Error(`${label}.confirmedBy must be "scientist" (got "${String(record.confirmedBy)}")`);
+  }
+  const confirmedAt = assertNonEmptyString(record.confirmedAt, `${label}.confirmedAt`).trim();
+  return {
+    sourceFile,
+    sourceHash,
+    sampledPopulation,
+    sampleIdSystem,
+    ...(sampleIdColumn !== undefined ? { sampleIdColumn } : {}),
+    cohortId,
+    confirmedBy: "scientist",
+    confirmedAt,
+  };
+}
+
+function validateSourceSamplingRecords(records: unknown, label: string): void {
+  if (!isPlainObject(records)) {
+    throw new Error(`${label} must be an object`);
+  }
+  for (const [key, rec] of Object.entries(records)) {
+    assertSafeRelativePath(key, `${label} key`);
+    const validated = validateSourceSamplingRecord(rec, `${label}["${key}"]`);
+    if (validated.sourceFile !== key) {
+      throw new Error(`${label}["${key}"].sourceFile ("${validated.sourceFile}") must match map key "${key}"`);
+    }
+  }
+}
+
+export function validateProject(project: DraftProject, options?: ValidateCheckOptions): void {
   if (!isPlainObject(project)) {
     throw new Error("project must be an object");
   }
@@ -2363,6 +2620,20 @@ export function validateProject(project: DraftProject): void {
   if (project.fetchedSources !== undefined) {
     validateFetchedSources(project.fetchedSources, "project.fetchedSources");
   }
+  if (project.sourceSamplingRecords !== undefined) {
+    validateSourceSamplingRecords(project.sourceSamplingRecords, "project.sourceSamplingRecords");
+  }
+  if (project.ancestryChecks !== undefined) {
+    if (!isPlainObject(project.ancestryChecks)) {
+      throw new Error("project.ancestryChecks must be an object");
+    }
+    for (const [key, check] of Object.entries(project.ancestryChecks)) {
+      validateCheck(check, options);
+      if (key !== check.id) {
+        throw new Error(`Ancestry check map key "${key}" does not match check.id "${check.id}"`);
+      }
+    }
+  }
   assertNonEmptyString(project.createdAt, "project.createdAt");
   assertNonEmptyString(project.updatedAt, "project.updatedAt");
 
@@ -2400,8 +2671,15 @@ export function validateProject(project: DraftProject): void {
     throw new Error("project.checks must be an object");
   }
   const seenCheckIds = new Set<string>();
+  const effectiveCheckOptions: ValidateCheckOptions | undefined =
+    options?.projectDir !== undefined
+      ? options
+      : (() => {
+          const inferredRoot = projectRootByChecksMap.get(project.checks);
+          return inferredRoot !== undefined ? { ...options, projectDir: inferredRoot } : options;
+        })();
   for (const [key, check] of Object.entries(project.checks)) {
-    validateCheck(check);
+    validateCheck(check, effectiveCheckOptions);
     if (key !== check.id) {
       throw new Error(`Check map key "${key}" does not match check.id "${check.id}"`);
     }
@@ -2434,17 +2712,21 @@ export function validateProject(project: DraftProject): void {
   }
 }
 
-async function writeTextAtomic(filePath: string, content: string): Promise<void> {
+async function writeBufferAtomic(filePath: string, content: Buffer): Promise<void> {
   const dir = path.dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    await writeFile(tmpPath, content, "utf8");
+    await writeFile(tmpPath, content);
     await rename(tmpPath, filePath);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;
   }
+}
+
+async function writeTextAtomic(filePath: string, content: string): Promise<void> {
+  await writeBufferAtomic(filePath, Buffer.from(content, "utf8"));
 }
 
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
@@ -2464,8 +2746,48 @@ async function writeTextAtomicIfChanged(filePath: string, content: string): Prom
   return true;
 }
 
+interface CorruptFingerprintSideFileEntry {
+  originalTruncated: boolean;
+  originalMissing: boolean;
+  mtimeNs?: bigint;
+  size?: bigint;
+}
+
 const corruptCheckPlaceholders = new WeakSet<Check>();
-const corruptFingerprintSideFiles = new WeakMap<Check, boolean>();
+const corruptFingerprintSideFiles = new Map<string, CorruptFingerprintSideFileEntry>();
+const corruptFingerprintSideFileCheckRefs = new WeakSet<Check>();
+const missingFingerprintSideFiles = new Set<string>();
+const emptyFingerprintSideFiles = new Set<string>();
+const legacyExitZeroFailedChecks = new Set<string>();
+const projectRootByChecksMap = new WeakMap<Record<string, Check>, string>();
+
+function resolveLegacyCheckKeySync(projectDir: string, checkId: string): string {
+  try {
+    return `${realpathSync(projectDir)}::${checkId}`;
+  } catch {
+    return `${path.resolve(projectDir)}::${checkId}`;
+  }
+}
+
+async function fingerprintSideFileKey(projectDir: string, checkId: string): Promise<string> {
+  try {
+    return `${await realpath(projectDir)}::${checkId}`;
+  } catch {
+    return `${path.resolve(projectDir)}::${checkId}`;
+  }
+}
+
+function checkHasTabularDeclaredInput(check: Check): boolean {
+  if (check.kind !== "data") return false;
+  const recordedKinds = check.lastRun?.inputFileKinds;
+  return check.declaredInputs.some((input) => {
+    const kind: InputFileKind =
+      recordedKinds !== undefined && Object.hasOwn(recordedKinds, input)
+        ? recordedKinds[input]!
+        : classifyInputFileKindByExtension(input);
+    return kind === "tabular";
+  });
+}
 
 /** Returns true when `check` is an in-memory placeholder synthesized for a corrupt on-disk `check.json`. */
 export function isCorruptCheckPlaceholder(check: Check | undefined): boolean {
@@ -2473,8 +2795,44 @@ export function isCorruptCheckPlaceholder(check: Check | undefined): boolean {
 }
 
 /** Returns true when `check` loaded cleanly from `check.json` but its `row-fingerprints.json` sidecar was corrupt. */
-export function isCorruptFingerprintSideFile(check: Check | undefined): boolean {
-  return check !== undefined && corruptFingerprintSideFiles.has(check);
+export function isCorruptFingerprintSideFile(check: Check | undefined, projectDir?: string): boolean {
+  if (check === undefined) return false;
+  if (corruptFingerprintSideFileCheckRefs.has(check)) return true;
+  if (projectDir !== undefined) {
+    try {
+      const key = `${realpathSync(projectDir)}::${check.id}`;
+      return corruptFingerprintSideFiles.has(key);
+    } catch {
+      return corruptFingerprintSideFiles.has(`${path.resolve(projectDir)}::${check.id}`);
+    }
+  }
+  return false;
+}
+
+const FATAL_TABULAR_IO_OR_ZLIB_CODES: ReadonlySet<string> = new Set([
+  "Z_DATA_ERROR",
+  "Z_BUF_ERROR",
+  "Z_MEM_ERROR",
+  "Z_STREAM_ERROR",
+  "ERR_BUFFER_TOO_LARGE",
+  "ENOENT",
+  "EACCES",
+  "EPERM",
+  "EISDIR",
+  "EIO",
+]);
+
+function isFatalTabularIoOrDecompressionError(err: unknown): boolean {
+  if (err instanceof GzipDecompressionLimitError) {
+    return true;
+  }
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && FATAL_TABULAR_IO_OR_ZLIB_CODES.has(code)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -2489,9 +2847,10 @@ export function isCorruptFingerprintSideFile(check: Check | undefined): boolean 
  *   `rowFingerprintsTruncated: true` while still collecting tabular `rowFingerprintCounts` for overlap detection.
  */
 export async function extractMultiFileTabularDataUnit(
-  files: ReadonlyArray<{ relPath: string; absPath: string; isTabular: boolean }>,
+  files: ReadonlyArray<{ relPath: string; absPath: string; isTabular: boolean; fileKind?: InputFileKind }>,
   options: {
     unitColumn?: string;
+    sampleIdColumnByInput?: Readonly<Record<string, string>>;
     unitKind?: DataUnitKind;
     studyId?: string;
     cohortIds: readonly string[];
@@ -2501,9 +2860,15 @@ export async function extractMultiFileTabularDataUnit(
   const tabularFiles = files.filter((f) => f.isTabular);
   if (files.length === 1 && tabularFiles.length === 1) {
     const single = tabularFiles[0]!;
+    const preferredSampleCol =
+      options.sampleIdColumnByInput !== undefined && Object.hasOwn(options.sampleIdColumnByInput, single.relPath)
+        ? options.sampleIdColumnByInput[single.relPath]
+        : undefined;
     try {
       return await extractCsvDataUnit(single.absPath, {
         ...(options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+        ...(preferredSampleCol !== undefined ? { sampleIdColumn: preferredSampleCol } : {}),
+        sourceFile: single.relPath,
         ...(options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
         ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
         cohortIds: [...options.cohortIds],
@@ -2511,7 +2876,7 @@ export async function extractMultiFileTabularDataUnit(
       });
     } catch (err) {
       if (
-        options.unitColumn !== undefined &&
+        (options.unitColumn !== undefined || preferredSampleCol !== undefined) &&
         err instanceof Error &&
         (err.message.includes("blank identifier") || err.message.includes("not found"))
       ) {
@@ -2525,15 +2890,35 @@ export async function extractMultiFileTabularDataUnit(
     }
   }
 
-  const hasNonTabularInputs = tabularFiles.length < files.length;
+  const hasNonTabularBinaryData = files.some(
+    (f) =>
+      !f.isTabular &&
+      (f.fileKind === "binary-data" ||
+        (f.fileKind === undefined && classifyInputFileKindByExtension(f.relPath) === "binary-data")),
+  );
   const inputHashes: string[] = [];
   const unitIdSet = new Set<string>();
   const unitIds: string[] = [];
+  const unitColumnByInput: Record<string, string> = {};
   const rowFingerprintCounts: Record<string, number> = {};
   let distinctFingerprintCount = 0;
-  let rowFingerprintsTruncated = hasNonTabularInputs && tabularFiles.length > 0;
+  let rowFingerprintsTruncated = false;
+  let hasMissingUnitIds = false;
+  const allTabularConfirmedByInput =
+    tabularFiles.length > 0 &&
+    tabularFiles.every(
+      (f) =>
+        options.sampleIdColumnByInput !== undefined &&
+        Object.hasOwn(options.sampleIdColumnByInput, f.relPath) &&
+        options.sampleIdColumnByInput[f.relPath]!.trim().length > 0,
+    );
+  // Ignore non-data non-tabular files (e.g. protocol PDF, notes) when extracting tabular IDs;
+  // only opaque binary-data inputs prevent claiming full unit-ID coverage across measured files.
   let allTablesHaveCompleteUnitIds =
-    options.unitColumn !== undefined && tabularFiles.length > 0 && !hasNonTabularInputs;
+    tabularFiles.length > 0 &&
+    ((allTabularConfirmedByInput && !hasNonTabularBinaryData) ||
+      (options.unitColumn !== undefined && !hasNonTabularBinaryData));
+  let anyTableEmptyUnitIds = false;
 
   for (const file of files) {
     if (!file.isTabular) {
@@ -2543,28 +2928,39 @@ export async function extractMultiFileTabularDataUnit(
 
     if (
       rowFingerprintsTruncated &&
-      distinctFingerprintCount >= MAX_ROW_FINGERPRINT_KEYS &&
+      distinctFingerprintCount >= ROW_FINGERPRINT_CAP &&
       !allTablesHaveCompleteUnitIds
     ) {
       inputHashes.push(await sha256File(file.absPath));
       continue;
     }
 
+    const preferredSampleCol =
+      options.sampleIdColumnByInput !== undefined && Object.hasOwn(options.sampleIdColumnByInput, file.relPath)
+        ? options.sampleIdColumnByInput[file.relPath]
+        : undefined;
     let extracted: DataUnit | undefined;
     try {
       extracted = await extractCsvDataUnit(file.absPath, {
         ...(allTablesHaveCompleteUnitIds && options.unitColumn !== undefined
           ? { unitColumn: options.unitColumn }
           : {}),
+        ...(allTablesHaveCompleteUnitIds && preferredSampleCol !== undefined
+          ? { sampleIdColumn: preferredSampleCol }
+          : {}),
+        sourceFile: file.relPath,
         ...(allTablesHaveCompleteUnitIds && options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
         ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
         cohortIds: [...options.cohortIds],
         derivedFromHashes: [...options.derivedFromHashes],
       });
     } catch (err) {
+      if (isFatalTabularIoOrDecompressionError(err)) {
+        throw err;
+      }
       if (
         allTablesHaveCompleteUnitIds &&
-        options.unitColumn !== undefined &&
+        (options.unitColumn !== undefined || preferredSampleCol !== undefined) &&
         err instanceof Error &&
         (err.message.includes("blank identifier") || err.message.includes("not found"))
       ) {
@@ -2575,12 +2971,15 @@ export async function extractMultiFileTabularDataUnit(
             cohortIds: [...options.cohortIds],
             derivedFromHashes: [...options.derivedFromHashes],
           });
-        } catch {
-          // Malformed CSV/TSV (e.g., blank index header or ragged row): preserve hash and mark truncated.
+        } catch (retryErr) {
+          if (isFatalTabularIoOrDecompressionError(retryErr)) {
+            throw retryErr;
+          }
+          // Malformed CSV/TSV syntax (e.g., unclosed quote or ragged row): preserve hash and mark truncated.
           extracted = undefined;
         }
       } else {
-        // Malformed secondary tabular file: preserve hash, mark fingerprints incomplete, drop partial unitIds.
+        // Malformed secondary tabular file syntax: preserve hash, mark fingerprints incomplete, drop partial unitIds.
         allTablesHaveCompleteUnitIds = false;
         extracted = undefined;
       }
@@ -2594,13 +2993,22 @@ export async function extractMultiFileTabularDataUnit(
 
     inputHashes.push(...extracted.inputHashes);
     if (allTablesHaveCompleteUnitIds) {
-      if (extracted.unitIds.length === 0) {
+      if (extracted.unitColumn === undefined) {
         allTablesHaveCompleteUnitIds = false;
       } else {
-        for (const unitId of extracted.unitIds) {
-          if (!unitIdSet.has(unitId)) {
-            unitIdSet.add(unitId);
-            unitIds.push(unitId);
+        unitColumnByInput[file.relPath] = extracted.unitColumn;
+        if (extracted.hasMissingUnitIds === true) {
+          hasMissingUnitIds = true;
+        }
+        if (extracted.unitIds.length === 0) {
+          anyTableEmptyUnitIds = true;
+          hasMissingUnitIds = true;
+        } else {
+          for (const unitId of extracted.unitIds) {
+            if (!unitIdSet.has(unitId)) {
+              unitIdSet.add(unitId);
+              unitIds.push(unitId);
+            }
           }
         }
       }
@@ -2611,7 +3019,7 @@ export async function extractMultiFileTabularDataUnit(
     for (const [hash, count] of Object.entries(extracted.rowFingerprintCounts)) {
       if (Object.hasOwn(rowFingerprintCounts, hash)) {
         rowFingerprintCounts[hash] = rowFingerprintCounts[hash]! + count;
-      } else if (distinctFingerprintCount < MAX_ROW_FINGERPRINT_KEYS) {
+      } else if (distinctFingerprintCount < ROW_FINGERPRINT_CAP) {
         rowFingerprintCounts[hash] = count;
         distinctFingerprintCount += 1;
       } else {
@@ -2621,10 +3029,17 @@ export async function extractMultiFileTabularDataUnit(
     }
   }
 
-  const preserveUnitIds = allTablesHaveCompleteUnitIds && unitIds.length > 0;
+  const preserveUnitColumns = allTablesHaveCompleteUnitIds && Object.keys(unitColumnByInput).length > 0;
+  // Retain all non-empty unitIds even when another row/table had blank IDs so known ID overlaps
+  // still classify as "overlapping", while `hasMissingUnitIds: true` prevents claiming "disjoint".
+  const preserveUnitIds = preserveUnitColumns && unitIds.length > 0;
+  const effectiveMissingUnitIds = hasMissingUnitIds || anyTableEmptyUnitIds;
+  const uniqueUnitCols = preserveUnitColumns ? Array.from(new Set(Object.values(unitColumnByInput))) : [];
+  const sharedUnitColumn = uniqueUnitCols.length === 1 ? uniqueUnitCols[0] : options.unitColumn;
   return {
     ...(preserveUnitIds && options.unitKind !== undefined ? { unitKind: options.unitKind } : {}),
-    ...(preserveUnitIds && options.unitColumn !== undefined ? { unitColumn: options.unitColumn } : {}),
+    ...(preserveUnitColumns && sharedUnitColumn !== undefined ? { unitColumn: sharedUnitColumn } : {}),
+    ...(preserveUnitColumns ? { unitColumnByInput } : {}),
     ...(options.studyId !== undefined ? { studyId: options.studyId } : {}),
     unitIds: preserveUnitIds ? unitIds : [],
     inputHashes: Array.from(new Set(inputHashes)).sort(),
@@ -2632,14 +3047,23 @@ export async function extractMultiFileTabularDataUnit(
     cohortIds: Array.from(new Set(options.cohortIds.map((c) => c.trim()).filter(Boolean))),
     rowFingerprintCounts,
     ...(rowFingerprintsTruncated ? { rowFingerprintsTruncated: true } : {}),
+    ...(preserveUnitColumns && effectiveMissingUnitIds ? { hasMissingUnitIds: true } : {}),
   };
 }
 
-async function persistCheckJsonAndFingerprints(projectDir: string, check: Check): Promise<void> {
+interface PlannedProjectFileOp {
+  filePath: string;
+  action: "write" | "remove";
+  nextContent?: string;
+  isRowFingerprints?: boolean;
+  onSuccess?: () => void;
+}
+
+async function planCheckDiskOps(projectDir: string, check: Check): Promise<PlannedProjectFileOp[]> {
   // Never overwrite an unreadable on-disk check.json or delete its row-fingerprints.json with an
   // in-memory corrupt placeholder during unrelated saves.
   if (corruptCheckPlaceholders.has(check)) {
-    return;
+    return [];
   }
   const fp = check.dataUnit.rowFingerprintCounts;
   const hasFingerprints = Object.keys(fp).length > 0;
@@ -2654,36 +3078,166 @@ async function persistCheckJsonAndFingerprints(projectDir: string, check: Check)
     `check(${check.id})`,
   );
 
-  const hasCorruptSideFile = corruptFingerprintSideFiles.has(check);
-  const originalTruncated = corruptFingerprintSideFiles.get(check) === true;
+  const sideFileKey = await fingerprintSideFileKey(projectDir, check.id);
+  const corruptState = corruptFingerprintSideFiles.get(sideFileKey);
+  const hasCorruptSideFile = corruptState !== undefined;
+  const hasTransientMissingFlag = missingFingerprintSideFiles.has(sideFileKey);
+  let hasEmptySideFile = emptyFingerprintSideFiles.has(sideFileKey);
+  if (!hasFingerprints && !hasCorruptSideFile && !hasEmptySideFile) {
+    try {
+      const existingFp = await readRowFingerprintsCached(fpPath);
+      if (existingFp !== undefined && Object.keys(existingFp).length === 0) {
+        hasEmptySideFile = true;
+        emptyFingerprintSideFiles.add(sideFileKey);
+      }
+    } catch {
+      // Corrupt or unreadable existing sidecar is preserved separately.
+    }
+  }
 
+  const ops: PlannedProjectFileOp[] = [];
   if (hasFingerprints) {
-    corruptFingerprintSideFiles.delete(check);
-    await writeTextAtomicIfChanged(fpPath, `${JSON.stringify(fp)}\n`);
-  } else if (!hasCorruptSideFile) {
-    rowFingerprintsCache.delete(path.resolve(fpPath));
-    await rm(fpPath, { force: true });
+    ops.push({
+      filePath: fpPath,
+      action: "write",
+      nextContent: `${JSON.stringify(fp)}\n`,
+      isRowFingerprints: true,
+      onSuccess: () => {
+        corruptFingerprintSideFiles.delete(sideFileKey);
+        corruptFingerprintSideFileCheckRefs.delete(check);
+        missingFingerprintSideFiles.delete(sideFileKey);
+        emptyFingerprintSideFiles.delete(sideFileKey);
+      },
+    });
+  } else if (!hasCorruptSideFile && !hasEmptySideFile) {
+    ops.push({
+      filePath: fpPath,
+      action: "remove",
+      isRowFingerprints: true,
+    });
   }
 
   let checkForDisk: Check = check;
   if (hasFingerprints) {
+    const { rowFingerprintsMissing: _clearedMissing, ...restDataUnit } = check.dataUnit;
     checkForDisk = {
       ...check,
       dataUnit: {
-        ...check.dataUnit,
+        ...restDataUnit,
         rowFingerprintCounts: {},
       },
     };
-  } else if (hasCorruptSideFile && !originalTruncated && check.dataUnit.rowFingerprintsTruncated === true) {
-    // Do not persist the temporary in-memory rowFingerprintsTruncated flag onto an otherwise
-    // healthy check.json during unrelated saves while row-fingerprints.json is corrupt.
-    const { rowFingerprintsTruncated: _tempTruncated, ...restDataUnit } = check.dataUnit;
-    checkForDisk = {
-      ...check,
-      dataUnit: restDataUnit,
-    };
+  } else if (hasCorruptSideFile) {
+    const nextDataUnit: DataUnit = { ...check.dataUnit };
+    if (!corruptState.originalTruncated && nextDataUnit.rowFingerprintsTruncated === true) {
+      delete nextDataUnit.rowFingerprintsTruncated;
+    }
+    if (!corruptState.originalMissing && nextDataUnit.rowFingerprintsMissing === true) {
+      delete nextDataUnit.rowFingerprintsMissing;
+    }
+    checkForDisk = { ...check, dataUnit: nextDataUnit };
+  } else if (hasTransientMissingFlag && check.dataUnit.rowFingerprintsMissing === true) {
+    const { rowFingerprintsMissing: _tempMissing, ...restDataUnit } = check.dataUnit;
+    checkForDisk = { ...check, dataUnit: restDataUnit };
   }
-  await writeTextAtomicIfChanged(checkJsonPath, `${JSON.stringify(checkForDisk, null, 2)}\n`);
+
+  const isStillLegacyExitZeroFailed =
+    check.kind === "data" &&
+    check.lastRun?.exitCode === 0 &&
+    (check.verdict === "failed" || check.result?.verdict === "failed");
+  ops.push({
+    filePath: checkJsonPath,
+    action: "write",
+    nextContent: `${JSON.stringify(checkForDisk, null, 2)}\n`,
+    ...(!isStillLegacyExitZeroFailed
+      ? {
+          onSuccess: () => {
+            legacyExitZeroFailedChecks.delete(sideFileKey);
+          },
+        }
+      : {}),
+  });
+  return ops;
+}
+
+async function executeAtomicFileOpBatch(ops: readonly PlannedProjectFileOp[]): Promise<void> {
+  interface BackedUpOp {
+    op: PlannedProjectFileOp;
+    previousContent: Buffer | undefined;
+    nextBuffer: Buffer | undefined;
+  }
+
+  // Back up every file we are about to overwrite or remove BEFORE mutating anything on disk.
+  const pending: BackedUpOp[] = [];
+  for (const op of ops) {
+    let previousContent: Buffer | undefined;
+    try {
+      previousContent = await readFile(op.filePath);
+    } catch (err) {
+      if (!isErrnoWithCode(err, "ENOENT")) throw err;
+    }
+    if (op.action === "write") {
+      const nextBuffer = Buffer.from(op.nextContent!, "utf8");
+      if (previousContent !== undefined && previousContent.equals(nextBuffer)) {
+        continue;
+      }
+      pending.push({ op, previousContent, nextBuffer });
+    } else {
+      if (previousContent === undefined) {
+        continue;
+      }
+      pending.push({ op, previousContent, nextBuffer: undefined });
+    }
+  }
+
+  const applied: BackedUpOp[] = [];
+  try {
+    for (const item of pending) {
+      if (item.op.action === "write") {
+        await writeBufferAtomic(item.op.filePath, item.nextBuffer!);
+      } else {
+        await rm(item.op.filePath, { force: true });
+      }
+      if (item.op.isRowFingerprints) {
+        rowFingerprintsCache.delete(path.resolve(item.op.filePath));
+      }
+      applied.push(item);
+    }
+    for (const op of ops) {
+      op.onSuccess?.();
+    }
+  } catch (err) {
+    const rollbackErrors: string[] = [];
+    for (let i = applied.length - 1; i >= 0; i -= 1) {
+      const item = applied[i]!;
+      try {
+        if (item.previousContent !== undefined) {
+          await writeBufferAtomic(item.op.filePath, item.previousContent);
+        } else {
+          await rm(item.op.filePath, { force: true });
+        }
+        if (item.op.isRowFingerprints) {
+          rowFingerprintsCache.delete(path.resolve(item.op.filePath));
+        }
+      } catch (rbErr) {
+        const detail = rbErr instanceof Error ? rbErr.message : String(rbErr);
+        rollbackErrors.push(`${item.op.filePath}: ${detail}`);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      const primaryMsg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Project write failed (${primaryMsg}); rollback failed for ${rollbackErrors.length} file(s): ${rollbackErrors.join("; ")}`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+}
+
+async function persistCheckJsonAndFingerprints(projectDir: string, check: Check): Promise<void> {
+  const ops = await planCheckDiskOps(projectDir, check);
+  await executeAtomicFileOpBatch(ops);
 }
 
 /**
@@ -2723,11 +3277,13 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
   await mkdir(path.join(projectDir, SOURCES_DIR), { recursive: true });
   await mkdir(path.join(projectDir, CHECKS_DIR), { recursive: true });
 
-  // Crash-safe order: write changed check files (and sidecar fingerprints) FIRST,
-  // then claims.json, then project.json LAST so a crash mid-save never leaves
-  // project.json referencing unwritten checks.
+  // Whole-set write order with best-effort in-memory rollback: plan changed check files (and sidecar
+  // fingerprints) FIRST, then claims.json, then project.json LAST, buffering previous file contents in
+  // memory so an I/O error mid-save attempts to restore prior files (not power-loss crash-safe).
+  const ops: PlannedProjectFileOp[] = [];
   for (const check of Object.values(project.checks)) {
-    await persistCheckJsonAndFingerprints(projectDir, check);
+    const checkOps = await planCheckDiskOps(projectDir, check);
+    ops.push(...checkOps);
   }
 
   const meta: StoredProjectMetadata = {
@@ -2749,6 +3305,12 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
     ...(project.directionBrief !== undefined ? { directionBrief: project.directionBrief } : {}),
     ...(project.answerSummary !== undefined ? { answerSummary: project.answerSummary } : {}),
     ...(project.fetchedSources !== undefined ? { fetchedSources: project.fetchedSources } : {}),
+    ...(project.sourceSamplingRecords !== undefined && Object.keys(project.sourceSamplingRecords).length > 0
+      ? { sourceSamplingRecords: project.sourceSamplingRecords }
+      : {}),
+    ...(project.ancestryChecks !== undefined && Object.keys(project.ancestryChecks).length > 0
+      ? { ancestryChecks: project.ancestryChecks }
+      : {}),
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   };
@@ -2760,32 +3322,18 @@ async function writeProjectFiles(projectDir: string, project: DraftProject): Pro
 
   const claimsPath = await resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE);
   const projectPath = await resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE);
-  let previousClaimsRaw: string | undefined;
-  try {
-    previousClaimsRaw = await readFile(claimsPath, "utf8");
-  } catch (err) {
-    if (!isErrnoWithCode(err, "ENOENT")) throw err;
-  }
-  const nextClaimsRaw = `${JSON.stringify(claimsDoc, null, 2)}\n`;
-  let wroteClaims = false;
-  if (previousClaimsRaw !== nextClaimsRaw) {
-    await writeTextAtomic(claimsPath, nextClaimsRaw);
-    wroteClaims = true;
-  }
-  try {
-    await writeJsonAtomic(projectPath, meta);
-  } catch (err) {
-    // Restore previous claims.json if project.json failed so callers rolling back newly created
-    // check directories can never leave claims.json referencing deleted checks.
-    if (wroteClaims) {
-      if (previousClaimsRaw !== undefined) {
-        await writeTextAtomic(claimsPath, previousClaimsRaw).catch(() => {});
-      } else {
-        await rm(claimsPath, { force: true }).catch(() => {});
-      }
-    }
-    throw err;
-  }
+  ops.push({
+    filePath: claimsPath,
+    action: "write",
+    nextContent: `${JSON.stringify(claimsDoc, null, 2)}\n`,
+  });
+  ops.push({
+    filePath: projectPath,
+    action: "write",
+    nextContent: `${JSON.stringify(meta, null, 2)}\n`,
+  });
+
+  await executeAtomicFileOpBatch(ops);
 }
 
 export async function createProjectFolder(projectDir: string, init: CreateProjectInit): Promise<DraftProject> {
@@ -2820,6 +3368,12 @@ export async function createProjectFolder(projectDir: string, init: CreateProjec
     ...(init.directionBrief !== undefined ? { directionBrief: structuredClone(init.directionBrief) } : {}),
     ...(init.answerSummary !== undefined ? { answerSummary: init.answerSummary } : {}),
     ...(init.fetchedSources !== undefined ? { fetchedSources: init.fetchedSources } : {}),
+    ...(init.sourceSamplingRecords !== undefined && Object.keys(init.sourceSamplingRecords).length > 0
+      ? { sourceSamplingRecords: structuredClone(init.sourceSamplingRecords) }
+      : {}),
+    ...(init.ancestryChecks !== undefined && Object.keys(init.ancestryChecks).length > 0
+      ? { ancestryChecks: structuredClone(init.ancestryChecks) }
+      : {}),
     createdAt: now,
     updatedAt: init.updatedAt ?? now,
   };
@@ -2845,6 +3399,7 @@ export function updateProjectMeta(
     directionBrief: currentDirectionBrief,
     answerSummary: currentAnswer,
     fetchedSources: currentFetched,
+    sourceSamplingRecords: currentSamplingRecords,
     ...base
   } = project;
 
@@ -2973,6 +3528,19 @@ export function updateProjectMeta(
     fetchedSources = structuredClone(patch.fetchedSources);
   }
 
+  let sourceSamplingRecords = currentSamplingRecords;
+  if (patch.sourceSamplingRecords !== undefined) {
+    if (patch.sourceSamplingRecords === null) {
+      sourceSamplingRecords = undefined;
+    } else {
+      validateSourceSamplingRecords(patch.sourceSamplingRecords, "project.sourceSamplingRecords");
+      sourceSamplingRecords =
+        Object.keys(patch.sourceSamplingRecords).length > 0
+          ? structuredClone(patch.sourceSamplingRecords)
+          : undefined;
+    }
+  }
+
   let questions = currentQuestions;
   if (patch.questions !== undefined) {
     if (patch.questions === null) {
@@ -2983,13 +3551,22 @@ export function updateProjectMeta(
     }
   } else if (questions !== undefined && questions.length > 0) {
     const q1 = questions[0]!;
-    const { answerSummary: _oldAns, previousQuestion: _oldPrev, answerBasis: oldBasis, ...q1Base } = q1;
+    const {
+      answerSummary: _oldAns,
+      previousQuestion: _oldPrev,
+      answerBasis: oldBasis,
+      answerStaleReason: oldStaleReason,
+      ...q1Base
+    } = q1;
     const answerChanged = patch.answerSummary !== undefined;
     const updatedQ1: ProjectQuestion = {
       ...q1Base,
       text: question.length > 0 ? question : q1.text,
       ...(answerSummary !== undefined ? { answerSummary } : {}),
       ...(!answerChanged && !questionChanged && oldBasis !== undefined ? { answerBasis: oldBasis } : {}),
+      ...(!answerChanged && !questionChanged && oldStaleReason !== undefined
+        ? { answerStaleReason: oldStaleReason }
+        : {}),
       ...(previousQuestion !== undefined ? { previousQuestion } : {}),
       ...(questionChanged || answerChanged || patch.previousQuestion !== undefined
         ? { updatedAt: nowIso ?? new Date().toISOString() }
@@ -3015,6 +3592,9 @@ export function updateProjectMeta(
     ...(directionBrief !== undefined ? { directionBrief } : {}),
     ...(answerSummary !== undefined ? { answerSummary } : {}),
     ...(fetchedSources !== undefined ? { fetchedSources } : {}),
+    ...(sourceSamplingRecords !== undefined && Object.keys(sourceSamplingRecords).length > 0
+      ? { sourceSamplingRecords }
+      : {}),
     updatedAt: nowIso ?? new Date().toISOString(),
   };
   if (patch.questions !== undefined && next.questions !== undefined && next.questions.length > 0) {
@@ -3025,7 +3605,7 @@ export function updateProjectMeta(
 }
 
 export async function writeProject(projectDir: string, project: DraftProject): Promise<void> {
-  validateProject(project);
+  validateProject(project, { projectDir });
 
   // Refuse to resurrect a deleted project: projectDir and project.json must already exist on disk.
   const dirStat = await lstat(projectDir).catch((err) => {
@@ -3075,92 +3655,170 @@ function makeCorruptCheckPlaceholder(checkId: string, projectCreatedAt: unknown)
 }
 
 export async function readProject(projectDir: string): Promise<DraftProject> {
-  const projectPath = await resolveSafeProjectPath(projectDir, PROJECT_FILE, PROJECT_FILE);
-  const claimsPath = await resolveSafeProjectPath(projectDir, CLAIMS_FILE, CLAIMS_FILE);
+  const rootReal = await realpath(projectDir);
+  const [projectPath, claimsPath, checksDirPath] = await Promise.all([
+    resolveSafeProjectPathWithRoot(rootReal, PROJECT_FILE, PROJECT_FILE),
+    resolveSafeProjectPathWithRoot(rootReal, CLAIMS_FILE, CLAIMS_FILE),
+    resolveSafeProjectPathWithRoot(rootReal, CHECKS_DIR, CHECKS_DIR),
+  ]);
 
-  const [metaRaw, claimsRaw] = await Promise.all([readFile(projectPath, "utf8"), readFile(claimsPath, "utf8")]);
+  const [metaRaw, claimsRaw, entries] = await Promise.all([
+    readFile(projectPath, "utf8"),
+    readFile(claimsPath, "utf8"),
+    readdir(checksDirPath).catch((err) => {
+      if (isErrnoWithCode(err, "ENOENT")) return [] as string[];
+      throw err;
+    }),
+  ]);
   const meta = JSON.parse(metaRaw) as StoredProjectMetadata;
   const claimsParsed = JSON.parse(claimsRaw) as StoredClaimsDocument;
 
-  const checks: Record<string, Check> = {};
-  const checksDirPath = await resolveSafeProjectPath(projectDir, CHECKS_DIR, CHECKS_DIR);
-  let entries: string[] = [];
-  try {
-    entries = await readdir(checksDirPath);
-  } catch (err) {
-    if (!isErrnoWithCode(err, "ENOENT")) throw err;
-  }
+  const sortedEntries = [...entries].sort();
+  const loadedChecks = await mapWithConcurrency(
+    sortedEntries,
+    READ_PROJECT_CONCURRENCY,
+    async (entry): Promise<{ id: string; check: Check } | undefined> => {
+      const entryFullPath = path.join(checksDirPath, entry);
+      const entryStat = await lstat(entryFullPath);
+      if (!entryStat.isDirectory()) return undefined;
+      assertValidId(entry, `checks directory "${entry}"`);
+      const [checkJsonPath, fpPath] = await Promise.all([
+        resolveSafeProjectPathWithRoot(
+          rootReal,
+          `${CHECKS_DIR}/${entry}/${CHECK_FILE}`,
+          `checks/${entry}/${CHECK_FILE}`,
+        ),
+        resolveSafeProjectPathWithRoot(
+          rootReal,
+          `${CHECKS_DIR}/${entry}/${ROW_FINGERPRINTS_FILE}`,
+          `checks/${entry}/${ROW_FINGERPRINTS_FILE}`,
+        ),
+      ]);
+      let checkRaw: string;
+      try {
+        checkRaw = await readFile(checkJsonPath, "utf8");
+      } catch (err) {
+        if (isErrnoWithCode(err, "ENOENT")) return undefined;
+        // Rethrow real OS/transient I/O errors (EACCES, EMFILE, EIO) instead of substituting a placeholder.
+        throw err;
+      }
+      const sideFileKey = `${rootReal}::${entry}`;
+      let check: Check;
+      try {
+        check = JSON.parse(checkRaw) as Check;
+        if (check.id !== entry) {
+          throw new Error(`Check folder "${entry}" does not match check.id "${String(check.id)}"`);
+        }
+        validateCheck(check, { allowLegacyExitZeroFailed: true });
+        if (
+          check.kind === "data" &&
+          check.lastRun?.exitCode === 0 &&
+          (check.verdict === "failed" || check.result?.verdict === "failed")
+        ) {
+          legacyExitZeroFailedChecks.add(sideFileKey);
+        } else {
+          legacyExitZeroFailedChecks.delete(sideFileKey);
+        }
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        console.warn(`Warning: corrupt check "${entry}" at ${checkJsonPath}; substituting failed placeholder: ${detail}`);
+        return { id: entry, check: makeCorruptCheckPlaceholder(entry, meta.createdAt) };
+      }
+      // Load sidecar row-fingerprints.json separately so a missing or corrupt fingerprint file never
+      // discards an otherwise healthy check.json — instead keep the check and mark rowFingerprintsMissing.
+      try {
+        const parsedFp = await readRowFingerprintsCached(fpPath);
+        if (parsedFp !== undefined && isPlainObject(check.dataUnit)) {
+          check.dataUnit.rowFingerprintCounts = parsedFp;
+          corruptFingerprintSideFiles.delete(sideFileKey);
+          if (Object.keys(parsedFp).length > 0) {
+            missingFingerprintSideFiles.delete(sideFileKey);
+            emptyFingerprintSideFiles.delete(sideFileKey);
+            if (check.dataUnit.rowFingerprintsMissing === true) {
+              delete check.dataUnit.rowFingerprintsMissing;
+            }
+          } else {
+            emptyFingerprintSideFiles.add(sideFileKey);
+            if (checkHasTabularDeclaredInput(check)) {
+              const wasOriginallyMissing = check.dataUnit.rowFingerprintsMissing === true;
+              check = {
+                ...check,
+                dataUnit: {
+                  ...check.dataUnit,
+                  rowFingerprintsMissing: true,
+                },
+              };
+              if (!wasOriginallyMissing) {
+                missingFingerprintSideFiles.add(sideFileKey);
+              }
+            }
+          }
+          validateCheck(check, { allowLegacyExitZeroFailed: true });
+        } else if (
+          parsedFp === undefined &&
+          isPlainObject(check.dataUnit) &&
+          Object.keys(check.dataUnit.rowFingerprintCounts).length === 0 &&
+          checkHasTabularDeclaredInput(check)
+        ) {
+          corruptFingerprintSideFiles.delete(sideFileKey);
+          emptyFingerprintSideFiles.delete(sideFileKey);
+          const wasOriginallyMissing = check.dataUnit.rowFingerprintsMissing === true;
+          check = {
+            ...check,
+            dataUnit: {
+              ...check.dataUnit,
+              rowFingerprintsMissing: true,
+            },
+          };
+          if (!wasOriginallyMissing) {
+            missingFingerprintSideFiles.add(sideFileKey);
+          }
+        } else {
+          corruptFingerprintSideFiles.delete(sideFileKey);
+          missingFingerprintSideFiles.delete(sideFileKey);
+          emptyFingerprintSideFiles.delete(sideFileKey);
+        }
+      } catch (fpErr) {
+        if (
+          typeof fpErr === "object" &&
+          fpErr !== null &&
+          typeof (fpErr as { code?: unknown }).code === "string" &&
+          !isErrnoWithCode(fpErr, "ENOENT")
+        ) {
+          throw fpErr;
+        }
+        const detail = fpErr instanceof Error ? fpErr.message : String(fpErr);
+        console.warn(`Warning: corrupt row-fingerprints.json for check "${entry}" at ${fpPath}; treating independence as unknown: ${detail}`);
+        const fpStat = await stat(fpPath, { bigint: true }).catch(() => undefined);
+        const wasOriginallyTruncated = check.dataUnit.rowFingerprintsTruncated === true;
+        const wasOriginallyMissing = check.dataUnit.rowFingerprintsMissing === true;
+        check = {
+          ...check,
+          dataUnit: {
+            ...check.dataUnit,
+            rowFingerprintCounts: {},
+            rowFingerprintsTruncated: true,
+            rowFingerprintsMissing: true,
+          },
+        };
+        corruptFingerprintSideFiles.set(sideFileKey, {
+          originalTruncated: wasOriginallyTruncated,
+          originalMissing: wasOriginallyMissing,
+          ...(fpStat !== undefined ? { mtimeNs: fpStat.mtimeNs, size: fpStat.size } : {}),
+        });
+        corruptFingerprintSideFileCheckRefs.add(check);
+      }
+      return { id: check.id, check };
+    },
+  );
 
-  for (const entry of entries.sort()) {
-    const entryFullPath = path.join(checksDirPath, entry);
-    const stat = await lstat(entryFullPath);
-    if (!stat.isDirectory()) continue;
-    assertValidId(entry, `checks directory "${entry}"`);
-    const checkJsonPath = await resolveSafeProjectPath(
-      projectDir,
-      `${CHECKS_DIR}/${entry}/${CHECK_FILE}`,
-      `checks/${entry}/${CHECK_FILE}`,
-    );
-    const fpPath = await resolveSafeProjectPath(
-      projectDir,
-      `${CHECKS_DIR}/${entry}/${ROW_FINGERPRINTS_FILE}`,
-      `checks/${entry}/${ROW_FINGERPRINTS_FILE}`,
-    );
-    let checkRaw: string;
-    try {
-      checkRaw = await readFile(checkJsonPath, "utf8");
-    } catch (err) {
-      if (isErrnoWithCode(err, "ENOENT")) continue;
-      // Rethrow real OS/transient I/O errors (EACCES, EMFILE, EIO) instead of substituting a placeholder.
-      throw err;
+  const checks: Record<string, Check> = {};
+  for (const loaded of loadedChecks) {
+    if (loaded === undefined) continue;
+    if (Object.hasOwn(checks, loaded.id)) {
+      throw new Error(`Duplicate check ID "${loaded.id}"`);
     }
-    let check: Check;
-    try {
-      check = JSON.parse(checkRaw) as Check;
-      if (check.id !== entry) {
-        throw new Error(`Check folder "${entry}" does not match check.id "${String(check.id)}"`);
-      }
-      validateCheck(check);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      console.warn(`Warning: corrupt check "${entry}" at ${checkJsonPath}; substituting failed placeholder: ${detail}`);
-      checks[entry] = makeCorruptCheckPlaceholder(entry, meta.createdAt);
-      continue;
-    }
-    // Load sidecar row-fingerprints.json separately so a corrupt fingerprint file never discards
-    // an otherwise healthy check.json — instead keep the check and mark independence as truncated/unknown.
-    try {
-      const parsedFp = await readRowFingerprintsCached(fpPath);
-      if (parsedFp !== undefined && isPlainObject(check.dataUnit)) {
-        check.dataUnit.rowFingerprintCounts = parsedFp;
-        validateCheck(check);
-      }
-    } catch (fpErr) {
-      if (
-        typeof fpErr === "object" &&
-        fpErr !== null &&
-        typeof (fpErr as { code?: unknown }).code === "string" &&
-        !isErrnoWithCode(fpErr, "ENOENT")
-      ) {
-        throw fpErr;
-      }
-      const detail = fpErr instanceof Error ? fpErr.message : String(fpErr);
-      console.warn(`Warning: corrupt row-fingerprints.json for check "${entry}" at ${fpPath}; treating independence as unknown: ${detail}`);
-      const wasOriginallyTruncated = check.dataUnit.rowFingerprintsTruncated === true;
-      check = {
-        ...check,
-        dataUnit: {
-          ...check.dataUnit,
-          rowFingerprintCounts: {},
-          rowFingerprintsTruncated: true,
-        },
-      };
-      corruptFingerprintSideFiles.set(check, wasOriginallyTruncated);
-    }
-    if (Object.hasOwn(checks, check.id)) {
-      throw new Error(`Duplicate check ID "${check.id}"`);
-    }
-    checks[check.id] = check;
+    checks[loaded.id] = loaded.check;
   }
 
   const sanitizedClaims = Array.isArray(claimsParsed.claims)
@@ -3199,11 +3857,18 @@ export async function readProject(projectDir: string): Promise<DraftProject> {
     ...(meta.directionBrief !== undefined ? { directionBrief: meta.directionBrief } : {}),
     ...(meta.answerSummary !== undefined ? { answerSummary: meta.answerSummary } : {}),
     ...(meta.fetchedSources !== undefined ? { fetchedSources: meta.fetchedSources } : {}),
+    ...(meta.sourceSamplingRecords !== undefined && Object.keys(meta.sourceSamplingRecords).length > 0
+      ? { sourceSamplingRecords: meta.sourceSamplingRecords }
+      : {}),
+    ...(meta.ancestryChecks !== undefined && Object.keys(meta.ancestryChecks).length > 0
+      ? { ancestryChecks: meta.ancestryChecks }
+      : {}),
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
   };
 
-  validateProject(project);
+  projectRootByChecksMap.set(checks, rootReal);
+  validateProject(project, { allowLegacyExitZeroFailed: true });
   return project;
 }
 
@@ -3212,30 +3877,71 @@ export async function writeCheckFiles(
   check: Check,
   files?: CheckSupplementalFiles,
 ): Promise<void> {
-  validateCheck(check);
+  validateCheck(check, { projectDir });
+  if (files?.params !== undefined && !isPlainObject(files.params)) {
+    throw new Error(`params for check "${check.id}" must be a plain object`);
+  }
   const checkRelDir = `${CHECKS_DIR}/${check.id}`;
   const checkDir = await resolveSafeProjectPath(projectDir, checkRelDir, `checkDir(${check.id})`);
+  const outDir =
+    check.kind === "data"
+      ? await resolveSafeProjectPath(
+          projectDir,
+          check.outDir ?? `${checkRelDir}/${DEFAULT_OUT_DIR}`,
+          `outDir(${check.id})`,
+        )
+      : undefined;
+  const scriptFull =
+    files?.script !== undefined
+      ? await resolveSafeProjectPath(
+          projectDir,
+          check.scriptPath ?? `${checkRelDir}/${DEFAULT_SCRIPT_FILE}`,
+          `scriptPath(${check.id})`,
+        )
+      : undefined;
+  const paramsFull =
+    files?.params !== undefined
+      ? await resolveSafeProjectPath(
+          projectDir,
+          check.paramsPath ?? `${checkRelDir}/${DEFAULT_PARAMS_FILE}`,
+          `paramsPath(${check.id})`,
+        )
+      : undefined;
+
+  const checkDirExisted = await lstat(checkDir)
+    .then(() => true)
+    .catch((err) => {
+      if (isErrnoWithCode(err, "ENOENT")) return false;
+      throw err;
+    });
+
   await mkdir(checkDir, { recursive: true });
-  if (check.kind === "data") {
-    const outRelDir = check.outDir ?? `${checkRelDir}/${DEFAULT_OUT_DIR}`;
-    const outDir = await resolveSafeProjectPath(projectDir, outRelDir, `outDir(${check.id})`);
+  if (outDir !== undefined) {
     await mkdir(outDir, { recursive: true });
   }
 
-  await persistCheckJsonAndFingerprints(projectDir, check);
-
-  if (files?.script !== undefined) {
-    const scriptRel = check.scriptPath ?? `${checkRelDir}/${DEFAULT_SCRIPT_FILE}`;
-    const scriptFull = await resolveSafeProjectPath(projectDir, scriptRel, `scriptPath(${check.id})`);
-    await writeTextAtomic(scriptFull, files.script);
-  }
-  if (files?.params !== undefined) {
-    if (!isPlainObject(files.params)) {
-      throw new Error(`params for check "${check.id}" must be a plain object`);
+  try {
+    const ops = await planCheckDiskOps(projectDir, check);
+    if (scriptFull !== undefined) {
+      ops.push({
+        filePath: scriptFull,
+        action: "write",
+        nextContent: files!.script!,
+      });
     }
-    const paramsRel = check.paramsPath ?? `${checkRelDir}/${DEFAULT_PARAMS_FILE}`;
-    const paramsFull = await resolveSafeProjectPath(projectDir, paramsRel, `paramsPath(${check.id})`);
-    await writeJsonAtomic(paramsFull, files.params);
+    if (paramsFull !== undefined) {
+      ops.push({
+        filePath: paramsFull,
+        action: "write",
+        nextContent: `${JSON.stringify(files!.params!, null, 2)}\n`,
+      });
+    }
+    await executeAtomicFileOpBatch(ops);
+  } catch (err) {
+    if (!checkDirExisted) {
+      await rm(checkDir, { recursive: true, force: true }).catch(() => {});
+    }
+    throw err;
   }
 }
 
@@ -3271,8 +3977,12 @@ export async function writeCheckParams(
   await writeJsonAtomic(paramsPath, params);
 }
 
-async function trySha256SafeProjectFile(projectDir: string, relPath: string, label: string): Promise<string | undefined> {
-  const fullPath = await resolveSafeProjectPath(projectDir, relPath, label);
+async function trySha256SafeProjectFileWithRoot(
+  rootReal: string,
+  relPath: string,
+  label: string,
+): Promise<string | undefined> {
+  const fullPath = await resolveSafeProjectPathWithRoot(rootReal, relPath, label);
   try {
     return await sha256File(fullPath);
   } catch (err) {
@@ -3309,102 +4019,182 @@ function deepCanonicalJsonEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
-async function tryReadAndHashSafeProjectFile(
-  projectDir: string,
+async function tryReadAndHashResultJsonSafeProjectFile(
+  rootReal: string,
   relPath: string,
   label: string,
-): Promise<{ hash: string; text: string } | undefined> {
-  const fullPath = await resolveSafeProjectPath(projectDir, relPath, label);
-  try {
-    const buffer = await readFile(fullPath);
+): Promise<{ hash: string; normalizedPayload?: unknown; parseError: boolean } | undefined> {
+  const fullPath = await resolveSafeProjectPathWithRoot(rootReal, relPath, label);
+  const resolved = path.resolve(fullPath);
+  const st = await stat(resolved, { bigint: true }).catch((err) => {
+    if (isErrnoWithCode(err, "ENOENT")) {
+      resultJsonCache.delete(resolved);
+      return undefined;
+    }
+    throw err;
+  });
+  if (st === undefined) {
+    return undefined;
+  }
+  const cached = resultJsonCache.get(resolved);
+  if (
+    cached !== undefined &&
+    cached.size === st.size &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs &&
+    cached.ino === st.ino &&
+    cached.dev === st.dev
+  ) {
+    resultJsonCache.delete(resolved);
+    resultJsonCache.set(resolved, cached);
     return {
-      hash: createHash("sha256").update(buffer).digest("hex"),
-      text: buffer.toString("utf8"),
+      hash: cached.hash,
+      ...(cached.parseError
+        ? { parseError: true }
+        : { normalizedPayload: cached.normalizedPayload, parseError: false }),
     };
+  }
+  let buffer: Buffer;
+  try {
+    buffer = await readFile(resolved);
   } catch (err) {
     if (isErrnoWithCode(err, "ENOENT")) {
+      resultJsonCache.delete(resolved);
       return undefined;
     }
     throw err;
   }
+  const hash = createHash("sha256").update(buffer).digest("hex");
+  let normalizedPayload: unknown;
+  let parseError = false;
+  try {
+    const parsed: unknown = JSON.parse(buffer.toString("utf8"));
+    normalizedPayload = normalizeCheckResultPayload(parsed).payload;
+  } catch {
+    parseError = true;
+  }
+  if (resultJsonCache.size >= MAX_RESULT_JSON_CACHE_ENTRIES) {
+    const oldestKey = resultJsonCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      resultJsonCache.delete(oldestKey);
+    }
+  }
+  resultJsonCache.set(resolved, {
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    ino: st.ino,
+    dev: st.dev,
+    hash,
+    ...(parseError ? { parseError: true } : { normalizedPayload, parseError: false }),
+  });
+  return {
+    hash,
+    ...(parseError ? { parseError: true } : { normalizedPayload, parseError: false }),
+  };
 }
 
 export async function readOnDiskCheckHashes(
   projectDir: string,
   project: DraftProject,
 ): Promise<Record<string, OnDiskCheckHashes>> {
-  const result: Record<string, OnDiskCheckHashes> = {};
+  const rootReal = await realpath(projectDir);
   const sourceHashMemo = new Map<string, Promise<string | undefined>>();
+  const checksList = Object.values(project.checks);
 
-  for (const check of Object.values(project.checks)) {
-    assertValidId(check.id, "check.id");
-    const checkRelDir = `${CHECKS_DIR}/${check.id}`;
-    const sourceNames = new Set<string>(check.declaredInputs);
-    if (check.passage?.sourceFile) {
-      sourceNames.add(check.passage.sourceFile);
-    }
-    if (check.lastRun) {
-      for (const src of Object.keys(check.lastRun.inputHashes)) {
-        sourceNames.add(src);
+  const hashedChecks = await mapWithConcurrency(
+    checksList,
+    READ_HASHES_CONCURRENCY,
+    async (check): Promise<{ id: string; hashes: OnDiskCheckHashes }> => {
+      assertValidId(check.id, "check.id");
+      const checkRelDir = `${CHECKS_DIR}/${check.id}`;
+      const sourceNames = new Set<string>(check.declaredInputs);
+      if (check.passage?.sourceFile) {
+        sourceNames.add(check.passage.sourceFile);
       }
-    }
-
-    const sourceHashes: Record<string, string | undefined> = {};
-    for (const src of sourceNames) {
-      const safeSrc = assertSafeRelativePath(src, `check("${check.id}") sourceFile`);
-      let pending = sourceHashMemo.get(safeSrc);
-      if (pending === undefined) {
-        pending = trySha256SafeProjectFile(
-          projectDir,
-          `${SOURCES_DIR}/${safeSrc}`,
-          `check("${check.id}").source("${safeSrc}")`,
-        );
-        sourceHashMemo.set(safeSrc, pending);
-      }
-      sourceHashes[safeSrc] = await pending;
-    }
-
-    let scriptHash: string | undefined;
-    let paramsHash: string | undefined;
-    let resultHash: string | undefined;
-    let resultMatchesCached: boolean | undefined;
-
-    if (check.kind === "data") {
-      const scriptRel = check.scriptPath ?? `${checkRelDir}/${DEFAULT_SCRIPT_FILE}`;
-      const paramsRel = check.paramsPath ?? `${checkRelDir}/${DEFAULT_PARAMS_FILE}`;
-      const outRel = check.outDir ?? `${checkRelDir}/${DEFAULT_OUT_DIR}`;
-      const resultRel = `${outRel}/${RESULT_FILE}`;
-
-      const [nextScriptHash, nextParamsHash, resultFile] = await Promise.all([
-        trySha256SafeProjectFile(projectDir, scriptRel, `check("${check.id}").scriptPath`),
-        trySha256SafeProjectFile(projectDir, paramsRel, `check("${check.id}").paramsPath`),
-        tryReadAndHashSafeProjectFile(projectDir, resultRel, `check("${check.id}").resultPath`),
-      ]);
-      scriptHash = nextScriptHash;
-      paramsHash = nextParamsHash;
-      if (resultFile !== undefined) {
-        resultHash = resultFile.hash;
-        if (check.result !== undefined) {
-          try {
-            const parsedOnDisk: unknown = JSON.parse(resultFile.text);
-            const normalizedOnDisk = normalizeCheckResultPayload(parsedOnDisk).payload;
-            const normalizedCached = normalizeCheckResultPayload(check.result).payload;
-            resultMatchesCached = deepCanonicalJsonEqual(normalizedOnDisk, normalizedCached);
-          } catch {
-            resultMatchesCached = false;
-          }
+      if (check.lastRun) {
+        for (const src of Object.keys(check.lastRun.inputHashes)) {
+          sourceNames.add(src);
         }
       }
-    }
 
-    result[check.id] = {
-      ...(scriptHash !== undefined ? { scriptHash } : {}),
-      ...(paramsHash !== undefined ? { paramsHash } : {}),
-      ...(resultHash !== undefined ? { resultHash } : {}),
-      ...(resultMatchesCached !== undefined ? { resultMatchesCached } : {}),
-      sourceHashes,
-    };
+      const safeSourceNames: string[] = [];
+      for (const src of sourceNames) {
+        safeSourceNames.push(assertSafeRelativePath(src, `check("${check.id}") sourceFile`));
+      }
+
+      const sourceEntriesPromise = Promise.all(
+        safeSourceNames.map(async (safeSrc): Promise<[string, string | undefined]> => {
+          let pending = sourceHashMemo.get(safeSrc);
+          if (pending === undefined) {
+            pending = trySha256SafeProjectFileWithRoot(
+              rootReal,
+              `${SOURCES_DIR}/${safeSrc}`,
+              `check("${check.id}").source("${safeSrc}")`,
+            );
+            sourceHashMemo.set(safeSrc, pending);
+          }
+          return [safeSrc, await pending];
+        }),
+      );
+
+      let scriptHash: string | undefined;
+      let paramsHash: string | undefined;
+      let resultHash: string | undefined;
+      let resultMatchesCached: boolean | undefined;
+      let sourceEntries: Array<[string, string | undefined]>;
+
+      if (check.kind === "data") {
+        const scriptRel = check.scriptPath ?? `${checkRelDir}/${DEFAULT_SCRIPT_FILE}`;
+        const paramsRel = check.paramsPath ?? `${checkRelDir}/${DEFAULT_PARAMS_FILE}`;
+        const outRel = check.outDir ?? `${checkRelDir}/${DEFAULT_OUT_DIR}`;
+        const resultRel = `${outRel}/${RESULT_FILE}`;
+
+        const [resolvedSources, nextScriptHash, nextParamsHash, resultFile] = await Promise.all([
+          sourceEntriesPromise,
+          trySha256SafeProjectFileWithRoot(rootReal, scriptRel, `check("${check.id}").scriptPath`),
+          trySha256SafeProjectFileWithRoot(rootReal, paramsRel, `check("${check.id}").paramsPath`),
+          tryReadAndHashResultJsonSafeProjectFile(rootReal, resultRel, `check("${check.id}").resultPath`),
+        ]);
+        sourceEntries = resolvedSources;
+        scriptHash = nextScriptHash;
+        paramsHash = nextParamsHash;
+        if (resultFile !== undefined) {
+          resultHash = resultFile.hash;
+          if (check.result !== undefined) {
+            if (resultFile.parseError) {
+              resultMatchesCached = false;
+            } else {
+              const normalizedCached = normalizeCheckResultPayload(check.result).payload;
+              resultMatchesCached = deepCanonicalJsonEqual(resultFile.normalizedPayload, normalizedCached);
+            }
+          }
+        }
+      } else {
+        sourceEntries = await sourceEntriesPromise;
+      }
+
+      const sourceHashes: Record<string, string | undefined> = {};
+      for (const [safeSrc, hash] of sourceEntries) {
+        sourceHashes[safeSrc] = hash;
+      }
+
+      return {
+        id: check.id,
+        hashes: {
+          ...(scriptHash !== undefined ? { scriptHash } : {}),
+          ...(paramsHash !== undefined ? { paramsHash } : {}),
+          ...(resultHash !== undefined ? { resultHash } : {}),
+          ...(resultMatchesCached !== undefined ? { resultMatchesCached } : {}),
+          sourceHashes,
+        },
+      };
+    },
+  );
+
+  const result: Record<string, OnDiskCheckHashes> = {};
+  for (const item of hashedChecks) {
+    result[item.id] = item.hashes;
   }
-
   return result;
 }

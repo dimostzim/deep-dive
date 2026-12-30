@@ -1,6 +1,13 @@
 // Living Results Draft renderer (Markdown + self-contained XSS-safe HTML)
 // and shared plain-language translation helpers for Deep Dive v2.
 
+import {
+  classifyLiveClaimBucket,
+  getEffectiveNeedsDataForClaim,
+  isEligibleMeasuredDataCheck,
+  WORDING_EDIT_STALE_REASON,
+} from "./claim-buckets.ts";
+import { classifyInputFileKindByExtension } from "./tabular-format.ts";
 import type {
   AuthorStamp,
   Check,
@@ -15,11 +22,89 @@ import type {
   DraftProject,
   EvaluatedClaim,
   EvaluatedProject,
+  InputFileKind,
   MetricInterval,
   MetricPrediction,
   ProjectQuestion,
   TrackedChange,
 } from "./types.ts";
+
+export { WORDING_EDIT_STALE_REASON };
+
+export function normalizeMeasuredInputPath(raw: string): string {
+  let norm = raw.trim().replaceAll("\\", "/");
+  while (norm.startsWith("./")) {
+    norm = norm.slice(2);
+  }
+  return norm.replace(/\/{2,}/g, "/");
+}
+
+/**
+ * Extracts verified measured data files (normalized path -> lowercase SHA-256 hash) from an eligible
+ * measured data check. Excludes PDFs, notes, literature, other non-measured files, and unverified files.
+ */
+export function extractVerifiedMeasuredFileHashes(check: Check): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!isEligibleMeasuredDataCheck(check)) return out;
+  const inputHashes = check.lastRun?.inputHashes;
+  if (!inputHashes) return out;
+  const recordedKinds = check.lastRun?.inputFileKinds;
+  for (const input of check.declaredInputs) {
+    const rawHash = Object.hasOwn(inputHashes, input) ? inputHashes[input] : undefined;
+    const hash = typeof rawHash === "string" ? rawHash.trim().toLowerCase() : "";
+    if (hash.length === 0) continue;
+    const kind: InputFileKind =
+      recordedKinds !== undefined && Object.hasOwn(recordedKinds, input)
+        ? recordedKinds[input]!
+        : classifyInputFileKindByExtension(input);
+    if (kind !== "tabular" && kind !== "binary-data") continue;
+    const normPath = normalizeMeasuredInputPath(input);
+    if (normPath.length > 0) {
+      out.set(normPath, hash);
+    }
+  }
+  return out;
+}
+
+export function collectSupportingMeasuredFileHashMap(
+  supportingChecks: readonly Check[],
+): Map<string, Set<string>> {
+  const byPath = new Map<string, Set<string>>();
+  for (const check of supportingChecks) {
+    for (const [normPath, hash] of extractVerifiedMeasuredFileHashes(check)) {
+      let hashes = byPath.get(normPath);
+      if (!hashes) {
+        hashes = new Set<string>();
+        byPath.set(normPath, hashes);
+      }
+      hashes.add(hash);
+    }
+  }
+  return byPath;
+}
+
+export function untargetedBreakItSharesVerifiedMeasuredFile(
+  breakItCheck: Check,
+  supportingMeasuredByPath: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  for (const [normPath, hash] of extractVerifiedMeasuredFileHashes(breakItCheck)) {
+    if (supportingMeasuredByPath.get(normPath)?.has(hash)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function checksShareVerifiedMeasuredFile(a: Check, b: Check): boolean {
+  const bFiles = extractVerifiedMeasuredFileHashes(b);
+  if (bFiles.size === 0) return false;
+  for (const [normPath, hash] of extractVerifiedMeasuredFileHashes(a)) {
+    if (bFiles.get(normPath) === hash) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const BROWSER_SAFE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const TABLE_EXPR_PATTERN = /^table\[([^\]]+)\]\.([A-Za-z0-9_.-]+)(?::(.*))?$/;
@@ -616,26 +701,7 @@ export function getEffectiveNeedsData(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
 ): string | undefined {
-  const direct = evaluated.claim.needsData?.trim();
-  if (direct !== undefined && direct !== "") return direct;
-  if (checks === undefined) return undefined;
-  const clearedSnapshots = evaluated.claim.needsDataClearedSnapshots;
-  const clearedIds = evaluated.claim.needsDataClearedCheckIds;
-  const clearedSet = clearedIds !== undefined && clearedIds.length > 0 ? new Set(clearedIds) : undefined;
-  for (const link of evaluated.claim.evidence) {
-    if (!Object.hasOwn(checks, link.checkId)) continue;
-    const check = checks[link.checkId];
-    const candidate = check?.result?.needsData?.trim();
-    if (candidate === undefined || candidate === "") continue;
-    if (clearedSnapshots !== undefined && Object.hasOwn(clearedSnapshots, link.checkId)) {
-      const currentSnapshot = `${check?.lastRun?.resultHash ?? ""}|${candidate}`;
-      if (clearedSnapshots[link.checkId] === currentSnapshot) continue;
-    } else if (clearedSnapshots === undefined && clearedSet?.has(link.checkId)) {
-      continue;
-    }
-    return candidate;
-  }
-  return undefined;
+  return getEffectiveNeedsDataForClaim(evaluated, checks);
 }
 
 export type PlainOutcomeTone =
@@ -649,19 +715,6 @@ export type PlainOutcomeTone =
   | "stale"
   | "inconclusive"
   | "not-tested";
-
-const PLAIN_OUTCOME_LABELS: Record<PlainOutcomeTone, string> = {
-  held: "Supported",
-  fragile: "Fragile",
-  "ruled-out": "Rejected",
-  retired: "Dismissed",
-  "needs-data": "Needs data",
-  "papers-disagree": "Papers disagree",
-  reported: "Reported",
-  stale: "Needs rerun",
-  inconclusive: "Inconclusive",
-  "not-tested": "Untested",
-};
 
 export interface RobustnessSummary {
   passed: number;
@@ -745,10 +798,10 @@ export function resolveEffectiveLinkVerdict(
   link: ClaimEvidenceLink,
   sharedBoundaryValues?: ReadonlySet<number>,
 ): CheckVerdict {
+  if (check.verdict === "failed" || check.verdict === "stale") {
+    return check.verdict;
+  }
   if (check.kind === "data" && link.predicts !== undefined) {
-    if (check.verdict === "failed" || check.verdict === "stale") {
-      return check.verdict;
-    }
     const intervals = check.result?.intervals;
     const interval =
       intervals !== undefined && Object.hasOwn(intervals, link.predicts.metric)
@@ -811,24 +864,31 @@ function formatRetiredKindLabel(kind: ClaimRetiredKind): "Dismissed" | "Source r
   }
 }
 
-function hasOverridingPrimaryOrReplicationDataVerdict(
+export function hasOverridingPrimaryOrReplicationDataVerdict(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
   checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+  allClaims?: readonly Claim[],
 ): boolean {
   if (checks !== undefined) {
+    const superseded = new Set(evaluated.supersededCheckIds ?? []);
     for (const link of evaluated.claim.evidence) {
+      if (superseded.has(link.checkId)) continue;
       if (link.role !== "primary" && link.role !== "replication") continue;
       if (!Object.hasOwn(checks, link.checkId)) continue;
       const check = checks[link.checkId];
-      if (check === undefined || check.kind !== "data") continue;
+      if (check === undefined || !isEligibleMeasuredDataCheck(check)) continue;
       const isStale =
         check.verdict === "stale" ||
         (checkFreshness !== undefined &&
           Object.hasOwn(checkFreshness, check.id) &&
           checkFreshness[check.id]?.isStale === true);
       if (isStale || check.verdict === "failed") continue;
-      const effective = resolveEffectiveLinkVerdict(check, link);
+      const sharedBoundaries =
+        link.predicts !== undefined
+          ? collectSharedCompetingBoundaries(evaluated.claim, link.predicts.metric, allClaims)
+          : undefined;
+      const effective = resolveEffectiveLinkVerdict(check, link, sharedBoundaries);
       if (effective === "supports" || effective === "contradicts") {
         return true;
       }
@@ -872,7 +932,10 @@ export function hasSupportingPassageEvidence(
     return false;
   }
   if (checks === undefined) return false;
+  const superseded = new Set(evaluated.supersededCheckIds ?? []);
   for (const link of evaluated.claim.evidence) {
+    if (superseded.has(link.checkId)) continue;
+    if (link.role !== "primary" && link.role !== "replication") continue;
     if (!Object.hasOwn(checks, link.checkId)) continue;
     const check = checks[link.checkId];
     if (check === undefined || check.kind !== "passage" || check.verdict === "stale" || check.verdict === "failed") {
@@ -882,54 +945,6 @@ export function hasSupportingPassageEvidence(
     if (effective === "supports") return true;
   }
   return false;
-}
-
-function hasOnlyPassageSupport(
-  evaluated: EvaluatedClaim,
-  checks?: Readonly<Record<string, Check>>,
-  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
-): boolean {
-  if (!hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
-    return false;
-  }
-  if (evaluated.supportingCheckIds.length === 0) {
-    return true;
-  }
-  if (evaluated.measuredDataK !== undefined && evaluated.measuredDataK === 0) {
-    return true;
-  }
-  if (checks !== undefined) {
-    return evaluated.supportingCheckIds.every((id) => {
-      const check = Object.hasOwn(checks, id) ? checks[id] : undefined;
-      return check !== undefined && check.kind === "passage";
-    });
-  }
-  const passageIds = new Set(evaluated.supportingPassageCheckIds ?? []);
-  return evaluated.supportingCheckIds.every((id) => passageIds.has(id));
-}
-
-function hasMeasuredDataReplication(
-  evaluated: EvaluatedClaim,
-  checks?: Readonly<Record<string, Check>>,
-  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
-): boolean {
-  if (evaluated.primaryStatus !== "replicated") {
-    return false;
-  }
-  if (hasOnlyPassageSupport(evaluated, checks, checkFreshness)) {
-    return false;
-  }
-  if (evaluated.measuredDataK !== undefined) {
-    return evaluated.measuredDataK >= 2;
-  }
-  if (checks !== undefined) {
-    const supportingDataCount = evaluated.supportingCheckIds.filter((id) => {
-      const check = Object.hasOwn(checks, id) ? checks[id] : undefined;
-      return check !== undefined && check.kind === "data";
-    }).length;
-    return supportingDataCount >= 2;
-  }
-  return true;
 }
 
 export function getLinkedFindingIds(
@@ -1012,40 +1027,29 @@ export function resolvePlainOutcomeTone(
       ? "ruled-out"
       : "retired";
   }
-  if (
-    evaluated.hasPassageDisagreement === true &&
-    !hasOverridingPrimaryOrReplicationDataVerdict(evaluated, checks, checkFreshness)
-  ) {
-    return "papers-disagree";
+  const bucket = classifyLiveClaimBucket(evaluated, checks, checkFreshness);
+  switch (bucket) {
+    case "rejected":
+      return "ruled-out";
+    case "papersDisagree":
+      return "papers-disagree";
+    case "needsRerun":
+    case "needsConfirmation":
+      return "stale";
+    case "fragile":
+      return "fragile";
+    case "replicated":
+    case "supported":
+      return "held";
+    case "reported":
+      return "reported";
+    case "needsData":
+      return "needs-data";
+    case "inconclusive":
+      return "inconclusive";
+    case "untested":
+      return "not-tested";
   }
-  if (evaluated.primaryStatus === "contradicted") {
-    return "ruled-out";
-  }
-  if (evaluated.primaryStatus === "replicated") {
-    return hasOnlyPassageSupport(evaluated, checks, checkFreshness) ? "reported" : "held";
-  }
-  if (evaluated.primaryStatus === "observed") {
-    return hasOnlyPassageSupport(evaluated, checks, checkFreshness) ? "reported" : "held";
-  }
-  if (evaluated.primaryStatus === "fragile") {
-    return "fragile";
-  }
-  if (evaluated.primaryStatus === "stale") {
-    return "stale";
-  }
-  if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
-    return "reported";
-  }
-  if (!isHypothesisClaim(evaluated, checks, checkFreshness)) {
-    return evaluated.predicates.F ? "fragile" : "inconclusive";
-  }
-  if (getEffectiveNeedsData(evaluated, checks) !== undefined) {
-    return "needs-data";
-  }
-  if (evaluated.hasInconclusiveData === true) {
-    return "inconclusive";
-  }
-  return "not-tested";
 }
 
 /**
@@ -1174,22 +1178,45 @@ export function formatPlainOutcomeLabel(
   if (evaluated.claim.retiredAt !== undefined) {
     return formatRetiredKindLabel(classifyRetiredKind(evaluated.claim, evaluated.predicates));
   }
-  const tone = resolvePlainOutcomeTone(evaluated, checks, checkFreshness);
-  if (tone === "held" && hasMeasuredDataReplication(evaluated, checks, checkFreshness)) {
-    return "Replicated";
+  const bucket = classifyLiveClaimBucket(evaluated, checks, checkFreshness);
+  switch (bucket) {
+    case "replicated":
+      return "Replicated";
+    case "supported":
+      return "Supported";
+    case "reported":
+      return "Reported";
+    case "fragile":
+      return "Fragile";
+    case "rejected":
+      return "Rejected";
+    case "needsRerun":
+      return "Needs rerun";
+    case "needsConfirmation":
+      return "Needs confirmation";
+    case "papersDisagree":
+      return "Papers disagree";
+    case "needsData":
+      return "Needs data";
+    case "inconclusive":
+      return "Inconclusive";
+    case "untested":
+      return "Untested";
   }
-  return PLAIN_OUTCOME_LABELS[tone];
 }
 
 export function formatRobustnessSummary(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
   checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+  allClaims?: readonly Claim[],
 ): RobustnessSummary | undefined {
   if (checks === undefined) return undefined;
+  const superseded = new Set(evaluated.supersededCheckIds ?? []);
   const seen = new Set<string>();
   const breakItEntries: Array<{ check: Check; link: ClaimEvidenceLink }> = [];
   for (const link of evaluated.claim.evidence) {
+    if (superseded.has(link.checkId)) continue;
     if (!Object.hasOwn(checks, link.checkId)) continue;
     const check = checks[link.checkId];
     if (check === undefined) continue;
@@ -1213,7 +1240,7 @@ export function formatRobustnessSummary(
       ? "stale"
       : evaluated.contradictingCheckIds.includes(check.id)
         ? "contradicts"
-        : resolveEffectiveLinkVerdict(check, link);
+        : resolveEffectiveCheckVerdictForClaim(evaluated.claim, check, allClaims, link);
 
     if (!isStale && effective === "supports") {
       passed += 1;
@@ -1277,30 +1304,208 @@ export function formatClaimStatusLabel(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
 ): string {
-  if (evaluated.claim.retiredAt !== undefined) {
-    return formatRetiredKindLabel(classifyRetiredKind(evaluated.claim, evaluated.predicates));
+  return formatPlainOutcomeLabel(evaluated, checks);
+}
+
+function buildExcludedBreakItWhySentenceInternal(
+  evaluated: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>> | undefined,
+  checkFreshness: Readonly<Record<string, CheckFreshness>> | undefined,
+  includeTargeted: boolean,
+  allClaims?: readonly Claim[],
+): string | undefined {
+  if (checks === undefined || evaluated.predicates.R) {
+    return undefined;
   }
-  const tone = resolveClaimStatusTone(evaluated, checks);
-  if (tone === "needs-data") {
-    return "Needs data";
+  const dataK = evaluated.measuredDataK ?? evaluated.predicates.K;
+  if (dataK < 2) {
+    return undefined;
   }
-  if (tone === "replicated") {
-    if (hasOnlyPassageSupport(evaluated, checks)) {
-      return "Reported";
+  const superseded = new Set(evaluated.supersededCheckIds ?? []);
+  const supportingMeasuredChecks: Check[] = [];
+  const supportingMeasuredById = new Map<string, Check>();
+  for (const checkId of evaluated.supportingCheckIds) {
+    if (!Object.hasOwn(checks, checkId)) continue;
+    const chk = checks[checkId];
+    if (chk !== undefined && isEligibleMeasuredDataCheck(chk)) {
+      supportingMeasuredChecks.push(chk);
+      supportingMeasuredById.set(chk.id, chk);
     }
-    if (!hasMeasuredDataReplication(evaluated, checks)) {
-      return "Supported";
-    }
-  } else if (tone === "observed" && hasOnlyPassageSupport(evaluated, checks)) {
-    return "Reported";
   }
-  return PLAIN_PRIMARY_STATUS_LABELS[tone];
+  const supportingMeasuredByPath = collectSupportingMeasuredFileHashMap(supportingMeasuredChecks);
+  if (supportingMeasuredByPath.size === 0) {
+    return undefined;
+  }
+
+  const formatTargetLabel = (targetId: string): string => {
+    const rawTarget = Object.hasOwn(checks, targetId) ? checks[targetId] : undefined;
+    const title = rawTarget?.title.trim();
+    return title !== undefined && title.length > 0 && title !== targetId ? `${title} (${targetId})` : targetId;
+  };
+
+  const excludedTargetedNonSupporting: string[] = [];
+  const seenNonSupportingTargets = new Set<string>();
+  const excludedTargetedNoOverlap: Array<{
+    targetLabel: string;
+    biFiles: string[];
+    targetFiles: string[];
+    hasSamePathDifferentHash: boolean;
+  }> = [];
+  const excludedUntargetedChecks: Check[] = [];
+  const excludedUntargetedFiles: string[] = [];
+  const seenExcludedUntargetedFiles = new Set<string>();
+
+  for (const link of evaluated.claim.evidence) {
+    if (link.role !== "break-it" || superseded.has(link.checkId)) continue;
+    if (!Object.hasOwn(checks, link.checkId)) continue;
+    const check = checks[link.checkId];
+    if (check === undefined) continue;
+    const freshness =
+      checkFreshness !== undefined && Object.hasOwn(checkFreshness, check.id)
+        ? checkFreshness[check.id]
+        : undefined;
+    const isStale = freshness ? freshness.isStale : check.verdict === "stale";
+    if (isStale || check.verdict === "failed") continue;
+    const verdict = resolveEffectiveCheckVerdictForClaim(evaluated.claim, check, allClaims, link);
+    if (verdict !== "supports") continue;
+    if (!isEligibleMeasuredDataCheck(check)) continue;
+
+    const trimmedTargetId = check.targetCheckId?.trim();
+    if (trimmedTargetId !== undefined && trimmedTargetId.length > 0) {
+      if (!includeTargeted) continue;
+      const targetCheck = supportingMeasuredById.get(trimmedTargetId);
+      const targetLabel = formatTargetLabel(trimmedTargetId);
+      if (targetCheck === undefined) {
+        if (!seenNonSupportingTargets.has(targetLabel)) {
+          seenNonSupportingTargets.add(targetLabel);
+          excludedTargetedNonSupporting.push(targetLabel);
+        }
+        continue;
+      }
+      if (checksShareVerifiedMeasuredFile(check, targetCheck)) continue;
+      const biFiles = Array.from(extractVerifiedMeasuredFileHashes(check).keys());
+      const targetFileMap = extractVerifiedMeasuredFileHashes(targetCheck);
+      const targetFiles = Array.from(targetFileMap.keys());
+      const hasSamePathDifferentHash = biFiles.some((f) => targetFileMap.has(f));
+      excludedTargetedNoOverlap.push({
+        targetLabel,
+        biFiles,
+        targetFiles,
+        hasSamePathDifferentHash,
+      });
+      continue;
+    }
+
+    if (untargetedBreakItSharesVerifiedMeasuredFile(check, supportingMeasuredByPath)) continue;
+    excludedUntargetedChecks.push(check);
+    for (const normPath of extractVerifiedMeasuredFileHashes(check).keys()) {
+      if (!seenExcludedUntargetedFiles.has(normPath)) {
+        seenExcludedUntargetedFiles.add(normPath);
+        excludedUntargetedFiles.push(normPath);
+      }
+    }
+  }
+
+  const supportingFiles = Array.from(supportingMeasuredByPath.keys());
+
+  if (excludedTargetedNoOverlap.length === 1) {
+    const entry = excludedTargetedNoOverlap[0]!;
+    const targetFilesNote = entry.targetFiles.length > 0 ? ` (${entry.targetFiles.join(", ")})` : "";
+    if (entry.biFiles.length > 0) {
+      if (entry.hasSamePathDifferentHash) {
+        return `Seen across independent datasets, but the existing stress test targeting ${entry.targetLabel} on ${entry.biFiles.join(", ")} did not count because it did not match the verified file hash of ${entry.targetLabel}'s measurement files${targetFilesNote}. Run a stress test targeting a supporting check using one of its verified measurement files.`;
+      }
+      return `Seen across independent datasets, but the existing stress test targeting ${entry.targetLabel} on ${entry.biFiles.join(", ")} did not count because it did not share a verified measurement file with ${entry.targetLabel}${targetFilesNote}. Run a stress test targeting a supporting check using one of its verified measurement files.`;
+    }
+    return `Seen across independent datasets, but the existing stress test targeting ${entry.targetLabel} did not count because it did not share a verified measurement file with ${entry.targetLabel}${targetFilesNote}. Run a stress test targeting a supporting check using one of its verified measurement files.`;
+  }
+
+  if (excludedTargetedNoOverlap.length > 1) {
+    const targetLabels = Array.from(new Set(excludedTargetedNoOverlap.map((e) => e.targetLabel)));
+    const biFiles = Array.from(new Set(excludedTargetedNoOverlap.flatMap((e) => e.biFiles)));
+    const targetFiles = Array.from(new Set(excludedTargetedNoOverlap.flatMap((e) => e.targetFiles)));
+    const anyHashMismatch = excludedTargetedNoOverlap.some((e) => e.hasSamePathDifferentHash);
+    const biFilesClause = biFiles.length > 0 ? ` on ${biFiles.join(", ")}` : "";
+    const targetFilesNote = targetFiles.length > 0 ? ` (${targetFiles.join(", ")})` : "";
+    const mismatchClause = anyHashMismatch
+      ? "did not match the verified file hash of their target checks"
+      : "did not share a verified measurement file with their target checks";
+    return `Seen across independent datasets, but the existing stress tests targeting ${targetLabels.join(", ")}${biFilesClause} did not count because they ${mismatchClause}${targetFilesNote}. Run a stress test targeting a supporting check using one of its verified measurement files.`;
+  }
+
+  if (excludedTargetedNonSupporting.length > 0) {
+    if (excludedTargetedNonSupporting.length === 1) {
+      return `Seen across independent datasets, but the existing stress test targeting ${excludedTargetedNonSupporting[0]} did not count because that target is not an active supporting measured analysis on this finding. Run a stress test targeting a supporting check using one of its verified measurement files (${supportingFiles.join(", ")}).`;
+    }
+    return `Seen across independent datasets, but the existing stress tests targeting ${excludedTargetedNonSupporting.join(", ")} did not count because those targets are not active supporting measured analyses on this finding. Run a stress test targeting a supporting check using one of its verified measurement files (${supportingFiles.join(", ")}).`;
+  }
+
+  if (excludedUntargetedChecks.length === 0 || excludedUntargetedFiles.length === 0) {
+    return undefined;
+  }
+
+  const hasSamePathDifferentHash = excludedUntargetedFiles.some((f) => supportingMeasuredByPath.has(f));
+  const stressNoun = excludedUntargetedChecks.length === 1 ? "existing stress test" : "existing stress tests";
+  const pronoun = excludedUntargetedChecks.length === 1 ? "it" : "they";
+  if (hasSamePathDifferentHash) {
+    return `Seen across independent datasets, but the ${stressNoun} on ${excludedUntargetedFiles.join(", ")} did not count because ${pronoun} did not match the verified file hash of any supporting measurement file (${supportingFiles.join(", ")}). Run a stress test targeting a supporting check or using one of those verified measurement files.`;
+  }
+  return `Seen across independent datasets, but the ${stressNoun} on ${excludedUntargetedFiles.join(", ")} did not count because ${pronoun} did not use any supporting measurement file (${supportingFiles.join(", ")}). Run a stress test targeting a supporting check or using one of those measurement files.`;
+}
+
+function countActiveInconclusiveBreakIts(
+  evaluated: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>> | undefined,
+  checkFreshness: Readonly<Record<string, CheckFreshness>> | undefined,
+  allClaims?: readonly Claim[],
+): number {
+  if (checks === undefined) return 0;
+  const superseded = new Set(evaluated.supersededCheckIds ?? []);
+  const seen = new Set<string>();
+  let count = 0;
+  for (const link of evaluated.claim.evidence) {
+    if (link.role !== "break-it" || superseded.has(link.checkId)) continue;
+    if (seen.has(link.checkId) || !Object.hasOwn(checks, link.checkId)) continue;
+    const check = checks[link.checkId];
+    if (check === undefined) continue;
+    seen.add(check.id);
+    const freshness =
+      checkFreshness !== undefined && Object.hasOwn(checkFreshness, check.id)
+        ? checkFreshness[check.id]
+        : undefined;
+    const isStale = freshness ? freshness.isStale : check.verdict === "stale";
+    if (isStale || check.verdict === "failed") continue;
+    const effective = resolveEffectiveCheckVerdictForClaim(evaluated.claim, check, allClaims, link);
+    if (effective === "inconclusive") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function buildExcludedBreakItWhySentence(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+  allClaims?: readonly Claim[],
+): string | undefined {
+  return buildExcludedBreakItWhySentenceInternal(evaluated, checks, checkFreshness, true, allClaims);
+}
+
+export function buildExcludedUntargetedBreakItWhySentence(
+  evaluated: EvaluatedClaim,
+  checks?: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+  allClaims?: readonly Claim[],
+): string | undefined {
+  return buildExcludedBreakItWhySentenceInternal(evaluated, checks, checkFreshness, false, allClaims);
 }
 
 export function formatClaimWhySentence(
   evaluated: EvaluatedClaim,
   checks?: Readonly<Record<string, Check>>,
   checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+  allClaims?: readonly Claim[],
 ): string {
   const resolveInline = (raw: string): string =>
     resolveTextWithLiveValues(raw, checks ?? {}, {
@@ -1347,32 +1552,25 @@ export function formatClaimWhySentence(
     return "Rejected during analysis.";
   }
 
-  if (
-    evaluated.hasPassageDisagreement === true &&
-    !hasOverridingPrimaryOrReplicationDataVerdict(evaluated, checks, checkFreshness)
-  ) {
-    return "Linked papers report conflicting results.";
-  }
-
+  const bucket = classifyLiveClaimBucket(evaluated, checks, checkFreshness);
   const effectiveNeedsData = getEffectiveNeedsData(evaluated, checks);
 
-  switch (evaluated.primaryStatus) {
-    case "contradicted": {
+  switch (bucket) {
+    case "papersDisagree":
+      return "Linked papers report conflicting results.";
+    case "rejected": {
+      if (evaluated.rejectedOnEarlierWording === true) {
+        if (firstContradictingSummary !== undefined) {
+          return `Rejected by checks run against earlier wording: ${conciseClause(firstContradictingSummary)}.`;
+        }
+        return "Rejected by checks run against earlier wording.";
+      }
       if (firstContradictingSummary !== undefined) {
         return `Rejected by evidence: ${conciseClause(firstContradictingSummary)}.`;
       }
       return "Rejected by evidence.";
     }
     case "replicated":
-      if (hasOnlyPassageSupport(evaluated, checks, checkFreshness)) {
-        return "Reported in linked papers; not yet tested against raw data.";
-      }
-      if (!hasMeasuredDataReplication(evaluated, checks, checkFreshness)) {
-        if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
-          return "Seen in one dataset and reported in linked papers; not yet repeated in a second independent dataset.";
-        }
-        return "Seen in one dataset; not yet repeated in independent data.";
-      }
       return "Repeated in independent data and survived attempts to break it.";
     case "fragile": {
       const firstBreakIt = evaluated.breakItSummaries[0];
@@ -1381,45 +1579,50 @@ export function formatClaimWhySentence(
       }
       return "Depends on an analysis choice.";
     }
-    case "stale":
+    case "needsConfirmation":
+      return "Claim wording changed after evidence ran; confirm wording matches current evidence.";
+    case "needsRerun":
       return "Inputs or code changed since this check last ran; needs rerun.";
-    case "observed":
-      if (hasOnlyPassageSupport(evaluated, checks, checkFreshness)) {
-        return "Reported in linked papers; not yet tested against raw data.";
+    case "reported":
+      return "Reported in linked papers; not yet tested against raw data.";
+    case "supported": {
+      if (evaluated.replicationBlockedReason !== undefined && evaluated.replicationBlockedReason.trim().length > 0) {
+        return `Supported in current data; not yet Replicated (${trimTrailingPeriod(evaluated.replicationBlockedReason)}).`;
       }
-      if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
-        const dataK = evaluated.measuredDataK ?? evaluated.predicates.K;
-        if (dataK >= 2) {
-          return "Seen across independent datasets, but not yet stress-tested.";
+      const dataK = evaluated.measuredDataK ?? evaluated.predicates.K;
+      if (dataK >= 2) {
+        const excludedBreakItWhy = buildExcludedBreakItWhySentence(evaluated, checks, checkFreshness, allClaims);
+        if (excludedBreakItWhy !== undefined) {
+          return excludedBreakItWhy;
         }
-        return "Seen in one dataset and reported in linked papers; not yet repeated in a second independent dataset.";
-      }
-      if (evaluated.predicates.K >= 2) {
+        const inconclusiveBreakItCount = countActiveInconclusiveBreakIts(
+          evaluated,
+          checks,
+          checkFreshness,
+          allClaims,
+        );
+        if (inconclusiveBreakItCount > 0) {
+          return inconclusiveBreakItCount === 1
+            ? "Seen across independent datasets, but the existing stress test ran and was inconclusive."
+            : "Seen across independent datasets, but the existing stress tests ran and were inconclusive.";
+        }
         return "Seen across independent datasets, but not yet stress-tested.";
       }
-      return "Seen in one dataset; not yet repeated in independent data.";
-    case "untested":
       if (hasSupportingPassageEvidence(evaluated, checks, checkFreshness)) {
-        return "Reported in linked papers; not yet tested against raw data.";
+        return "Seen in one dataset and reported in linked papers; not yet repeated in a second independent dataset.";
       }
-      if (!isHypothesisClaim(evaluated, checks, checkFreshness)) {
-        if (evaluated.predicates.F) {
-          const firstBreakIt = evaluated.breakItSummaries[0];
-          if (firstBreakIt !== undefined && firstBreakIt.trim() !== "") {
-            return `Depends on an analysis choice: ${conciseClause(formatBreakItLine(resolveInline(firstBreakIt)))}.`;
-          }
-          return "Depends on an analysis choice.";
-        }
-        if (effectiveNeedsData !== undefined) {
-          return `Inconclusive with current files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
-        }
-        return "Completed checks did not establish a clear direction.";
-      }
+      return "Seen in one dataset; not yet repeated in independent data.";
+    }
+    case "inconclusive":
       if (effectiveNeedsData !== undefined) {
-        return `Cannot be decided with these files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
+        return `Inconclusive with current files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData))}.`;
       }
-      if (evaluated.hasInconclusiveData === true) {
-        return "Completed checks did not establish a clear direction.";
+      return "Completed checks did not establish a clear direction.";
+    case "needsData":
+      return `Cannot be decided with these files; needs: ${trimTrailingPeriod(resolveInline(effectiveNeedsData ?? ""))}.`;
+    case "untested":
+      if (evaluated.predicates.F) {
+        return "Not yet tested by a primary data check; auxiliary control or stress-test checks raised warnings.";
       }
       if (evaluated.claim.refinedFrom !== undefined) {
         return "Narrowed follow-up; needs independent data before it counts as supported.";
@@ -1466,7 +1669,9 @@ export function formatStaleReasonsPlain(
 
     const lower = body.toLowerCase();
     let sentence: string;
-    if (lower.includes("broken live value")) {
+    if (lower.includes("wording was edited") || lower.includes("confirm wording")) {
+      sentence = "Claim wording changed after evidence ran — confirm wording matches current evidence.";
+    } else if (lower.includes("broken live value")) {
       sentence = "A number shown in this finding needs a fresh check run.";
     } else if (lower.includes("does not exist")) {
       sentence = "A linked check is missing; inspect evidence to repair it.";
@@ -1724,6 +1929,278 @@ function sha256HexBrowser(text: string): string {
 }
 
 export const QUESTION_ANSWER_BASIS_PREFIX = "v2:";
+export const WORDING_CONFIRMED_BASIS_PREFIX = "w1:";
+
+const RENDER_BREAK_IT_SUBKINDS: ReadonlySet<string> = new Set([
+  "leave-one-group-out",
+  "cutoff-sweep",
+  "duplicate-rows",
+  "label-permutation",
+  "negative-control",
+  "subgroup-reversal",
+]);
+
+const RENDER_BREAK_IT_ID_SUBKIND_RE =
+  /^breakit-(leave-one-group-out|cutoff-sweep|duplicate-rows|label-permutation|negative-control|subgroup-reversal)-/;
+
+function getRenderCheckBreakItSubkind(check: Check): string | undefined {
+  // Always derive the check's own kind from engine-stamped builtInBreakItKind, its executed result,
+  // or its deterministic breakit-<kind>-* ID — NEVER from supersedesMeta.kind (which describes the
+  // replaced check and must not let a different break-it kind mask a failed check).
+  const builtInKind = check.builtInBreakItKind?.trim();
+  if (builtInKind !== undefined && builtInKind.length > 0) {
+    return builtInKind;
+  }
+  const breakItKind = check.result?.details?.break_it_kind;
+  if (typeof breakItKind === "string" && breakItKind.trim().length > 0) {
+    return breakItKind.trim();
+  }
+  const idMatch = RENDER_BREAK_IT_ID_SUBKIND_RE.exec(check.id);
+  if (idMatch?.[1] !== undefined) {
+    return idMatch[1];
+  }
+  return undefined;
+}
+
+function createsRenderSupersedeCycle(
+  newerId: string,
+  olderId: string,
+  checks: Readonly<Record<string, Check>>,
+): boolean {
+  const visited = new Set<string>([newerId]);
+  let cursor: string | undefined = olderId;
+  while (cursor !== undefined) {
+    if (visited.has(cursor)) return true;
+    visited.add(cursor);
+    const current: Check | undefined = Object.hasOwn(checks, cursor) ? checks[cursor] : undefined;
+    cursor = current?.supersedesCheckId;
+  }
+  return false;
+}
+
+/**
+ * Canonical transitive superseding derivation for a single claim.
+ * Shared by evaluator.ts (with on-disk checkFreshness and corrupt-placeholder guard) and
+ * draft-renderer.ts wording-basis helpers so every surface excludes the exact same superseded set.
+ * Supports multi-hop retry chains (e.g., stale chk1 <- failed chk2 <- passing chk3 supersedes both
+ * chk2 and chk1, while stale chk1 <- failed chk2 alone keeps chk1 active).
+ */
+export function computeClaimSupersededCheckIds(
+  claim: Pick<Claim, "evidence"> & { id?: string },
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+  isCorruptCheck?: (check: Check | undefined) => boolean,
+): Set<string> {
+  const superseded = new Set<string>();
+  const linkByCheckId = new Map<string, ClaimEvidenceLink>();
+  for (const link of claim.evidence) {
+    linkByCheckId.set(link.checkId, link);
+  }
+
+  const isCoreRole = (role: CheckRole): boolean => role === "primary" || role === "replication";
+  const rolesCompatible = (a: CheckRole, b: CheckRole): boolean =>
+    a === b || (isCoreRole(a) && isCoreRole(b));
+
+  const isCheckHealthyOrPreviouslySucceeded = (check: Check): boolean => {
+    if (isCorruptCheck?.(check) === true) return false;
+    if (check.verdict === "failed") return false;
+    if (check.sourceRemovedFiles !== undefined && check.sourceRemovedFiles.length > 0) return false;
+    const freshness =
+      checkFreshness !== undefined && Object.hasOwn(checkFreshness, check.id)
+        ? checkFreshness[check.id]
+        : undefined;
+    const isStale = freshness ? freshness.isStale : check.verdict === "stale";
+    if (!isStale) return true;
+    // SF Stale replacement: if a replacement check previously succeeded and later became stale
+    // (e.g. source edited on disk), keep the older failed/stale attempt superseded so this stale
+    // replacement stays the active check needing rerun rather than resurrecting old failed attempts.
+    if (check.kind === "data") {
+      return (
+        check.lastRun !== undefined &&
+        check.lastRun.exitCode === 0 &&
+        check.result !== undefined &&
+        check.result.verdict !== "failed"
+      );
+    }
+    return check.passage !== undefined;
+  };
+
+  const isValidSupersedeStep = (
+    childLink: ClaimEvidenceLink,
+    child: Check,
+    parentLink: ClaimEvidenceLink,
+    parent: Check,
+  ): boolean => {
+    if (createsRenderSupersedeCycle(child.id, parent.id, checks)) return false;
+    if (!rolesCompatible(childLink.role, parentLink.role)) return false;
+    if (child.kind !== parent.kind) return false;
+    if ((child.targetCheckId ?? undefined) !== (parent.targetCheckId ?? undefined)) return false;
+
+    const childBreakItSubkind = getRenderCheckBreakItSubkind(child);
+    const parentOwnBreakItSubkind = getRenderCheckBreakItSubkind(parent);
+    const parentMetaBreakItSubkind =
+      parent.supersedesMeta?.kind !== undefined && RENDER_BREAK_IT_SUBKINDS.has(parent.supersedesMeta.kind.trim())
+        ? parent.supersedesMeta.kind.trim()
+        : undefined;
+    const parentBreakItSubkind = parentOwnBreakItSubkind ?? parentMetaBreakItSubkind;
+
+    if (child.supersedesMeta !== undefined) {
+      if (claim.id !== undefined) {
+        const matchesClaim =
+          child.supersedesMeta.claimIds !== undefined
+            ? child.supersedesMeta.claimIds.includes(claim.id)
+            : child.supersedesMeta.claimId === claim.id ||
+              (child.supersedesMeta.claimRoles !== undefined &&
+                Object.hasOwn(child.supersedesMeta.claimRoles, claim.id));
+        if (!matchesClaim) return false;
+      }
+      const expectedRole =
+        claim.id !== undefined &&
+        child.supersedesMeta.claimRoles !== undefined &&
+        Object.hasOwn(child.supersedesMeta.claimRoles, claim.id)
+          ? child.supersedesMeta.claimRoles[claim.id]!
+          : child.supersedesMeta.role;
+      if (!rolesCompatible(expectedRole, parentLink.role)) return false;
+      if (child.supersedesMeta.kind !== undefined) {
+        const claimedKind = child.supersedesMeta.kind.trim();
+        if (
+          RENDER_BREAK_IT_SUBKINDS.has(claimedKind) &&
+          childBreakItSubkind !== undefined &&
+          childBreakItSubkind !== claimedKind
+        ) {
+          return false;
+        }
+        if (
+          parentBreakItSubkind !== undefined &&
+          parentBreakItSubkind !== claimedKind &&
+          parent.kind !== claimedKind
+        ) {
+          return false;
+        }
+      }
+    }
+
+    if (childBreakItSubkind !== undefined || parentBreakItSubkind !== undefined) {
+      if (childBreakItSubkind !== parentBreakItSubkind) return false;
+    }
+
+    const olderFreshness =
+      checkFreshness !== undefined && Object.hasOwn(checkFreshness, parent.id)
+        ? checkFreshness[parent.id]
+        : undefined;
+    const olderIsStale = olderFreshness ? olderFreshness.isStale : parent.verdict === "stale";
+    const olderIsFailed = parent.verdict === "failed";
+    const olderIsSourceRemoved = parent.sourceRemovedFiles !== undefined && parent.sourceRemovedFiles.length > 0;
+    if (!olderIsStale && !olderIsFailed && !olderIsSourceRemoved) return false;
+    return true;
+  };
+
+  for (const newerLink of claim.evidence) {
+    const newer = Object.hasOwn(checks, newerLink.checkId) ? checks[newerLink.checkId] : undefined;
+    if (!newer || !isCheckHealthyOrPreviouslySucceeded(newer)) continue;
+    if (!newer.supersedesCheckId || newer.supersedesCheckId === newer.id) continue;
+
+    // Only a healthy (non-failed, non-stale) check can supersede older failed/stale attempts.
+    // Walk the full transitive supersedesCheckId chain backwards from the healthy check.
+    const visited = new Set<string>([newer.id]);
+    const newlySuperseded = new Set<string>();
+    let cursorLink = newerLink;
+    let cursorCheck = newer;
+
+    while (cursorCheck.supersedesCheckId !== undefined) {
+      const targetOldId = cursorCheck.supersedesCheckId;
+      if (visited.has(targetOldId)) break;
+      const olderLink = linkByCheckId.get(targetOldId);
+      const older = Object.hasOwn(checks, targetOldId) ? checks[targetOldId] : undefined;
+      if (!olderLink || !older) break;
+      if (!isValidSupersedeStep(cursorLink, cursorCheck, olderLink, older)) {
+        break;
+      }
+      superseded.add(older.id);
+      newlySuperseded.add(older.id);
+      visited.add(older.id);
+      cursorLink = olderLink;
+      cursorCheck = older;
+    }
+
+    // Also supersede any failed retry descendants that targeted a check superseded by this healthy
+    // replacement (e.g. stale A <- failed B <- failed C resolved by healthy D targeting A).
+    if (newlySuperseded.size > 0) {
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        for (const candidateLink of claim.evidence) {
+          if (superseded.has(candidateLink.checkId) || candidateLink.checkId === newer.id) continue;
+          const candidate = Object.hasOwn(checks, candidateLink.checkId) ? checks[candidateLink.checkId] : undefined;
+          if (!candidate || candidate.verdict !== "failed") continue;
+          const targetId = candidate.supersedesCheckId;
+          if (targetId === undefined || !newlySuperseded.has(targetId)) continue;
+          const targetLink = linkByCheckId.get(targetId);
+          const targetCheck = Object.hasOwn(checks, targetId) ? checks[targetId] : undefined;
+          if (!targetLink || !targetCheck) continue;
+          if (!isValidSupersedeStep(candidateLink, candidate, targetLink, targetCheck)) continue;
+          superseded.add(candidate.id);
+          newlySuperseded.add(candidate.id);
+          expanded = true;
+        }
+      }
+    }
+  }
+
+  return superseded;
+}
+
+/**
+ * Builds the canonical serialized basis for confirming edited claim wording against exact current evidence.
+ */
+export function buildClaimWordingBasisInput(
+  claim: Pick<Claim, "text" | "evidence"> & { id?: string },
+  checks: Readonly<Record<string, Check>>,
+  supersededCheckIds?: ReadonlySet<string> | readonly string[],
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): string {
+  const superseded: ReadonlySet<string> =
+    supersededCheckIds === undefined
+      ? computeClaimSupersededCheckIds(claim, checks, checkFreshness)
+      : supersededCheckIds instanceof Set
+        ? supersededCheckIds
+        : new Set(supersededCheckIds);
+  const evidenceParts = claim.evidence
+    .filter((link) => !superseded.has(link.checkId))
+    .map((link) => {
+      const check = Object.hasOwn(checks, link.checkId) ? checks[link.checkId] : undefined;
+      const sortedInputHashes = check?.lastRun?.inputHashes
+        ? Object.entries(check.lastRun.inputHashes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        : [];
+      return JSON.stringify({
+        checkId: link.checkId,
+        role: link.role,
+        direction: link.direction ?? null,
+        predicts: link.predicts ?? null,
+        verdict: check?.verdict ?? null,
+        scriptHash: check?.lastRun?.scriptHash ?? null,
+        paramsHash: check?.lastRun?.paramsHash ?? null,
+        resultHash: check?.lastRun?.resultHash ?? null,
+        inputHashes: sortedInputHashes,
+        passageSourceHash: check?.passage?.sourceHash ?? null,
+        passagePage: check?.passage?.page ?? null,
+      });
+    })
+    .sort();
+  return JSON.stringify({
+    text: claim.text,
+    evidence: evidenceParts,
+  });
+}
+
+export function computeClaimWordingBasis(
+  claim: Pick<Claim, "text" | "evidence"> & { id?: string },
+  checks: Readonly<Record<string, Check>>,
+  supersededCheckIds?: ReadonlySet<string> | readonly string[],
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): string {
+  return `${WORDING_CONFIRMED_BASIS_PREFIX}${sha256HexBrowser(buildClaimWordingBasisInput(claim, checks, supersededCheckIds, checkFreshness)).slice(0, 24)}`;
+}
 
 /**
  * Builds the canonical serialized basis string for a Question's answer freshness fingerprint.
@@ -1737,7 +2214,9 @@ export function buildQuestionAnswerBasisInput(evaluated: EvaluatedProject, quest
     if (ev.claim.retiredAt !== undefined) continue;
     const qIds = getRenderClaimQuestionIds(ev.claim, primaryQuestionId);
     if (!qIds.includes(questionId)) continue;
+    const superseded = new Set(ev.supersededCheckIds ?? []);
     const evidenceParts = ev.claim.evidence
+      .filter((link) => !superseded.has(link.checkId))
       .map((link) => {
         const check = Object.hasOwn(evaluated.project.checks, link.checkId)
           ? evaluated.project.checks[link.checkId]
@@ -1782,6 +2261,9 @@ export function computeQuestionAnswerBasisBrowser(evaluated: EvaluatedProject, q
 export function isQuestionAnswerBasisStale(evaluated: EvaluatedProject, question: ProjectQuestion): boolean {
   if (question.answerSummary === undefined || question.answerSummary.trim().length === 0) {
     return false;
+  }
+  if (question.answerStaleReason !== undefined) {
+    return true;
   }
   const basis = question.answerBasis?.trim();
   if (basis === undefined || basis.length === 0) {
@@ -1884,7 +2366,7 @@ interface OrthogonalWarning {
 function collectOrthogonalWarnings(claim: EvaluatedClaim): OrthogonalWarning[] {
   const warnings: OrthogonalWarning[] = [];
   if (claim.predicates.T && claim.primaryStatus !== "stale") {
-    warnings.push({ label: "stale", tone: "warn" });
+    warnings.push({ label: "needs rerun", tone: "warn" });
   }
   if (claim.predicates.F && claim.primaryStatus !== "fragile") {
     warnings.push({ label: "fragile", tone: "warn" });
@@ -1968,6 +2450,7 @@ function renderClaimMarkdownBlock(
   checks: Readonly<Record<string, Check>>,
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
   headingPrefix: string,
+  allClaims?: readonly Claim[],
 ): string[] {
   const lines: string[] = [];
   const plainStatus = formatPlainOutcomeLabel(evaluated, checks, checkFreshness);
@@ -1978,7 +2461,7 @@ function renderClaimMarkdownBlock(
   lines.push(sanitizeMarkdownInline(formatClaimProsePlain(evaluated, checks, checkFreshness)));
   lines.push("");
 
-  const whySentence = formatClaimWhySentence(evaluated, checks, checkFreshness);
+  const whySentence = formatClaimWhySentence(evaluated, checks, checkFreshness, allClaims);
   lines.push(`- **Summary status:** ${sanitizeMarkdownInline(plainStatus)} — ${sanitizeMarkdownInline(whySentence)}`);
 
   const effectiveNeedsData = getEffectiveNeedsData(evaluated, checks);
@@ -2032,12 +2515,15 @@ function renderClaimMarkdownBlock(
       `- **Refined support requires disjoint data:** ${evaluated.refinedSupportBlockedCheckIds!.map(formatMarkdownCodeSpan).join(", ")} overlap parent claim evidence`,
     );
   }
+  if (evaluated.rejectedOnEarlierWording === true) {
+    lines.push("- **Wording note:** Rejected verdict came from checks run against earlier claim wording.");
+  }
   if (evaluated.claim.evidence.length > 0) {
     const links = evaluated.claim.evidence.map((link) => {
       const dir = link.direction === "opposite" ? ", opposite" : "";
       const pred =
         link.predicts !== undefined
-          ? `, predicts ${sanitizeMarkdownInline(link.predicts.metric)} in [${link.predicts.low ?? "-Inf"}, ${link.predicts.high ?? "+Inf"}]`
+          ? `, exploratory prediction: predicts ${sanitizeMarkdownInline(link.predicts.metric)} in [${link.predicts.low ?? "-Inf"}, ${link.predicts.high ?? "+Inf"}]`
           : "";
       return `${formatMarkdownCodeSpan(link.checkId)} (${sanitizeMarkdownInline(link.role)}${dir}${pred})`;
     });
@@ -2293,10 +2779,10 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
           lines.push(`#### Competing Claims (${formatMarkdownCodeSpan(section.groupId)})`);
           lines.push("");
           for (const member of section.claims) {
-            lines.push(...renderClaimMarkdownBlock(member, project.checks, checkFreshness, "#####"));
+            lines.push(...renderClaimMarkdownBlock(member, project.checks, checkFreshness, "#####", project.claims));
           }
         } else {
-          lines.push(...renderClaimMarkdownBlock(section.claim, project.checks, checkFreshness, "####"));
+          lines.push(...renderClaimMarkdownBlock(section.claim, project.checks, checkFreshness, "####", project.claims));
         }
       }
       if (qCross.length > 0) {
@@ -2318,10 +2804,10 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
         lines.push(`### Competing Claims (${formatMarkdownCodeSpan(section.groupId)})`);
         lines.push("");
         for (const member of section.claims) {
-          lines.push(...renderClaimMarkdownBlock(member, project.checks, checkFreshness, "####"));
+          lines.push(...renderClaimMarkdownBlock(member, project.checks, checkFreshness, "####", project.claims));
         }
       } else {
-        lines.push(...renderClaimMarkdownBlock(section.claim, project.checks, checkFreshness, "###"));
+        lines.push(...renderClaimMarkdownBlock(section.claim, project.checks, checkFreshness, "###", project.claims));
       }
     }
   }
@@ -2330,7 +2816,7 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
     lines.push("## Rejected");
     lines.push("");
     for (const retired of ruledOutClaims) {
-      lines.push(...renderClaimMarkdownBlock(retired, project.checks, checkFreshness, "###"));
+      lines.push(...renderClaimMarkdownBlock(retired, project.checks, checkFreshness, "###", project.claims));
     }
   }
 
@@ -2338,7 +2824,7 @@ export function renderDraftMarkdown(evaluated: EvaluatedProject): string {
     lines.push("## Dismissed & Removed");
     lines.push("");
     for (const dismissed of dismissedClaims) {
-      lines.push(...renderClaimMarkdownBlock(dismissed, project.checks, checkFreshness, "###"));
+      lines.push(...renderClaimMarkdownBlock(dismissed, project.checks, checkFreshness, "###", project.claims));
     }
   }
 
@@ -2398,6 +2884,7 @@ function renderCheckDrawerItemHtml(
   embeddedFigureUri: string | null,
   checks: Readonly<Record<string, Check>>,
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
+  predicts?: MetricPrediction,
 ): string {
   if (!check) {
     return `<div class="check-item check-missing"><strong>${escapeHtml(checkId)}</strong> — missing check record</div>`;
@@ -2405,6 +2892,10 @@ function renderCheckDrawerItemHtml(
   const resolveInline = (raw: string): string =>
     resolveTextWithLiveValues(raw, checks, { checkFreshness });
   const dirLabel = direction === "opposite" ? " · direction: opposite" : "";
+  const predictsHtml =
+    predicts !== undefined
+      ? `<div class="check-meta">Exploratory prediction: <code>${escapeHtml(predicts.metric)}</code> in [${predicts.low ?? "-Inf"}, ${predicts.high ?? "+Inf"}] (exploratory)</div>`
+      : "";
   const staleHtml = freshness?.isStale
     ? `<div class="inline-alert alert-warn">Stale: ${escapeHtml(freshness.reasons.map(resolveInline).join("; "))}</div>`
     : "";
@@ -2450,12 +2941,20 @@ function renderCheckDrawerItemHtml(
   const resolvedTitle = resolveInline(check.title);
   const resolvedSummary = resolveInline(check.summary);
 
+  const passageContextHtml =
+    check.passage?.surroundingContext !== undefined && check.passage.surroundingContext.trim().length > 0
+      ? `<div class="passage-context"><strong>Surrounding context:</strong> ${escapeHtml(resolveInline(check.passage.surroundingContext.trim()))}</div>`
+      : "";
+  const passageInconclusiveHtml =
+    check.passage?.inconclusiveReason !== undefined && check.passage.inconclusiveReason.trim().length > 0
+      ? `<div class="inline-alert alert-warn"><strong>Inconclusive passage:</strong> ${escapeHtml(resolveInline(check.passage.inconclusiveReason.trim()))}</div>`
+      : "";
   const passageHtml = check.passage
-    ? `<blockquote class="passage-quote">${escapeHtml(resolveInline(check.passage.quote))}<footer>— ${escapeHtml(check.passage.sourceFile)}, p. ${check.passage.page}${check.passage.figureOrTable ? ` (${escapeHtml(check.passage.figureOrTable)})` : ""}</footer></blockquote>`
+    ? `<blockquote class="passage-quote">${escapeHtml(resolveInline(check.passage.quote))}<footer>— ${escapeHtml(check.passage.sourceFile)}, p. ${check.passage.page}${check.passage.figureOrTable ? ` (${escapeHtml(check.passage.figureOrTable)})` : ""}</footer></blockquote>${passageContextHtml}${passageInconclusiveHtml}`
     : "";
 
   const figureHtml = embeddedFigureUri
-    ? `<div class="inline-figure"><img src="${escapeHtml(embeddedFigureUri)}" alt="${escapeHtml(resolvedTitle)}" class="figure-img"/></div>`
+    ? `<figure class="inline-figure"><img src="${escapeHtml(embeddedFigureUri)}" alt="${escapeHtml(resolvedTitle)}" class="figure-img"/><figcaption class="check-meta">Original exported figure</figcaption></figure>`
     : "";
 
   return `<div class="check-item">
@@ -2466,6 +2965,7 @@ function renderCheckDrawerItemHtml(
       <span class="pill pill-verdict-${escapeHtml(check.verdict)}">${escapeHtml(check.verdict)}</span>
     </div>
     <p class="check-summary">${escapeHtml(resolvedSummary)}</p>
+    ${predictsHtml}
     ${staleHtml}
     ${needsDataHtml}
     ${passageHtml}
@@ -2481,11 +2981,12 @@ function renderClaimCardHtml(
   checks: Readonly<Record<string, Check>>,
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
   figureUris: ReadonlyMap<string, string>,
+  allClaims?: readonly Claim[],
 ): string {
   const outcomeTone = resolvePlainOutcomeTone(evaluated, checks, checkFreshness);
   const statusLabel = formatPlainOutcomeLabel(evaluated, checks, checkFreshness);
   const warnings = collectOrthogonalWarnings(evaluated);
-  const whySentence = formatClaimWhySentence(evaluated, checks, checkFreshness);
+  const whySentence = formatClaimWhySentence(evaluated, checks, checkFreshness, allClaims);
   const effectiveNeedsData = getEffectiveNeedsData(evaluated, checks);
   const resolveInline = (raw: string): string =>
     resolveTextWithLiveValues(raw, checks, { checkFreshness });
@@ -2541,6 +3042,7 @@ function renderClaimCardHtml(
               figureUris.get(link.checkId) ?? null,
               checks,
               checkFreshness,
+              link.predicts,
             ),
           )
           .join("")
@@ -2719,6 +3221,7 @@ function renderFiguresGalleryHtml(
       const visualHtml = uri
         ? `<img src="${escapeHtml(uri)}" alt="${escapeHtml(resolvedTitle)}" class="figure-img"/>`
         : `<div class="figure-placeholder">Figure file: <code>${escapeHtml(check.result?.figurePath ?? "")}</code> (not embedded)</div>`;
+      const originBadgeHtml = uri ? `<span class="pill pill-neutral">Original exported figure</span>` : "";
       const roleLabel = formatEvidenceRoleLabel(check.role);
       const rolePillHtml = roleLabel !== "" ? `<span class="pill pill-neutral">${escapeHtml(roleLabel)}</span>` : "";
       return `<figure class="gallery-card">
@@ -2727,6 +3230,7 @@ function renderFiguresGalleryHtml(
           <div class="gallery-head">
             <span class="check-id">${escapeHtml(check.id)}</span>
             ${rolePillHtml}
+            ${originBadgeHtml}
             <span class="pill pill-verdict-${escapeHtml(check.verdict)}">${escapeHtml(check.verdict)}</span>
           </div>
           <div class="gallery-title">${escapeHtml(resolvedTitle)}</div>
@@ -2778,14 +3282,14 @@ export function renderDraftHtml(
       .map((section) => {
         if (section.kind === "competing-group") {
           const membersHtml = section.claims
-            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
+            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris, project.claims))
             .join("");
           return `<section class="competing-group" data-competing-group="${escapeHtml(section.groupId)}">
             <div class="competing-header">Competing Explanations</div>
             <div class="competing-grid">${membersHtml}</div>
           </section>`;
         }
-        return renderClaimCardHtml(section.claim, project.checks, checkFreshness, figureUris);
+        return renderClaimCardHtml(section.claim, project.checks, checkFreshness, figureUris, project.claims);
       })
       .join("");
   };
@@ -2853,7 +3357,7 @@ export function renderDraftHtml(
       ? `<details class="ruled-out-section" open>
           <summary>Rejected (${ruledOutClaims.length})</summary>
           <div class="ruled-out-list">${ruledOutClaims
-            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
+            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris, project.claims))
             .join("")}</div>
         </details>`
       : "";
@@ -2863,7 +3367,7 @@ export function renderDraftHtml(
       ? `<details class="ruled-out-section dismissed-section">
           <summary>Dismissed &amp; removed (${dismissedClaims.length})</summary>
           <div class="ruled-out-list">${dismissedClaims
-            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris))
+            .map((member) => renderClaimCardHtml(member, project.checks, checkFreshness, figureUris, project.claims))
             .join("")}</div>
         </details>`
       : "";
@@ -3300,6 +3804,14 @@ export function renderDraftHtml(
     font-size: 12.5px;
   }
   .passage-quote footer { font-style: normal; color: var(--muted); margin-top: 4px; }
+  .passage-context {
+    margin: 4px 0 6px;
+    padding: 5px 10px;
+    border-left: 2px solid #E2E8F0;
+    background: #F8FAFC;
+    color: var(--muted);
+    font-size: 12px;
+  }
   .inline-figure { margin-top: 8px; }
   .figure-img {
     display: block;

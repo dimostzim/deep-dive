@@ -8,6 +8,7 @@ import type {
   V2AutopilotConfig,
   V2BreakItRequest,
   V2CheckDetailResponse,
+  V2ConfirmClaimWordingRequest,
   V2CreateProjectRequest,
   V2DismissClaimRequest,
   V2EditClaimRequest,
@@ -17,14 +18,17 @@ import type {
   V2GuidanceRequest,
   V2OpenSourceRequest,
   V2PinClaimRequest,
+  V2ProgressSseEvent,
   V2ProjectStateResponse,
   V2ProjectSummary,
   V2QuestionSuggestionRequest,
   V2QuickConfoundRequest,
   V2ReadNewSourcesRequest,
+  V2RefreshQuestionAnswerRequest,
   V2RejectChangeRequest,
   V2RemoveSourceRequest,
   V2ResolveDirectionRequest,
+  V2RestoreClaimRequest,
   V2SearchRequest,
   V2SearchSettingsRequest,
   V2SelectQuestionRequest,
@@ -34,6 +38,8 @@ import type {
   V2UpdateMetaRequest,
   V2UpdateParamsRequest,
   V2UpdateParamsResponse,
+  V2UpsertSourceSamplingRecordRequest,
+  V2UpsertSourceSamplingRecordResponse,
 } from "../../v2/api-types.ts";
 
 const API_TOKEN_HEADER = "X-Deep-Dive-Token";
@@ -80,10 +86,22 @@ function withV2AuthHeaders(init: RequestInit = {}): RequestInit {
 
 export class V2ApiError extends Error {
   readonly status: number;
+  readonly detail?: string;
+  readonly stderrTail?: string;
+  readonly stdoutTail?: string;
+  readonly exitCode?: number;
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    extra?: { detail?: string; stderrTail?: string; stdoutTail?: string; exitCode?: number },
+  ) {
     super(message);
     this.status = status;
+    if (extra?.detail !== undefined) this.detail = extra.detail;
+    if (extra?.stderrTail !== undefined) this.stderrTail = extra.stderrTail;
+    if (extra?.stdoutTail !== undefined) this.stdoutTail = extra.stdoutTail;
+    if (extra?.exitCode !== undefined) this.exitCode = extra.exitCode;
   }
 }
 
@@ -100,11 +118,21 @@ async function requestV2Json<T>(urlPath: string, init: RequestInit = {}): Promis
     return undefined as T;
   }
   if (!response.ok) {
+    const obj = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : undefined;
     const errorMessage =
-      typeof body === "object" && body !== null && "error" in body && typeof (body as { error: unknown }).error === "string"
-        ? (body as { error: string }).error
+      obj !== undefined && typeof obj.error === "string"
+        ? obj.error
         : `Request failed with status ${response.status}`;
-    throw new V2ApiError(response.status, errorMessage);
+    const detail = obj !== undefined && typeof obj.detail === "string" ? obj.detail : undefined;
+    const stderrTail = obj !== undefined && typeof obj.stderrTail === "string" ? obj.stderrTail : undefined;
+    const stdoutTail = obj !== undefined && typeof obj.stdoutTail === "string" ? obj.stdoutTail : undefined;
+    const exitCode = obj !== undefined && typeof obj.exitCode === "number" ? obj.exitCode : undefined;
+    throw new V2ApiError(response.status, errorMessage, {
+      ...(detail !== undefined ? { detail } : {}),
+      ...(stderrTail !== undefined ? { stderrTail } : {}),
+      ...(stdoutTail !== undefined ? { stdoutTail } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+    });
   }
   return body as T;
 }
@@ -197,6 +225,27 @@ export const removeV2Source = async (id: string, sourceName: string): Promise<V2
   return unwrapProjectState(payload);
 };
 
+export const saveV2SourceSamplingRecord = async (
+  projectId: string,
+  sourceName: string,
+  req: V2UpsertSourceSamplingRecordRequest,
+): Promise<V2UpsertSourceSamplingRecordResponse> => {
+  const body: V2UpsertSourceSamplingRecordRequest = {
+    ...(req.sourceHash !== undefined ? { sourceHash: req.sourceHash } : {}),
+    sampledPopulation: req.sampledPopulation,
+    sampleIdSystem: req.sampleIdSystem,
+    ...(req.sampleIdColumn !== undefined ? { sampleIdColumn: req.sampleIdColumn } : {}),
+    cohortId: req.cohortId,
+  };
+  return requestV2Json<V2UpsertSourceSamplingRecordResponse>(
+    `${v2ProjectPath(projectId)}/sources/${encodeURIComponent(sourceName)}/sampling-record`,
+    {
+      method: "PUT",
+      body: JSON.stringify(body),
+    },
+  );
+};
+
 export const readNewV2Sources = async (
   id: string,
   sourceNames: string[],
@@ -252,6 +301,65 @@ export const dismissV2Claim = async (
     },
   );
   return unwrapProjectState(payload);
+};
+
+export const restoreV2Claim = async (
+  projectId: string,
+  claimId: string,
+  req?: V2RestoreClaimRequest,
+): Promise<V2ProjectStateResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/claims/${encodeURIComponent(claimId)}/restore`,
+    {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export const confirmV2ClaimWording = async (
+  projectId: string,
+  claimId: string,
+  req: V2ConfirmClaimWordingRequest & { expectedBasis: string },
+): Promise<V2ProjectStateResponse> => {
+  const expectedBasis = req.expectedBasis.trim();
+  if (expectedBasis === "") {
+    throw new Error("expectedBasis is required to confirm claim wording.");
+  }
+  const payload = await requestV2Json<V2ProjectStateResponse | { state: V2ProjectStateResponse }>(
+    `${v2ProjectPath(projectId)}/claims/${encodeURIComponent(claimId)}/confirm-wording`,
+    {
+      method: "POST",
+      body: JSON.stringify({ expectedBasis }),
+    },
+  );
+  return unwrapProjectState(payload);
+};
+
+export interface V2RefreshQuestionAnswerResponse {
+  state: V2ProjectStateResponse;
+  clearedStaleReason?: boolean;
+  synthesisError?: string;
+  stopped?: boolean;
+}
+
+export const refreshV2QuestionAnswer = async (
+  projectId: string,
+  questionId: string,
+  req?: V2RefreshQuestionAnswerRequest,
+): Promise<V2RefreshQuestionAnswerResponse> => {
+  const payload = await requestV2Json<V2ProjectStateResponse | V2RefreshQuestionAnswerResponse>(
+    `${v2ProjectPath(projectId)}/questions/${encodeURIComponent(questionId)}/refresh-answer`,
+    {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    },
+  );
+  if ("state" in payload && typeof payload.state === "object" && payload.state !== null) {
+    return payload;
+  }
+  return { state: payload as V2ProjectStateResponse };
 };
 
 export const selectV2Question = async (
@@ -645,6 +753,7 @@ export function subscribeV2ProjectEvents(
   id: string,
   onState: (state: V2ProjectStateResponse) => void,
   onError?: (error: Event) => void,
+  onProgress?: (progress: V2ProgressSseEvent) => void,
 ): () => void {
   const url = `${v2ProjectPath(id)}/events`;
   const source = new EventSource(url);
@@ -661,14 +770,37 @@ export function subscribeV2ProjectEvents(
     }
   };
 
+  const handleProgress = (event: MessageEvent) => {
+    if (onProgress === undefined || typeof event.data !== "string" || event.data.trim() === "") return;
+    try {
+      const parsed = JSON.parse(event.data) as Partial<V2ProgressSseEvent>;
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        typeof parsed.revision === "number" &&
+        Array.isArray(parsed.activeRuns)
+      ) {
+        onProgress({
+          ...(typeof parsed.runId === "string" ? { runId: parsed.runId } : {}),
+          revision: parsed.revision,
+          activeRuns: parsed.activeRuns,
+        });
+      }
+    } catch {
+      // Ignore malformed progress frames.
+    }
+  };
+
   source.onmessage = handleMessage;
   source.addEventListener("state", handleMessage as EventListener);
+  source.addEventListener("progress", handleProgress as EventListener);
   source.onerror = (event) => {
     onError?.(event);
   };
 
   return () => {
     source.removeEventListener("state", handleMessage as EventListener);
+    source.removeEventListener("progress", handleProgress as EventListener);
     source.close();
   };
 }

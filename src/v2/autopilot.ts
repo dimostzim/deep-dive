@@ -6,12 +6,16 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type {
-  IngestAgentProposalResult,
-  StartSearchRunOptions,
-  V2AgentRunner,
-  V2LaunchedRun,
-  V2SearchSessionBudget,
+import {
+  DeterministicBreakItConflictError,
+  extractCheckSlotDiscriminator,
+  getDeterministicBreakItSlotDiscriminator,
+  mergePreservedDeterministicBreakItParams,
+  type IngestAgentProposalResult,
+  type StartSearchRunOptions,
+  type V2AgentRunner,
+  type V2LaunchedRun,
+  type V2SearchSessionBudget,
 } from "./agent-runner.ts";
 import type {
   V2AutopilotConfig,
@@ -46,7 +50,7 @@ import {
   hasOpenDirectionBrief,
   renderDraftMarkdown,
 } from "./draft-renderer.ts";
-import { evaluateProject } from "./evaluator.ts";
+import { computeSupersededCheckIdsForClaim, computeTargetCheckRunHash, evaluateProject } from "./evaluator.ts";
 import { hasAttemptedSearchGap, readSearchState, type ProjectSearchState } from "./search-log.ts";
 import {
   createFullAutoSnapshot,
@@ -66,9 +70,11 @@ import {
   DEFAULT_QUESTION_ID,
   getClaimQuestionIds,
   getNormalizedProjectQuestions,
+  readCheckParams,
   readOnDiskCheckHashes,
   readProject,
   resolveSafeProjectPath,
+  sha256File,
   sha256Text,
   updateProjectMeta,
   withProjectLock,
@@ -81,6 +87,9 @@ import {
 } from "./tracked-changes.ts";
 import type {
   Check,
+  CheckFreshness,
+  CheckRole,
+  Claim,
   ClaimRelevanceRole,
   DirectionAnswer,
   DraftProject,
@@ -98,6 +107,7 @@ export const MAX_AUTOPILOT_RUNS = 50;
 export const STOP_TEARDOWN_TIMEOUT_MS = 5_000;
 export const MAX_FULL_AUTO_LIVE_CLAIMS = 6;
 const MAX_CONSECUTIVE_ERRORS = 2;
+const MAX_RETRIES_PER_CLAIM_KIND = 2;
 const DRAFT_MD_FILE = "DRAFT.md";
 const SOURCES_DIR = "sources";
 
@@ -184,6 +194,9 @@ type PlannedAction =
       kind: "deterministic-break-it";
       claim: EvaluatedClaim;
       planned: PlannedBreakIt;
+      targetCheckId: string;
+      expectedTargetRunHash: string;
+      supersedesCheckId?: string;
       key: string;
       label: string;
     }
@@ -384,20 +397,159 @@ export function computeDeterministicBreakItHashes(planned: PlannedBreakIt): {
   return { scriptHash, paramsHash };
 }
 
-function claimHasMatchingCheckHashes(
-  evaluatedClaim: EvaluatedClaim,
-  project: DraftProject,
-  scriptHash: string,
-  paramsHash: string,
+export function collectPlannedBreakItDeclaredInputs(planned: PlannedBreakIt): string[] {
+  const inputs: string[] = [];
+  const addInput = (raw: unknown): void => {
+    if (typeof raw !== "string" || raw.trim().length === 0) return;
+    const trimmed = raw.trim();
+    const stripped = trimmed.startsWith(`${SOURCES_DIR}/`) ? trimmed.slice(SOURCES_DIR.length + 1) : trimmed;
+    const safeRel = assertSafeRelativePath(stripped, "declaredInput");
+    if (!inputs.includes(safeRel)) {
+      inputs.push(safeRel);
+    }
+  };
+  addInput(planned.sourceFile);
+  if (planned.kind === "negative-control" && planned.params.control_csv !== undefined) {
+    addInput(planned.params.control_csv);
+  }
+  return inputs;
+}
+
+function inputHashesEqual(
+  actual: Readonly<Record<string, string>>,
+  expected: Readonly<Record<string, string>>,
 ): boolean {
-  for (const link of evaluatedClaim.claim.evidence) {
-    const check = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
-    if (!check?.lastRun) continue;
-    if (check.lastRun.scriptHash === scriptHash && check.lastRun.paramsHash === paramsHash) {
-      return true;
+  const actualKeys = Object.keys(actual);
+  const expectedKeys = Object.keys(expected);
+  if (actualKeys.length !== expectedKeys.length) return false;
+  for (const key of expectedKeys) {
+    if (!Object.hasOwn(actual, key) || actual[key] !== expected[key]) {
+      return false;
     }
   }
-  return false;
+  return true;
+}
+
+export function deterministicCheckMatchesKind(check: Check, kind: BreakItCheckType): boolean {
+  if (check.builtInBreakItKind === kind) {
+    return true;
+  }
+  if (check.supersedesMeta?.kind === kind) {
+    return true;
+  }
+  if (check.result?.details?.break_it_kind === kind) {
+    return true;
+  }
+  if (check.lastRun?.scriptHash === sha256Text(createBreakItScript(kind))) {
+    return true;
+  }
+  return check.id.startsWith(`breakit-${kind}-`);
+}
+
+function getDeterministicBreakItSlotTitle(planned: PlannedBreakIt): string {
+  switch (planned.kind) {
+    case "leave-one-group-out":
+      return `Leave-one-group-out (${String(planned.params.group_column ?? "")})`;
+    case "cutoff-sweep":
+      return `Cutoff sweep (${String(planned.params.threshold_column ?? "")})`;
+    case "duplicate-rows":
+      return `Duplicate rows check (${String(planned.params.id_column ?? "")})`;
+    case "label-permutation":
+      return `Label permutation (${String(planned.params.n_permutations ?? 1000)} perms)`;
+    case "negative-control":
+      return `Negative control (${String(planned.params.control_label ?? "")})`;
+    case "subgroup-reversal":
+      return `Subgroup reversal (${String(planned.params.stratum_column ?? "")})`;
+  }
+}
+
+function isPapersOnlySources(sources: readonly V2SourceInfo[]): boolean {
+  return sources.every(
+    (s) => s.kind === "pdf" || (s.fileKind !== undefined && s.fileKind !== "tabular" && s.fileKind !== "binary-data"),
+  );
+}
+
+export function hasFreshMatchingDeterministicBreakIt(
+  claim: Claim,
+  project: DraftProject,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+  expected: {
+    scriptHash: string;
+    paramsHash: string;
+    expectedInputHashes: Readonly<Record<string, string>>;
+    expectedTargetRunHash?: string;
+    kind?: BreakItCheckType;
+    targetCheckId?: string;
+    slotTitle?: string;
+  },
+): boolean {
+  const supersededIds = computeSupersededCheckIdsForClaim(claim, project.checks, checkFreshness);
+  return claim.evidence.some((link) => {
+    if (supersededIds.has(link.checkId)) return false;
+    const linked = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+    if (!linked?.lastRun) return false;
+    if (linked.verdict === "failed") return false;
+    if (checkFreshness[linked.id]?.isStale === true) return false;
+    if (linked.lastRun.scriptHash !== expected.scriptHash) return false;
+    if (!inputHashesEqual(linked.lastRun.inputHashes, expected.expectedInputHashes)) return false;
+    if (expected.expectedTargetRunHash !== undefined && linked.targetCheckRunHash !== expected.expectedTargetRunHash) {
+      return false;
+    }
+    if (linked.lastRun.paramsHash === expected.paramsHash) {
+      return true;
+    }
+    if (expected.kind !== undefined && expected.targetCheckId !== undefined && linked.targetCheckId === expected.targetCheckId) {
+      if (
+        expected.kind === "label-permutation" ||
+        expected.kind === "duplicate-rows" ||
+        expected.kind === "cutoff-sweep"
+      ) {
+        return true;
+      }
+      if (expected.slotTitle !== undefined && linked.title === expected.slotTitle) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+export function findSupersedableDeterministicCheckId(
+  project: DraftProject,
+  claim: Claim,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+  criteria: {
+    role: CheckRole;
+    kind: BreakItCheckType;
+    targetCheckId: string;
+    slotDiscriminator?: string;
+    paramsByCheckId?: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+  },
+): string | undefined {
+  const supersededIds = computeSupersededCheckIdsForClaim(claim, project.checks, checkFreshness);
+  for (let i = claim.evidence.length - 1; i >= 0; i -= 1) {
+    const link = claim.evidence[i]!;
+    if (link.role !== criteria.role) continue;
+    if (supersededIds.has(link.checkId)) continue;
+    const linked = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+    if (!linked || linked.kind !== "data") continue;
+    const isStale = checkFreshness[linked.id]?.isStale === true || linked.verdict === "stale";
+    const isFailed = linked.verdict === "failed";
+    const isSourceRemoved = linked.sourceRemovedFiles !== undefined && linked.sourceRemovedFiles.length > 0;
+    if (!isFailed && !isStale && !isSourceRemoved) continue;
+    if (!deterministicCheckMatchesKind(linked, criteria.kind)) continue;
+    if ((linked.targetCheckId ?? undefined) !== criteria.targetCheckId) continue;
+    if (criteria.slotDiscriminator !== undefined) {
+      const linkedSlot = extractCheckSlotDiscriminator(
+        linked,
+        criteria.kind,
+        criteria.paramsByCheckId?.get(linked.id),
+      );
+      if (linkedSlot !== criteria.slotDiscriminator) continue;
+    }
+    return linked.id;
+  }
+  return undefined;
 }
 
 function extractMarkerTokens(text: string): Set<string> {
@@ -719,23 +871,90 @@ function pickNextAction(
   );
 }
 
+function countActiveDeterministicBreakItsForClaim(
+  claim: Claim,
+  project: DraftProject,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+): number {
+  const supersededIds = computeSupersededCheckIdsForClaim(claim, project.checks, checkFreshness);
+  let count = 0;
+  for (const link of claim.evidence) {
+    if (supersededIds.has(link.checkId)) continue;
+    if (link.role !== "break-it" && link.role !== "control") continue;
+    const check = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+    if (!check || check.kind !== "data") continue;
+    if (check.verdict === "failed") continue;
+    if (checkFreshness[check.id]?.isStale === true) continue;
+    const isDet =
+      check.builtInBreakItKind !== undefined ||
+      (check.lastRun !== undefined && DETERMINISTIC_SCRIPT_HASHES.has(check.lastRun.scriptHash));
+    if (isDet) count += 1;
+  }
+  return count;
+}
+
 async function pickDeterministicBreakItForClaims(
   projectDir: string,
   evaluated: EvaluatedProject,
   candidates: readonly EvaluatedClaim[],
   attemptedKeys: ReadonlySet<string>,
   profileCache: Map<string, CsvProfile | null>,
+  sessionDetRunsByClaimId?: ReadonlyMap<string, number>,
 ): Promise<PlannedAction | null> {
   const project = evaluated.project;
-  for (const claim of candidates) {
+  const sourceHashCache = new Map<string, string | null>();
+  const getSourceHash = async (relSource: string): Promise<string | undefined> => {
+    const cached = sourceHashCache.get(relSource);
+    if (cached !== undefined) return cached ?? undefined;
+    try {
+      const safeRel = assertSafeRelativePath(relSource, "declaredInput");
+      const fullPath = await resolveSafeProjectPath(projectDir, `${SOURCES_DIR}/${safeRel}`, "declaredInput");
+      const hash = await sha256File(fullPath);
+      sourceHashCache.set(relSource, hash);
+      return hash;
+    } catch {
+      sourceHashCache.set(relSource, null);
+      return undefined;
+    }
+  };
+
+  // SF Full Auto: distribute deterministic stress-test runs round-robin across eligible findings
+  // by prioritizing findings with the fewest completed/attempted deterministic runs first.
+  const orderedCandidates = candidates
+    .map((claim, idx) => ({
+      claim,
+      idx,
+      score: Math.max(
+        countActiveDeterministicBreakItsForClaim(claim.claim, project, evaluated.checkFreshness),
+        sessionDetRunsByClaimId?.get(claim.claim.id) ?? 0,
+      ),
+    }))
+    .sort((a, b) => a.score - b.score || a.idx - b.idx)
+    .map((entry) => entry.claim);
+
+  const checkParamsCache = new Map<string, Readonly<Record<string, unknown>> | null>();
+  const getCheckParamsCached = async (checkId: string): Promise<Readonly<Record<string, unknown>> | undefined> => {
+    const cached = checkParamsCache.get(checkId);
+    if (cached !== undefined) return cached ?? undefined;
+    const loaded = await readCheckParams(projectDir, checkId).catch(() => undefined);
+    checkParamsCache.set(checkId, loaded ?? null);
+    return loaded;
+  };
+
+  for (const claim of orderedCandidates) {
     if (!isLiveClaim(claim) || getEffectiveNeedsData(claim, project.checks) !== undefined) continue;
-    if (claim.primaryStatus !== "observed" && claim.primaryStatus !== "replicated") continue;
+    const eligibleStatus =
+      claim.primaryStatus === "observed" ||
+      claim.primaryStatus === "replicated" ||
+      (claim.primaryStatus === "stale" && claim.predicates.S && !claim.predicates.D);
+    if (!eligibleStatus) continue;
 
     const supportingChecks: Check[] = [];
     const seenCheckIds = new Set<string>();
     for (const checkId of claim.supportingCheckIds) {
       if (seenCheckIds.has(checkId)) continue;
       seenCheckIds.add(checkId);
+      if (evaluated.checkFreshness[checkId]?.isStale === true) continue;
       const check = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
       if (check && check.kind === "data" && check.design !== undefined) {
         supportingChecks.push(check);
@@ -759,25 +978,138 @@ async function pickDeterministicBreakItForClaims(
       }
       if (profile === null) continue;
 
+      const expectedTargetRunHash = computeTargetCheckRunHash(check);
+      if (expectedTargetRunHash === undefined) continue;
       const plannedList = planDeterministicBreakIts(design, profile);
       for (const planned of plannedList) {
-        let hashes: { scriptHash: string; paramsHash: string };
+        const checkRole: CheckRole = planned.kind === "negative-control" ? "control" : "break-it";
+        const plannedSlotDiscriminator = getDeterministicBreakItSlotDiscriminator(planned.kind, planned.params);
+        const candidateParamsByCheckId = new Map<string, Readonly<Record<string, unknown>>>();
+        for (const link of claim.claim.evidence) {
+          const linked = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+          if (!linked || linked.kind !== "data") continue;
+          if (!deterministicCheckMatchesKind(linked, planned.kind)) continue;
+          if ((linked.targetCheckId ?? undefined) !== check.id) continue;
+          const isStale = evaluated.checkFreshness[linked.id]?.isStale === true || linked.verdict === "stale";
+          const isFailed = linked.verdict === "failed";
+          const isSourceRemoved = linked.sourceRemovedFiles !== undefined && linked.sourceRemovedFiles.length > 0;
+          if (!isFailed && !isStale && !isSourceRemoved) continue;
+          const loaded = await getCheckParamsCached(linked.id);
+          if (loaded !== undefined) {
+            candidateParamsByCheckId.set(linked.id, loaded);
+          }
+        }
+        const supersedesCheckId = findSupersedableDeterministicCheckId(
+          project,
+          claim.claim,
+          evaluated.checkFreshness,
+          {
+            role: checkRole,
+            kind: planned.kind,
+            targetCheckId: check.id,
+            ...(plannedSlotDiscriminator !== undefined ? { slotDiscriminator: plannedSlotDiscriminator } : {}),
+            paramsByCheckId: candidateParamsByCheckId,
+          },
+        );
+        const oldCheck =
+          supersedesCheckId !== undefined && Object.hasOwn(project.checks, supersedesCheckId)
+            ? project.checks[supersedesCheckId]
+            : undefined;
+        const oldParams =
+          supersedesCheckId !== undefined
+            ? candidateParamsByCheckId.get(supersedesCheckId) ?? (await getCheckParamsCached(supersedesCheckId))
+            : undefined;
+        const targetDesignChanged =
+          oldCheck?.targetCheckRunHash !== undefined && oldCheck.targetCheckRunHash !== expectedTargetRunHash;
+        let mergedParams: Record<string, unknown>;
         try {
-          hashes = computeDeterministicBreakItHashes(planned);
+          mergedParams = mergePreservedDeterministicBreakItParams(
+            planned.kind,
+            oldParams,
+            planned.params,
+            targetDesignChanged,
+            profile,
+          );
+        } catch (mergeErr) {
+          console.warn(
+            `[autopilot] skipping ${planned.kind} on ${claim.claim.id} (target ${check.id}): ${mergeErr instanceof Error ? mergeErr.message : String(mergeErr)}`,
+          );
+          continue;
+        }
+        const effectivePlanned: PlannedBreakIt = { ...planned, params: mergedParams };
+
+        let hashes: { scriptHash: string; paramsHash: string };
+        let declaredInputs: string[];
+        try {
+          hashes = computeDeterministicBreakItHashes(effectivePlanned);
+          declaredInputs = collectPlannedBreakItDeclaredInputs(effectivePlanned);
         } catch {
           continue;
         }
-        const key = `det-break-it:${claim.claim.id}:${hashes.scriptHash}:${hashes.paramsHash}`;
+        const expectedInputHashes: Record<string, string> = {};
+        let allInputsHashed = true;
+        for (const inp of declaredInputs) {
+          const h = await getSourceHash(inp);
+          if (h === undefined) {
+            allInputsHashed = false;
+            break;
+          }
+          expectedInputHashes[inp] = h;
+        }
+        if (!allInputsHashed) continue;
+
+        const key = `det-break-it:${claim.claim.id}:${check.id}:${expectedTargetRunHash}:${hashes.scriptHash}:${hashes.paramsHash}`;
         if (attemptedKeys.has(key)) continue;
-        if (claimHasMatchingCheckHashes(claim, project, hashes.scriptHash, hashes.paramsHash)) {
+        if (
+          hasFreshMatchingDeterministicBreakIt(claim.claim, project, evaluated.checkFreshness, {
+            scriptHash: hashes.scriptHash,
+            paramsHash: hashes.paramsHash,
+            expectedInputHashes,
+            expectedTargetRunHash,
+            kind: effectivePlanned.kind,
+            targetCheckId: check.id,
+            slotTitle: getDeterministicBreakItSlotTitle(effectivePlanned),
+          })
+        ) {
+          continue;
+        }
+        const effectiveSlotDiscriminator = getDeterministicBreakItSlotDiscriminator(
+          effectivePlanned.kind,
+          effectivePlanned.params,
+        );
+        const supersededIds = computeSupersededCheckIdsForClaim(
+          claim.claim,
+          project.checks,
+          evaluated.checkFreshness,
+        );
+        const priorFailedForSlot = claim.claim.evidence.filter((link) => {
+          if (supersededIds.has(link.checkId)) return false;
+          const linked = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+          if (!linked || linked.verdict !== "failed") return false;
+          if (!deterministicCheckMatchesKind(linked, effectivePlanned.kind)) return false;
+          if ((linked.targetCheckId ?? undefined) !== check.id) return false;
+          if (effectiveSlotDiscriminator !== undefined) {
+            const linkedSlot = extractCheckSlotDiscriminator(
+              linked,
+              effectivePlanned.kind,
+              candidateParamsByCheckId.get(linked.id),
+            );
+            if (linkedSlot !== effectiveSlotDiscriminator) return false;
+          }
+          return true;
+        }).length;
+        if (priorFailedForSlot >= MAX_RETRIES_PER_CLAIM_KIND) {
           continue;
         }
         return {
           kind: "deterministic-break-it",
           claim,
-          planned,
+          planned: effectivePlanned,
+          targetCheckId: check.id,
+          expectedTargetRunHash,
+          ...(supersedesCheckId !== undefined ? { supersedesCheckId } : {}),
           key,
-          label: `Deterministic check: ${planned.label}`,
+          label: `Deterministic check: ${effectivePlanned.label}`,
         };
       }
     }
@@ -986,6 +1318,7 @@ async function pickNextFullAutoAction(
   scope: V2AutopilotScope,
   attemptedKeys: ReadonlySet<string>,
   webSearch?: WebSearchLoopContext,
+  sessionDetRunsByClaimId?: ReadonlyMap<string, number>,
 ): Promise<PlannedAction | null> {
   const liveClaims = sortClaimsByRelevance(evaluated.claims.filter(isLiveClaim));
   const project = evaluated.project;
@@ -1077,13 +1410,21 @@ async function pickNextFullAutoAction(
     if (plannedTestsAction) return plannedTestsAction;
   }
 
-  // a. Deterministic Break-It first on live observed/replicated claims with valid design (ranked by relevance).
+  const detBreakItCandidates = scopedClaims.filter(
+    (c) =>
+      (c.primaryStatus === "observed" ||
+        c.primaryStatus === "replicated" ||
+        (c.primaryStatus === "stale" && c.predicates.S && !c.predicates.D)) &&
+      getEffectiveNeedsData(c, project.checks) === undefined,
+  );
+  // a. Deterministic Break-It first on live observed/replicated (or fresh-primary stale-audit) claims with valid design.
   const detBreakIt = await pickDeterministicBreakItForClaims(
     projectDir,
     evaluated,
-    supportedLive,
+    detBreakItCandidates,
     attemptedKeys,
     profileCache,
+    sessionDetRunsByClaimId,
   );
   if (detBreakIt) return detBreakIt;
 
@@ -1169,6 +1510,7 @@ export async function applyFullAutoPolicies(
     const acceptedChangeIds: string[] = [];
     const rejectedUnresolvedIds: string[] = [];
     const rejectedPolicyIds: string[] = [];
+    let projectMutated = false;
 
     for (const changeId of pendingIds) {
       const change = currentProject.trackedChanges.find((c) => c.id === changeId);
@@ -1202,8 +1544,12 @@ export async function applyFullAutoPolicies(
         if (
           applied.acceptedChangeIds.length > 0 ||
           applied.rejectedUnresolvedIds.length > 0 ||
-          applied.rejectedPolicyIds.length > 0
+          applied.rejectedPolicyIds.length > 0 ||
+          applied.project !== currentProject
         ) {
+          if (applied.project !== currentProject) {
+            projectMutated = true;
+          }
           currentProject = applied.project;
           if (options?.questionId !== undefined && applied.acceptedChangeIds.length > 0) {
             const acceptedAddClaimIds = new Set<string>();
@@ -1236,7 +1582,12 @@ export async function applyFullAutoPolicies(
       }
     }
 
-    if (acceptedChangeIds.length > 0 || rejectedUnresolvedIds.length > 0 || rejectedPolicyIds.length > 0) {
+    if (
+      projectMutated ||
+      acceptedChangeIds.length > 0 ||
+      rejectedUnresolvedIds.length > 0 ||
+      rejectedPolicyIds.length > 0
+    ) {
       await writeProject(projectDir, currentProject);
       const draftPath = await resolveSafeProjectPath(projectDir, DRAFT_MD_FILE, DRAFT_MD_FILE);
       await writeTextAtomic(draftPath, renderDraftMarkdown(currentEval));
@@ -1559,6 +1910,7 @@ export class V2AutopilotController extends EventEmitter {
     const { projectId, projectDir, config, mode } = session;
     const signal = session.abortController.signal;
     const attemptedKeys = new Set<string>();
+    const sessionDetRunsByClaimId = new Map<string, number>();
     const activeQuestionId = config.questionId ?? DEFAULT_QUESTION_ID;
     const beforeScoped = filterEvaluatedToQuestion(before, activeQuestionId);
     const hadInitialCompeting = hasCompetingGroups(beforeScoped);
@@ -1589,13 +1941,15 @@ export class V2AutopilotController extends EventEmitter {
         const currentHashes = await raceWithAbort(readOnDiskCheckHashes(projectDir, currentProject), signal);
         const currentEval = evaluateProject(currentProject, currentHashes);
         const [sources, searchState] = await raceWithAbort(
-          Promise.all([this.agentRunner.inspectSourcesQuick(projectDir), readSearchState(projectDir)]),
+          Promise.all([
+            this.agentRunner.inspectSourcesQuick(projectDir, { fetchedSources: currentProject.fetchedSources ?? [] }),
+            readSearchState(projectDir),
+          ]),
           signal,
         );
         if (signal.aborted) break;
 
-        const localDataSources = sources.filter((s) => s.kind !== "pdf");
-        const isPapersOnly = localDataSources.length === 0;
+        const isPapersOnly = isPapersOnlySources(sources);
         const allowWebSearch = config.allowWebSearch !== false && searchState.allowWebSearch === true;
         const webSearchCtx: WebSearchLoopContext = {
           allowWebSearch,
@@ -1701,7 +2055,14 @@ export class V2AutopilotController extends EventEmitter {
             action = pickNextPapersOnlyAction(scopedEval, config.scope, sources, attemptedKeys, webSearchCtx);
           } else {
             action = await raceWithAbort(
-              pickNextFullAutoAction(projectDir, scopedEval, config.scope, attemptedKeys, webSearchCtx),
+              pickNextFullAutoAction(
+                projectDir,
+                scopedEval,
+                config.scope,
+                attemptedKeys,
+                webSearchCtx,
+                sessionDetRunsByClaimId,
+              ),
               signal,
             );
             if (signal.aborted) break;
@@ -1764,6 +2125,8 @@ export class V2AutopilotController extends EventEmitter {
         // Execute zero-LLM deterministic Break-It directly without consuming LLM provider quota.
         if (action.kind === "deterministic-break-it") {
           attemptedKeys.add(action.key);
+          const detClaimId = action.claim.claim.id;
+          sessionDetRunsByClaimId.set(detClaimId, (sessionDetRunsByClaimId.get(detClaimId) ?? 0) + 1);
           session.status.currentStep = action.label;
           this.emit("changed", projectId);
 
@@ -1772,15 +2135,18 @@ export class V2AutopilotController extends EventEmitter {
             // subprocess cleanly and settles BEFORE session teardown/finalization/undo (no late commits).
             await this.agentRunner.runDeterministicBreakIt(
               projectDir,
-              action.claim.claim.id,
+              detClaimId,
               {
                 mode: "deterministic",
                 deterministicKind: action.planned.kind,
                 sourceFile: action.planned.sourceFile,
                 params: action.planned.params,
+                targetCheckId: action.targetCheckId,
+                ...(action.supersedesCheckId !== undefined ? { supersedesCheckId: action.supersedesCheckId } : {}),
               },
               {
                 actor: "agent",
+                expectedTargetRunHash: action.expectedTargetRunHash,
                 signal,
                 deadlineMs,
               },
@@ -1790,6 +2156,19 @@ export class V2AutopilotController extends EventEmitter {
               break;
             }
             const errMsg = err instanceof Error ? err.message : String(err);
+            if (err instanceof DeterministicBreakItConflictError) {
+              console.warn(
+                `[autopilot] deterministic Break-It conflict (${err.code}) on ${detClaimId} (${action.planned.kind}): ${errMsg}`,
+              );
+              if (err.code === "target-check-changed") {
+                // Allow clean replanning against the updated target check on the next iteration.
+                attemptedKeys.delete(action.key);
+              }
+            } else {
+              console.warn(
+                `[autopilot] deterministic Break-It error on ${detClaimId} (${action.planned.kind}): ${errMsg}`,
+              );
+            }
             consecutiveErrors += 1;
             lastRunError = errMsg;
             session.status.currentStep = `Check error: ${errMsg}`;
@@ -2138,19 +2517,21 @@ export class V2AutopilotController extends EventEmitter {
           }
         }
 
-        const [postProject, postSources, postSearchState] = await raceWithAbort(
+        const [postProject, postSearchState] = await raceWithAbort(
+          Promise.all([readProject(projectDir), readSearchState(projectDir)]),
+          signal,
+        );
+        const [postSources, postHashes] = await raceWithAbort(
           Promise.all([
-            readProject(projectDir),
-            this.agentRunner.inspectSourcesQuick(projectDir),
-            readSearchState(projectDir),
+            this.agentRunner.inspectSourcesQuick(projectDir, { fetchedSources: postProject.fetchedSources ?? [] }),
+            readOnDiskCheckHashes(projectDir, postProject),
           ]),
           signal,
         );
-        const postHashes = await raceWithAbort(readOnDiskCheckHashes(projectDir, postProject), signal);
         const postEval = evaluateProject(postProject, postHashes);
         const postScopedEval = filterEvaluatedToQuestion(postEval, activeQuestionId);
         const postLiveClaims = postScopedEval.claims.filter(isLiveClaim);
-        const postIsPapersOnly = postSources.every((s) => s.kind !== "csv" && s.kind !== "tsv");
+        const postIsPapersOnly = isPapersOnlySources(postSources);
         const postAllowWebSearch = config.allowWebSearch !== false && postSearchState.allowWebSearch === true;
         const postWebSearchCtx: WebSearchLoopContext = {
           allowWebSearch: postAllowWebSearch,

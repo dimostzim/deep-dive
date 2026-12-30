@@ -1,7 +1,6 @@
 // The one interface behind which every agent program is driven.
 
 import type { ProviderLimitsReport } from "../shared/api.ts";
-import type { MemoryFileKind } from "../shared/board-memory.ts";
 
 export interface AgentModel {
   name: string;
@@ -34,22 +33,26 @@ export interface RunRequest {
   uvPath: string;
   /** The app's installed copy of the PDF tools it carries, which shell commands run and no run may write to; absent when the PATH provides them. */
   pdfToolsFolder?: string;
-  /** Number of lines in interaction-log.jsonl when this run started, matching the run instruction's upper bound. */
-  interactionLogLines?: number;
-  /** Card ids currently being handled by parallel targeted runs when this general run started; the general run must leave them untouched. */
-  activeTargetedCardIds?: string[];
   /**
-   * Extra app-private folders (outside the board folder) that ONLY this run's OS sandbox may write to (e.g. memory
+   * Extra app-private folders (outside the project folder) that ONLY this run's OS sandbox may write to (e.g. proposal
    * staging). A spare session pre-started after the run does not get them, so a run that gets them never takes a spare.
    */
   extraWritableFolders?: string[];
-  /** Run-specific candidate file paths (inside `extraWritableFolders`) where an authorized memory writer submits rewrites. */
-  memoryCandidatePaths?: Partial<Record<MemoryFileKind, string>>;
   /**
    * Whether built-in web search and web fetch tools are enabled for this run (default `true` when omitted).
    * Setting `false` disables built-in web tools while leaving local sandboxed tooling intact.
    */
   webAccess?: boolean;
+  /**
+   * Optional folders that the agent program / OS sandbox must deny reading during this run
+   * (for example, raw project storage while running `webAccess: true` discovery outside the project folder).
+   */
+  denyReadFolders?: string[];
+  /**
+   * When true, this run uses a one-shot/disposable workspace and must neither adopt an existing hot spare
+   * nor pre-warm a replacement hot spare after finishing.
+   */
+  disableHotSpare?: boolean;
 }
 
 export interface AgentRun {

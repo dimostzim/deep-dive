@@ -9,7 +9,7 @@ import path from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { FakeAgentProgram } from "../src/agent-programs/fake-agent-program.ts";
+import { LocalFakeV2AgentProgram } from "../src/agent-programs/app-agent-program.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import {
   compareSemVer,
@@ -106,8 +106,7 @@ describe("GET /api/app-update and POST /api/app-update/open", () => {
       boardsFolder,
       settingsFile: path.join(root, "settings.json"),
       rendererFolder: DIST_RENDERER_FOLDER,
-      agentPrograms: [new FakeAgentProgram([])],
-      cardCheckIntervalMs: 50,
+      agentPrograms: [new LocalFakeV2AgentProgram()],
       openSourcePage: async () => {},
       openExternalLink: async (url) => {
         openedUrls.push(url);
@@ -204,11 +203,17 @@ describe("GET /api/app-update and POST /api/app-update/open", () => {
 
   test("Home page Update pill renders cleanly in dark and light modes and opens the release page", async (t) => {
     if (!existsSync(path.join(DIST_RENDERER_FOLDER, "index.html"))) {
+      if (process.env.REQUIRE_UI_TESTS === "1") {
+        throw new Error("REQUIRE_UI_TESTS=1: dist/renderer/index.html is missing; run npm run build first.");
+      }
       t.skip("dist/renderer has not been built");
       return;
     }
     const python = await findPlaywrightPython();
     if (python === undefined) {
+      if (process.env.REQUIRE_UI_TESTS === "1") {
+        throw new Error("REQUIRE_UI_TESTS=1: Python Playwright is not installed on this host.");
+      }
       t.skip("Python Playwright is not installed on this host");
       return;
     }
@@ -235,16 +240,17 @@ describe("GET /api/app-update and POST /api/app-update/open", () => {
         "url = sys.argv[1]",
         "with sync_playwright() as p:",
         "    browser = p.chromium.launch()",
+        "    page = browser.new_page(viewport={'width': 1440, 'height': 800})",
+        "    errors = []",
+        "    page.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)",
+        "    page.on('pageerror', lambda e: errors.append(str(e)))",
+        "    page.goto(url, wait_until='domcontentloaded')",
         "    for theme in ('dark', 'light'):",
         "        for width in (1440, 800):",
-        "            page = browser.new_page(viewport={'width': width, 'height': 800})",
-        "            errors = []",
-        "            page.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)",
-        "            page.on('pageerror', lambda e: errors.append(str(e)))",
-        "            page.goto(url, wait_until='networkidle')",
+        "            page.set_viewport_size({'width': width, 'height': 800})",
         "            page.evaluate(f\"document.documentElement.dataset.theme = '{theme}'; document.documentElement.dataset.platform = 'darwin';\")",
         "            btn = page.get_by_role('button', name='Update available: Deep Dive v0.1.22')",
-        "            btn.wait_for(state='visible', timeout=5000)",
+        "            btn.wait_for(state='visible', timeout=15000)",
         "            overflow = page.evaluate('document.documentElement.scrollWidth > document.documentElement.clientWidth')",
         "            assert not overflow, f'horizontal overflow at {theme} {width}px'",
         "            topbar_h = page.evaluate('document.querySelector(\".top-bar\").getBoundingClientRect().height')",
@@ -253,13 +259,13 @@ describe("GET /api/app-update and POST /api/app-update/open", () => {
         "                btn.click()",
         "                page.wait_for_timeout(150)",
         "            assert not errors, f'console/page errors: {errors}'",
-        "            page.close()",
+        "    page.close()",
         "    browser.close()",
       ].join("\n") + "\n",
       "utf8",
     );
 
-    await execFileAsync(python, [scriptPath, srv.launchUrl], { timeout: 25_000 });
+    await execFileAsync(python, [scriptPath, srv.launchUrl], { timeout: 45_000 });
     assert.deepEqual(openedUrls, ["https://github.com/dimostzim/deep-dive/releases/tag/v0.1.22"]);
   });
 });

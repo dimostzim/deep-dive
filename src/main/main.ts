@@ -6,13 +6,13 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAppAgentPrograms } from "../agent-programs/app-agent-program.ts";
-import { installCarriedPdfTools } from "../server/pdf-tools.ts";
+import { installCarriedPdfTools, prependPdfToolsToPath } from "../server/pdf-tools.ts";
 import { initializeDesktopPath, useProxyFromEnvironment } from "../server/platform.ts";
 import { listUvFolders, pinUvDownload } from "../server/python-environment.ts";
 import { ReleaseChecker } from "../server/release-checker.ts";
 import { SESSION_COOKIE_NAME, startServer } from "../server/server.ts";
 import { readSettings } from "../server/settings-store.ts";
-import { parseHttpUrl } from "../shared/card-record.ts";
+import { parseHttpUrl } from "../shared/url.ts";
 import {
   CHOOSE_EXPORT_FOLDER_CHANNEL,
   CHOOSE_FILES_CHANNEL,
@@ -34,7 +34,6 @@ import {
 // The window paints this colour before its page loads; it matches the page background.
 const WINDOW_BACKGROUNDS = { dark: "#0e1014", light: "#fcfbf8" };
 const WINDOW_ICON = path.join(app.getAppPath(), "dist", "icon.png");
-const CARD_CHECK_INTERVAL_MS = 500;
 const SERVER_CLOSE_TIMEOUT_MS = 5_000;
 /** Extension ID of Chromium's built-in PDF viewer frame inside Electron BrowserWindows with plugins enabled. */
 const CHROMIUM_PDF_VIEWER_EXTENSION_ID = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
@@ -97,20 +96,27 @@ async function openWindow(): Promise<void> {
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
   session.defaultSession.setDevicePermissionHandler(() => false);
-  // An app started from Finder or a Linux desktop launcher gets a minimal PATH; augment it from the login shell and platform install folders.
-  await initializeDesktopPath();
   useProxyFromEnvironment();
   const dataFolder = app.getPath("userData");
-  // The packaged app for Apple Silicon carries the PDF tools and runs them from its data folder; the Intel build, which
-  // is not released, finds them on the PATH.
-  if (app.isPackaged && process.platform === "darwin" && process.arch === "arm64") await installCarriedPdfTools(process.resourcesPath, dataFolder);
-  await mkdir(startupOptions.boardsFolder, { recursive: true });
   const settingsFile = path.join(dataFolder, "settings.json");
   const windowStateFile = path.join(dataFolder, WINDOW_STATE_FILE);
-  const [settings, savedWindowState] = await Promise.all([
+  // The packaged app for Apple Silicon carries the PDF tools and runs them from its data folder; the Intel build, which
+  // is not released, finds them on the PATH.
+  const shouldInstallCarriedPdfTools = app.isPackaged && process.platform === "darwin" && process.arch === "arm64";
+  // An app started from Finder or a Linux desktop launcher gets a minimal PATH; overlap login-shell PATH discovery
+  // with local startup I/O, then prepend carried PDF tools first on PATH once desktop PATH initialization settles.
+  const [, pdfToolsFolder, , settings, savedWindowState] = await Promise.all([
+    initializeDesktopPath(),
+    shouldInstallCarriedPdfTools
+      ? installCarriedPdfTools(process.resourcesPath, dataFolder, { prependToPath: false })
+      : Promise.resolve(undefined),
+    mkdir(startupOptions.boardsFolder, { recursive: true }),
     readSettings(settingsFile),
     readWindowState(windowStateFile, DEFAULT_WINDOW_LIMITS),
   ]);
+  if (pdfToolsFolder !== undefined) {
+    prependPdfToolsToPath(pdfToolsFolder);
+  }
   const restoredWindowState = clampWindowState(savedWindowState, listDisplayWorkAreas(savedWindowState), DEFAULT_WINDOW_LIMITS);
   const allowedExportFolders = new Set<string>();
   const server = await startServer({
@@ -118,7 +124,6 @@ async function openWindow(): Promise<void> {
     settingsFile,
     rendererFolder: path.join(app.getAppPath(), "dist", "renderer"),
     agentPrograms: createAppAgentPrograms(startupOptions.fakeAgentProgram, settings.agentProgramCommands ?? {}, dataFolder),
-    cardCheckIntervalMs: CARD_CHECK_INTERVAL_MS,
     openSourcePage,
     openExternalLink,
     openSignInLink: openExternalLink,

@@ -1,6 +1,7 @@
 // Shared HTTP & SSE API contract for Deep Dive v2 projects (used by both src/v2/server-routes.ts and src/renderer/v2/).
 
 import type { AgentProgramChoice } from "../shared/api.ts";
+import type { DisplayClaimBucket } from "./claim-buckets.ts";
 import type {
   BriefingDiff,
   Check,
@@ -13,17 +14,21 @@ import type {
   DirectionQuestion,
   DirectionQuestionEffect,
   EvaluatedProject,
+  EvidenceSourceKind,
   FetchedSourceRecord,
+  InputFileKind,
   PersistedBriefing,
   PlannedTest,
   PlannedTestRole,
   ProjectDirectionBrief,
   ProjectGuidanceItem,
   ProjectQuestion,
+  QuestionAnswerStaleReason,
   QuestionSuggestion,
   QuestionSuggestionKind,
   RecommendedSourceRecord,
   SearchAttemptRecord,
+  SourceSamplingRecord,
 } from "./types.ts";
 
 export type {
@@ -32,17 +37,27 @@ export type {
   DirectionOption,
   DirectionQuestion,
   DirectionQuestionEffect,
+  DisplayClaimBucket,
+  EvidenceSourceKind,
   FetchedSourceRecord,
+  InputFileKind,
   PersistedBriefing,
   PlannedTest,
   PlannedTestRole,
   ProjectDirectionBrief,
   ProjectQuestion,
+  QuestionAnswerStaleReason,
   QuestionSuggestion,
   QuestionSuggestionKind,
   RecommendedSourceRecord,
   SearchAttemptRecord,
+  SourceSamplingRecord,
 };
+
+export interface V2ProjectIdMismatch {
+  folderId: string;
+  storedId: string;
+}
 
 export interface V2ProjectSummary {
   id: string;
@@ -52,6 +67,10 @@ export interface V2ProjectSummary {
   /** Live evidence-backed findings count (excluding untested hypotheses). */
   findingCount?: number;
   statusCounts: Record<ClaimPrimaryStatus, number>;
+  /** Unified live-claim counts across all user-facing display buckets (each live claim counted once). */
+  displayStatusCounts?: Record<DisplayClaimBucket, number>;
+  /** Present when the project folder slug differs from project.json.id (e.g. a copied project folder). */
+  idMismatch?: V2ProjectIdMismatch;
   pendingChangeCount: number;
   sourceCount: number;
   hasActiveRun: boolean;
@@ -64,11 +83,13 @@ export interface V2SourceInfo {
   name: string;
   sizeBytes: number;
   kind: "pdf" | "csv" | "tsv" | "other";
+  fileKind?: InputFileKind;
   sha256?: string;
   summary?: string;
   columns?: string[];
   origin?: "local" | "fetched";
   fetchedMeta?: FetchedSourceRecord;
+  samplingRecord?: SourceSamplingRecord;
 }
 
 export interface V2FigureItem {
@@ -149,6 +170,12 @@ export interface V2ProjectStateResponse {
   figures: V2FigureItem[];
   activeRuns: V2ActiveRunReport[];
   autopilot: V2AutopilotStatus;
+  /** Unified live-claim counts across all user-facing display buckets (each live claim counted once). */
+  displayStatusCounts?: Record<DisplayClaimBucket, number>;
+  /** Present when the project folder slug differs from project.json.id (e.g. a copied project folder). */
+  idMismatch?: V2ProjectIdMismatch;
+  /** Scientist-confirmed sampling provenance records keyed by source path. */
+  sourceSamplingRecords?: Record<string, SourceSamplingRecord>;
   lastBriefing?: BriefingDiff;
   persistedBriefing?: PersistedBriefing;
   undoAvailable?: boolean;
@@ -262,6 +289,8 @@ export interface V2AskRequest {
   questionId?: string;
   /** When true with claimId, runs ONLY the planner turn to populate editable plannedTests without executing checks. */
   planOnly?: boolean;
+  /** When true with claimId, executes the claim's saved plannedTests directly; when false, always runs the typed prompt instead of saved plannedTests. */
+  runPlannedTests?: boolean;
   /** Explicit per-prompt web search setting from the bottom composer's Web toggle. */
   allowWebSearch?: boolean;
 }
@@ -282,6 +311,12 @@ export interface V2BreakItRequest {
   sourceFile?: string;
   /** Parameters for deterministic Break-It check. */
   params?: Record<string, unknown>;
+  /** Optional primary/target check ID audited by this stress-test. */
+  targetCheckId?: string;
+  /** Optional older failed/stale check ID superseded by this retry. */
+  supersedesCheckId?: string;
+  /** Explicit scientist authorization allowing a failing negative-control check to refute the claim. */
+  refutesClaimOnFailure?: boolean;
   /** Optional active question ID scoping mode === "agent" runs. */
   questionId?: string;
   /** Optional model override for mode === "agent"; defaults to cross-provider selection. */
@@ -400,4 +435,40 @@ export interface V2ResolveDirectionRequest {
   answers?: Record<string, DirectionAnswer>;
   allowWebSearch?: boolean;
   choice?: AgentProgramChoice;
+}
+
+export interface V2UpsertSourceSamplingRecordRequest {
+  /** Expected SHA-256 hash of the source file being confirmed; server verifies against disk. */
+  sourceHash?: string;
+  sampledPopulation: string;
+  sampleIdSystem: string;
+  /** Confirmed column name containing participant/sample IDs in this file version (for tabular data). */
+  sampleIdColumn?: string;
+  cohortId: string;
+}
+
+export interface V2UpsertSourceSamplingRecordResponse {
+  record: SourceSamplingRecord;
+  state: V2ProjectStateResponse;
+  warnings?: string[];
+  idRefreshWarning?: string;
+}
+
+export interface V2RestoreClaimRequest {
+  note?: string;
+}
+
+export interface V2ConfirmClaimWordingRequest {
+  /** Optional expected wording basis hash to reject stale confirmations with 409. */
+  expectedBasis?: string;
+}
+
+export interface V2RefreshQuestionAnswerRequest {
+  choice?: AgentProgramChoice;
+}
+
+export interface V2ProgressSseEvent {
+  runId?: string;
+  revision: number;
+  activeRuns: V2ActiveRunReport[];
 }

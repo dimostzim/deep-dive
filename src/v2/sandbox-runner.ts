@@ -111,6 +111,23 @@ function inferPythonPrefixesUnderHome(resolvedCommand: string, homeDir: string):
   return [...prefixes];
 }
 
+function insertSeatbeltPythonReadRules(profile: string, allowRules: readonly string[]): string {
+  if (allowRules.length === 0) return profile;
+  const block = `\n${allowRules.join("\n")}`;
+  const homeDenyMarker = `(deny file-read* (subpath (param "HOME_DIR")))`;
+  const homeDenyIdx = profile.indexOf(homeDenyMarker);
+  const searchFrom = homeDenyIdx !== -1 ? homeDenyIdx + homeDenyMarker.length : 0;
+  const tail = profile.slice(searchFrom);
+  // Insert after HOME_DIR deny (so Python runtime reads succeed under last-match-wins)
+  // and before any SSH_SOCK_* or literal file-read* socket denies (so socket denies always win).
+  const socketDenyMatch = /\n\(deny (?:network-outbound|file-read\*) \(literal /m.exec(tail);
+  if (socketDenyMatch !== null) {
+    const insertPos = searchFrom + socketDenyMatch.index;
+    return `${profile.slice(0, insertPos)}${block}${profile.slice(insertPos)}`;
+  }
+  return `${profile}${block}`;
+}
+
 function hasRoBind(args: readonly string[], target: string): boolean {
   for (let i = 0; i + 2 < args.length; i += 1) {
     if (args[i] === "--ro-bind" && args[i + 1] === target && args[i + 2] === target) {
@@ -160,29 +177,45 @@ export function createOsSandboxedCommandWrapper(options: OsSandboxWrapperOptions
     const hardenedArgs = [...sandboxed.args];
     const targetPlatform = options.platform ?? process.platform;
     if (sandboxed.isBubblewrap) {
-      // Ensure pythonsFolder (covering v2-env-<hash> and cpython-3.12*) is explicitly ro-bound in bwrap
-      // (skip non-existent paths on live Linux hosts so bwrap does not fail on a missing mount target).
+      // Ensure pythonsFolder (covering v2-env-<hash> and cpython-3.12*) and any non-overlapping
+      // inferred $HOME Python prefixes are explicitly ro-bound in bwrap (skip non-existent paths on
+      // live Linux hosts so bwrap does not fail on a missing mount target).
+      const roCandidates = new Set<string>();
+      const coveredRoots = new Set<string>();
+      if (pythonsFolder !== undefined) {
+        coveredRoots.add(path.resolve(pythonsFolder));
+        if (existsSync(pythonsFolder)) {
+          coveredRoots.add(tryRealpathSync(pythonsFolder));
+        }
+      }
       if (explicitPythons !== undefined && (targetPlatform !== process.platform || existsSync(explicitPythons))) {
-        const roCandidates = new Set<string>([path.resolve(explicitPythons)]);
+        roCandidates.add(path.resolve(explicitPythons));
         if (existsSync(explicitPythons)) {
           roCandidates.add(tryRealpathSync(explicitPythons));
         }
-        const extraRoArgs: string[] = [];
-        for (const candidate of roCandidates) {
-          if (candidate === "/" || isSameOrInside(candidate, realCwd) || isSameOrInside(realCwd, candidate)) {
-            continue;
-          }
-          if (!hasRoBind(hardenedArgs, candidate)) {
-            extraRoArgs.push("--ro-bind", candidate, candidate);
-          }
+      }
+      for (const prefix of [...inferredPrefixes].sort((a, b) => a.length - b.length)) {
+        if (targetPlatform === process.platform && !existsSync(prefix)) continue;
+        const alreadyCovered = [...coveredRoots].some((root) => isSameOrInside(prefix, root));
+        if (alreadyCovered) continue;
+        roCandidates.add(prefix);
+        coveredRoots.add(prefix);
+      }
+      const extraRoArgs: string[] = [];
+      for (const candidate of roCandidates) {
+        if (candidate === "/" || isSameOrInside(candidate, realCwd) || isSameOrInside(realCwd, candidate)) {
+          continue;
         }
-        if (extraRoArgs.length > 0) {
-          const bindIdx = hardenedArgs.indexOf("--bind");
-          if (bindIdx !== -1) {
-            hardenedArgs.splice(bindIdx, 0, ...extraRoArgs);
-          } else {
-            hardenedArgs.unshift(...extraRoArgs);
-          }
+        if (!hasRoBind(hardenedArgs, candidate)) {
+          extraRoArgs.push("--ro-bind", candidate, candidate);
+        }
+      }
+      if (extraRoArgs.length > 0) {
+        const bindIdx = hardenedArgs.indexOf("--bind");
+        if (bindIdx !== -1) {
+          hardenedArgs.splice(bindIdx, 0, ...extraRoArgs);
+        } else {
+          hardenedArgs.unshift(...extraRoArgs);
         }
       }
       // Expose Linux NVIDIA GPU device nodes inside bwrap when present while keeping --unshare-net intact.
@@ -233,12 +266,16 @@ export function createOsSandboxedCommandWrapper(options: OsSandboxWrapperOptions
       }
       let extraIndex = 0;
       const extraParams: string[] = [];
+      const extraAllowRules: string[] = [];
       for (const prefix of inferredPrefixes) {
         const alreadyCovered = [...coveredRoots].some((root) => isSameOrInside(prefix, root));
         if (alreadyCovered) continue;
         const paramName = `V2_PYTHON_READ_${extraIndex++}`;
         extraParams.push("-D", `${paramName}=${prefix}`);
-        hardenedArgs[1] = `${hardenedArgs[1]}\n(allow file-read* (subpath (param "${paramName}")))`;
+        extraAllowRules.push(`(allow file-read* (subpath (param "${paramName}")))`);
+      }
+      if (extraAllowRules.length > 0) {
+        hardenedArgs[1] = insertSeatbeltPythonReadRules(hardenedArgs[1], extraAllowRules);
       }
       if (extraParams.length > 0) {
         hardenedArgs.splice(2, 0, ...extraParams);

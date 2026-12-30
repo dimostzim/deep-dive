@@ -14,6 +14,7 @@ import {
   installedPdfToolsFolder,
   PDF_TOOLS,
   PdfToolsUnavailable,
+  prependPdfToolsToPath,
 } from "../src/server/pdf-tools.ts";
 import { popplerInstallHint } from "../src/server/platform.ts";
 
@@ -222,5 +223,23 @@ test("when the PDF tools cannot be installed into the data folder, the check say
     await assert.rejects(checkPdfToolsInstalled(), (error: unknown) =>
       error instanceof PdfToolsUnavailable && error.message.startsWith(`Deep Dive could not set up its PDF tools in ${path.join(dataFolder, INSTALLED_PDF_TOOLS_FOLDER)}: `),
     );
+  });
+});
+
+test("installCarriedPdfTools({ prependToPath: false }) defers PATH mutation until prependPdfToolsToPath is called", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-pdf-tools-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const resourcesFolder = path.join(root, "Resources");
+  const dataFolder = path.join(root, "data");
+  await writeCarriedTools(resourcesFolder);
+  await withPath(["/custom/first"], async () => {
+    const pathBefore = process.env.PATH;
+    const folder = await installCarriedPdfTools(resourcesFolder, dataFolder, { prependToPath: false });
+    assert.ok(folder !== undefined);
+    assert.equal(process.env.PATH, pathBefore, "PATH must not be mutated when prependToPath is false");
+    prependPdfToolsToPath(folder);
+    const segments = (process.env.PATH ?? "").split(path.delimiter);
+    assert.equal(segments[0], path.join(folder, "bin"));
+    assert.equal(segments[1], "/custom/first");
   });
 });

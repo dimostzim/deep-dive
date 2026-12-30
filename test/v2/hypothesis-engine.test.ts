@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -19,7 +20,7 @@ import {
 import { planDeterministicBreakIts } from "../../src/v2/break-it-plan.ts";
 import { profileCsvFile, profileCsvText, validateCheckDesignAgainstCsv } from "../../src/v2/csv-profile.ts";
 import { renderDraftMarkdown } from "../../src/v2/draft-renderer.ts";
-import { evaluateProject } from "../../src/v2/evaluator.ts";
+import { computeTargetCheckRunHash, evaluateProject } from "../../src/v2/evaluator.ts";
 import { classifyDataRelation } from "../../src/v2/independence.ts";
 import { createProjectFolder, extractCsvDataUnit, readOnDiskCheckHashes, readProject, writeCheckFiles, writeProject } from "../../src/v2/store.ts";
 import { acceptChange, proposeChange, rejectChange } from "../../src/v2/tracked-changes.ts";
@@ -408,8 +409,13 @@ test("planDeterministicBreakIts generates the exact 6-row table, returns [] with
     const dup = twoGroupPlan[0]!;
     assert.deepEqual(dup.params, {
       input_csv: "assay.csv",
+      table_delimiter: ",",
+      table_skip_lines: 0,
+      table_has_r_row_names: false,
+      table_headers: ["sample_id", "site", "batch", "condition", "value", "dose_mg", "temp_c", "age_days"],
       id_column: "sample_id",
       value_columns: ["value"],
+      factor_columns: ["site", "batch", "condition"],
     });
     const revChecks = twoGroupPlan.filter((p) => p.kind === "subgroup-reversal");
     assert.equal(revChecks.length, 2);
@@ -736,7 +742,7 @@ test("V2AgentRunner executes exactly one repair turn with exact per-item errors 
   }
 });
 
-test("Failed data checks are saved in project.checks with ZERO links attached to existing or newly proposed claims", async () => {
+test("Failed data checks targeting existing claims retain their link with verdict=failed while excluding newly proposed add-claims", async () => {
   const { projectDir, cleanup } = await createTempProject();
   try {
     await seedObservationClaimWithDesign(projectDir);
@@ -766,7 +772,7 @@ test("Failed data checks are saved in project.checks with ZERO links attached to
             claimId: "claim-referencing-crash",
             proposedText: "Claim whose check crashed.",
             proposedEvidence: [{ checkId: "chk-crash", role: "primary" }],
-            reason: "Testing failed check detachment",
+            reason: "Testing failed check handling",
           },
         ],
       }),
@@ -784,11 +790,11 @@ test("Failed data checks are saved in project.checks with ZERO links attached to
     const saved = await readProject(projectDir);
     assert.equal(saved.checks["chk-crash"]?.verdict, "failed");
 
-    // ZERO links attached to existing claim-obs!
+    // Link on existing claim-obs IS retained with verdict: "failed" (never silently stripped)!
     const obsClaim = saved.claims.find((c) => c.id === "claim-obs")!;
-    assert.equal(obsClaim.evidence.some((e) => e.checkId === "chk-crash"), false);
+    assert.equal(obsClaim.evidence.some((e) => e.checkId === "chk-crash" && e.role === "break-it"), true);
 
-    // Newly proposed add-claim depending on the failed check is excluded/rejected!
+    // Newly proposed add-claim depending on the failed check is still excluded/rejected!
     assert.equal(saved.trackedChanges.find((c) => c.claimId === "claim-referencing-crash"), undefined);
     assert.ok(
       ingested.rejectedItems.some((item) => item.itemRef === "change:claim-referencing-crash"),
@@ -1999,5 +2005,456 @@ test("Round 3 Track A: truncated row fingerprints on opposite-order tables retur
     assert.equal(evClaim.hasUnknownIndependence, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T4: direct measurement add-claim requires primary/replication link, CheckDesign preserves all new fields, negative-control uses role=control, and undo-safe superseding never mutates older check.json", async () => {
+  const { projectDir, cleanup } = await createTempProject();
+  try {
+    // Seed a CSV with visit_column and block_column for CheckDesign validation.
+    await writeFile(
+      path.join(projectDir, "sources", "clinical.csv"),
+      [
+        "sample_id,site,batch,visit,block,condition,value,dose_mg",
+        "S1,SiteA,B1,V1,Blk1,vehicle,10.0,0",
+        "S2,SiteA,B1,V2,Blk1,treated,18.0,5",
+        "S3,SiteB,B2,V1,Blk2,sham,10.2,0",
+        "S4,SiteB,B2,V2,Blk2,treated,17.8,10",
+        "S5,SiteA,B2,V1,Blk1,vehicle,10.1,0",
+        "S6,SiteB,B1,V2,Blk2,sham,10.0,0",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const runId = "run-t4-design-and-role";
+    const staging = path.join(projectDir, "work", "v2-runs", runId);
+    await mkdir(path.join(staging, "scripts"), { recursive: true });
+    await writeFile(path.join(staging, "scripts", "chk-ctx-only.py"), PASSING_CI_SCRIPT, "utf8");
+    await writeFile(path.join(staging, "scripts", "chk-full-design.py"), PASSING_CI_SCRIPT, "utf8");
+    await writeFile(
+      path.join(staging, "proposal.json"),
+      JSON.stringify({
+        checks: [
+          {
+            id: "chk-ctx-only",
+            kind: "data",
+            title: "Context-only measurement",
+            role: "context",
+            declaredInputs: ["clinical.csv"],
+            scriptFile: "scripts/chk-ctx-only.py",
+            params: {},
+          },
+          {
+            id: "chk-full-design",
+            kind: "data",
+            title: "Primary with full v1.4 CheckDesign",
+            role: "primary",
+            declaredInputs: ["clinical.csv"],
+            scriptFile: "scripts/chk-full-design.py",
+            params: { cutoff_mg: 4.5 },
+            design: {
+              input_csv: "clinical.csv",
+              value_column: "value",
+              unit_column: "sample_id",
+              group_columns: ["site", "batch"],
+              visit_column: "visit",
+              block_column: "block",
+              estimand: "non-parametric",
+              claimAssertion: "effect",
+              low_operator: "lt",
+              comparison: {
+                kind: "threshold",
+                threshold_column: "dose_mg",
+                cutoff: 4.5,
+                cutoff_param: "cutoff_mg",
+              },
+            },
+          },
+        ],
+        changes: [
+          {
+            kind: "add-claim",
+            claimId: "clm-bad-ctx-finding",
+            proposedText: "Treatment raised signal across clinical samples.",
+            proposedEvidence: [{ checkId: "chk-ctx-only", role: "context" }],
+            reason: "Direct measurement finding linked only as context",
+          },
+          {
+            kind: "add-claim",
+            claimId: "clm-good-finding",
+            proposedText: "High dose raised signal across clinical samples.",
+            proposedEvidence: [{ checkId: "chk-full-design", role: "primary" }],
+            reason: "Primary measurement finding with full design",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const ingested = await ingestAgentProposal(
+      projectDir,
+      runId,
+      { actor: "agent", agentProgram: "Codex", model: "gpt-5.4" },
+      { sandboxMode: "workspace-only" },
+    );
+
+    // Auxiliary-only direct measurement add-claim is rejected with actionable repair error!
+    assert.ok(
+      ingested.rejectedItems.some(
+        (r) => r.itemRef === "change:clm-bad-ctx-finding" && /primary.*replication/i.test(r.error),
+      ),
+      `Expected auxiliary-only direct finding rejection; got: ${JSON.stringify(ingested.rejectedItems)}`,
+    );
+
+    // Full CheckDesign fields survive persistence intact!
+    const saved = await readProject(projectDir);
+    const persistedDesign = saved.checks["chk-full-design"]?.design;
+    assert.ok(persistedDesign);
+    assert.equal(persistedDesign.estimand, "non-parametric");
+    assert.equal(persistedDesign.claimAssertion, "effect");
+    assert.equal(persistedDesign.visit_column, "visit");
+    assert.equal(persistedDesign.block_column, "block");
+    assert.equal(persistedDesign.low_operator, "lt");
+    assert.equal(persistedDesign.comparison.kind, "threshold");
+    if (persistedDesign.comparison.kind === "threshold") {
+      assert.equal(persistedDesign.comparison.cutoff_param, "cutoff_mg");
+    }
+
+    // Now test negative-control role === "control" AND undo-safe superseding on runDeterministicBreakIt!
+    await seedObservationClaimWithDesign(projectDir);
+    const seededProj = await readProject(projectDir);
+    const primaryCheckId = seededProj.claims.find((c) => c.id === "claim-obs")!.evidence[0]!.checkId;
+    const primaryChk = seededProj.checks[primaryCheckId]!;
+    if (!primaryChk.lastRun) {
+      const assaySha256 = createHash("sha256")
+        .update(await readFile(path.join(projectDir, "sources", "assay.csv")))
+        .digest("hex");
+      const withLastRun: Check = {
+        ...primaryChk,
+        lastRun: {
+          ranAt: "2026-12-20T00:00:00Z",
+          command: "python3",
+          args: [],
+          exitCode: 0,
+          durationMs: 10,
+          pythonVersion: "3.12",
+          scriptHash: "obs-script-hash",
+          paramsHash: "obs-params-hash",
+          inputHashes: { "assay.csv": assaySha256 },
+          resultHash: "obs-result-hash",
+        },
+      };
+      await writeCheckFiles(projectDir, withLastRun);
+      await writeProject(projectDir, {
+        ...seededProj,
+        checks: { ...seededProj.checks, [primaryCheckId]: withLastRun },
+      });
+    }
+    const beforeProj = await readProject(projectDir);
+
+    // 1. Deterministic negative-control attaches with role: "control" (never "break-it").
+    const negRes = await runDeterministicBreakIt(
+      projectDir,
+      "claim-obs",
+      {
+        mode: "deterministic",
+        deterministicKind: "negative-control",
+        sourceFile: "assay.csv",
+        targetCheckId: primaryCheckId,
+        params: {
+          input_csv: "assay.csv",
+          value_column: "value",
+          condition_column: "condition",
+          baseline_label: "vehicle",
+          active_label: "treated",
+          control_label: "sham",
+        },
+      },
+      { sandboxMode: "workspace-only" },
+    );
+    const expectedRunHash = computeTargetCheckRunHash(beforeProj.checks[primaryCheckId]);
+    assert.ok(typeof expectedRunHash === "string" && expectedRunHash.length > 0);
+    assert.equal(negRes.check.role, "control");
+    assert.equal(negRes.check.targetCheckId, primaryCheckId);
+    assert.equal(negRes.check.targetCheckRunHash, expectedRunHash);
+    const afterNegProj = await readProject(projectDir);
+    const obsAfterNeg = afterNegProj.claims.find((c) => c.id === "claim-obs")!;
+    assert.ok(
+      obsAfterNeg.evidence.some((e) => e.checkId === negRes.check.id && e.role === "control"),
+      "Deterministic negative-control must attach with role: 'control'",
+    );
+
+    // 2. Seed a prior FAILED permutation check linked to claim-obs and snapshot its exact check.json bytes.
+    const failedId = "breakit-label-permutation-failed";
+    const now = "2026-12-20T00:00:00Z";
+    const failedCheck: Check = {
+      id: failedId,
+      kind: "data",
+      title: "Break-It: Permutation test (failed)",
+      role: "break-it",
+      verdict: "failed",
+      summary: "Timed out",
+      declaredInputs: ["assay.csv"],
+      targetCheckId: primaryCheckId,
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      scriptPath: `checks/${failedId}/run.py`,
+      lastRun: {
+        ranAt: now,
+        command: "python3",
+        args: [],
+        exitCode: 1,
+        durationMs: 5,
+        pythonVersion: "3.12",
+        scriptHash: "old-script",
+        paramsHash: "old-params",
+        inputHashes: {},
+        resultHash: "",
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    await writeCheckFiles(projectDir, failedCheck, {
+      script: "raise RuntimeError('fail')\n",
+      params: {
+        input_file: "assay.csv",
+        outcome_column: "value",
+        group_column: "condition",
+        positive_group: "treated",
+        reference_group: "vehicle",
+      },
+    });
+    const withFailed = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...withFailed,
+      checks: { ...withFailed.checks, [failedId]: failedCheck },
+      claims: withFailed.claims.map((c) =>
+        c.id === "claim-obs" ? { ...c, evidence: [...c.evidence, { checkId: failedId, role: "break-it" as const }] } : c,
+      ),
+    });
+    const oldCheckJsonPath = path.join(projectDir, "checks", failedId, "check.json");
+    const oldCheckJsonBytesBefore = await readFile(oldCheckJsonPath, "utf8");
+
+    // Run deterministic permutation replacement — MUST write supersedesCheckId + supersedesMeta on NEW check ONLY!
+    const permRes = await runDeterministicBreakIt(
+      projectDir,
+      "claim-obs",
+      {
+        mode: "deterministic",
+        deterministicKind: "label-permutation",
+        sourceFile: "assay.csv",
+        targetCheckId: primaryCheckId,
+        supersedesCheckId: failedId,
+        params: {
+          input_csv: "assay.csv",
+          value_column: "value",
+          condition_column: "condition",
+          group_a: "treated",
+          group_b: "vehicle",
+          n_permutations: 200,
+          seed: 42,
+        },
+      },
+      { sandboxMode: "workspace-only" },
+    );
+    assert.equal(permRes.check.supersedesCheckId, failedId);
+    assert.equal(permRes.check.supersedesMeta?.claimId, "claim-obs");
+    assert.equal(permRes.check.supersedesMeta?.role, "break-it");
+    assert.equal(permRes.check.supersedesMeta?.kind, "label-permutation");
+    assert.equal(permRes.check.targetCheckId, primaryCheckId);
+    assert.equal(permRes.check.targetCheckRunHash, expectedRunHash);
+
+    // Crucial undo-safety invariant: older check.json on disk was NEVER mutated!
+    const oldCheckJsonBytesAfter = await readFile(oldCheckJsonPath, "utf8");
+    assert.equal(oldCheckJsonBytesAfter, oldCheckJsonBytesBefore);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("T4: runAutoRobustnessBeforeSynthesis retries failed checks with supersedesCheckId, bounds retries at 2 per (claimId, kind), and distributes budget fairly across claims", async () => {
+  const { projectDir, cleanup } = await createTempProject();
+  const cacheDir = await mkdtemp(path.join(tmpdir(), "deep-dive-t4-rob-cache-"));
+  try {
+    const now = "2026-12-20T00:00:00Z";
+    const makeFailedBreakIt = (id: string, title: string, targetCheckId: string): Check => ({
+      id,
+      kind: "data",
+      title,
+      role: "break-it",
+      verdict: "failed",
+      summary: "Prior failed attempt",
+      declaredInputs: ["assay.csv"],
+      targetCheckId,
+      dataUnit: { unitIds: [], inputHashes: [], derivedFromHashes: [], cohortIds: [], rowFingerprintCounts: {} },
+      scriptPath: `checks/${id}/run.py`,
+      lastRun: {
+        ranAt: now,
+        command: "python3",
+        args: [],
+        exitCode: 1,
+        durationMs: 5,
+        pythonVersion: "3.12",
+        scriptHash: "old-s",
+        paramsHash: "old-p",
+        inputHashes: {},
+        resultHash: "",
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    });
+
+    // Seed two existing claims that both gain primary checks with full design during a parallel wave.
+    // clm-fair-1 already has:
+    //  - 2 failed label-permutation attempts (hits max-2 retry cap -> MUST NOT retry label-permutation!)
+    //  - 1 failed duplicate-rows attempt (under cap -> MUST retry duplicate-rows with supersedesCheckId!)
+    const failedDup = makeFailedBreakIt("breakit-duplicate-rows-f1", "Break-It: Duplicate rows (failed)", "chk-p1");
+    const failedPerm1 = makeFailedBreakIt("breakit-label-permutation-f1", "Break-It: Label permutation (failed 1)", "chk-p1");
+    const failedPerm2 = makeFailedBreakIt("breakit-label-permutation-f2", "Break-It: Label permutation (failed 2)", "chk-p1");
+    for (const fc of [failedDup, failedPerm1, failedPerm2]) {
+      await writeCheckFiles(projectDir, fc, { script: "raise RuntimeError('fail')\n" });
+    }
+    const baseProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...baseProj,
+      checks: {
+        ...baseProj.checks,
+        [failedDup.id]: failedDup,
+        [failedPerm1.id]: failedPerm1,
+        [failedPerm2.id]: failedPerm2,
+      },
+      claims: [
+        {
+          id: "clm-fair-1",
+          text: "Compound X increases value in cohort 1.",
+          evidence: [
+            { checkId: failedDup.id, role: "break-it" },
+            { checkId: failedPerm1.id, role: "break-it" },
+            { checkId: failedPerm2.id, role: "break-it" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "clm-fair-2",
+          text: "Compound X increases value in cohort 2.",
+          evidence: [],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const designPayload = {
+      input_csv: "assay.csv",
+      value_column: "value",
+      unit_column: "sample_id",
+      group_columns: ["site", "batch"],
+      comparison: {
+        kind: "two-group",
+        condition_column: "condition",
+        group_a: "treated",
+        group_b: "vehicle",
+        control_label: "sham",
+      },
+    };
+
+    const fake = createFakeAgentProgram("Codex", "gpt-5.4", async (req, callIdx) => {
+      const stagingDir = extractStagingDir(req);
+      await mkdir(path.join(stagingDir, "scripts"), { recursive: true });
+      if (callIdx === 0) {
+        // Planner emits 2 workstreams
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({
+            workstreams: [
+              { id: "ws-1", title: "Primary check for clm-fair-1", goal: "Measure clm-fair-1", kind: "data" },
+              { id: "ws-2", title: "Primary check for clm-fair-2", goal: "Measure clm-fair-2", kind: "data" },
+            ],
+          }),
+          "utf8",
+        );
+        return;
+      }
+      if (req.instruction.includes("Synthesize") || req.instruction.includes("answerSummary") && callIdx >= 3) {
+        await writeFile(
+          path.join(stagingDir, "proposal.json"),
+          JSON.stringify({ answerSummary: "Both claims supported with fair robustness.", checks: [], changes: [] }),
+          "utf8",
+        );
+        return;
+      }
+      const isFirst = req.instruction.includes("Measure clm-fair-1");
+      const cid = isFirst ? "chk-p1" : "chk-p2";
+      const targetId = isFirst ? "clm-fair-1" : "clm-fair-2";
+      await writeFile(path.join(stagingDir, "scripts", `${cid}.py`), PASSING_CI_SCRIPT, "utf8");
+      await writeFile(
+        path.join(stagingDir, "proposal.json"),
+        JSON.stringify({
+          checks: [
+            {
+              id: cid,
+              kind: "data",
+              title: `Primary check ${cid}`,
+              role: "primary",
+              targetClaimIds: [targetId],
+              declaredInputs: ["assay.csv"],
+              scriptFile: `scripts/${cid}.py`,
+              params: {},
+              design: designPayload,
+            },
+          ],
+          changes: [],
+        }),
+        "utf8",
+      );
+    });
+
+    const runner = new V2AgentRunner({
+      agentPrograms: [fake.program],
+      packageCacheFolder: cacheDir,
+      pythonsFolder: cacheDir,
+      uvPath: "uv",
+      sandboxMode: "workspace-only",
+      scratchRootFolder: path.join(cacheDir, "scratch"),
+    });
+
+    const launched = await runner.startOrchestratedAskRun("proj-hyp", projectDir, "Measure both cohorts and synthesize");
+    const out = await launched.done;
+    assert.equal(out.error, undefined);
+    assert.equal(out.ranPreSynthesisRobustness, true);
+
+    const after = await readProject(projectDir);
+    const clm1 = after.claims.find((c) => c.id === "clm-fair-1")!;
+    const clm2 = after.claims.find((c) => c.id === "clm-fair-2")!;
+
+    const clm1AutoChecks = clm1.evidence
+      .map((e) => after.checks[e.checkId])
+      .filter((c): c is Check => c !== undefined && (c.role === "break-it" || c.role === "control") && c.verdict !== "failed");
+    const clm2AutoChecks = clm2.evidence
+      .map((e) => after.checks[e.checkId])
+      .filter((c): c is Check => c !== undefined && (c.role === "break-it" || c.role === "control") && c.verdict !== "failed");
+
+    // 1. Fair round-robin distribution: BOTH claims received automatic robustness checks (total capped at 6)!
+    assert.ok(clm1AutoChecks.length >= 2, `Expected clm-fair-1 to get >=2 robustness checks, got ${clm1AutoChecks.length}`);
+    assert.ok(clm2AutoChecks.length >= 2, `Expected clm-fair-2 to get >=2 robustness checks, got ${clm2AutoChecks.length}`);
+    assert.ok(clm1AutoChecks.length + clm2AutoChecks.length <= 6, "Total auto robustness budget is capped at 6");
+
+    // 2. Max-2 retry cap: label-permutation on clm-fair-1 was NOT retried (already had 2 failed attempts)!
+    const clm1PermRetried = clm1AutoChecks.some(
+      (c) => c.supersedesMeta?.kind === "label-permutation" || /permutation/i.test(c.title),
+    );
+    assert.equal(clm1PermRetried, false, "label-permutation on clm-fair-1 already had 2 failed attempts and must NOT retry");
+
+    // 3. Failed duplicate-rows on clm-fair-1 WAS retried and recorded supersedesCheckId = "chk-fail-dup-1"!
+    const dupRetry = clm1AutoChecks.find((c) => c.supersedesCheckId === failedDup.id);
+    assert.ok(dupRetry, `Expected duplicate-rows retry to supersede ${failedDup.id}; checks=${JSON.stringify(clm1AutoChecks.map((c) => ({ id: c.id, title: c.title, supersedesCheckId: c.supersedesCheckId })))}`);
+
+    await runner.close();
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+    await cleanup();
   }
 });

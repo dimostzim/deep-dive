@@ -14,12 +14,21 @@ const REQUIRED_DIST_FILES = [
   "main.cjs",
   "preload.cjs",
   "icon.png",
+  "deep_dive_plot_style.mplstyle",
+  "requirements.lock.txt",
   "renderer/index.html",
   "renderer/app.js",
   "renderer/app.css",
 ] as const;
 
-const EXPECTED_PRELOAD_FUNCTIONS = ["pathForFile", "chooseFiles", "chooseExportFolder", "openExportFolder"] as const;
+const EXPECTED_PRELOAD_FUNCTIONS = [
+  "pathForFile",
+  "chooseFiles",
+  "chooseExportFolder",
+  "openExportFolder",
+  "openExternalUrl",
+] as const;
+const FORBIDDEN_LEGACY_V1_SYMBOLS = ["BoardStore", "/api/boards"] as const;
 const PRELOAD_EXECUTION_TIMEOUT_MS = 1_000;
 
 interface AstNode {
@@ -137,7 +146,7 @@ export function verifyPreloadBundle(source: string): void {
   }
 }
 
-/** Verifies the compiled main bundle only imports Electron and Node.js built-ins (all npm deps are bundled). */
+/** Verifies the compiled main bundle only imports Electron and Node.js built-ins and contains no removed legacy v1 board symbols/routes. */
 export function verifyMainBundle(source: string): void {
   const runtimeImports = collectStaticRequires(source, "dist/main.cjs");
   const unexpectedImports = [...new Set(runtimeImports)]
@@ -145,6 +154,11 @@ export function verifyMainBundle(source: string): void {
     .sort();
   if (unexpectedImports.length > 0) {
     throw new Error(`Main bundle contains unbundled external imports: ${unexpectedImports.join(", ")}`);
+  }
+  for (const forbidden of FORBIDDEN_LEGACY_V1_SYMBOLS) {
+    if (source.includes(forbidden)) {
+      throw new Error(`Main bundle still contains removed legacy v1 symbol/route: ${forbidden}`);
+    }
   }
 }
 

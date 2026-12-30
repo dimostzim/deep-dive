@@ -812,3 +812,58 @@ test("deferred replacement spawn re-validates .agents after tearing down an old 
     await slowConn.close();
   }
 });
+
+test("a run with denyReadFolders emits read_file deny rules for both projects and private analysis scratch root in Antigravity settings and isolates hot spares", async () => {
+  const deniedProjectsDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-agy-denied-")));
+  const scratchParent = await mkdtemp(path.join(tmpdir(), "deep-dive-agy-scratch-"));
+  const privateAnalysisRoot = path.join(scratchParent, "v2-analysis-workspaces");
+  const privateAnalysisReal = path.join(await realpath(scratchParent), "v2-analysis-workspaces");
+  try {
+    const directSettings = createAntigravitySettings(
+      {
+        boardFolder,
+        packageCacheFolder,
+        pythonsFolder,
+        uvPath,
+        webAccess: true,
+        denyReadFolders: [deniedProjectsDir, privateAnalysisRoot, boardFolder, packageCacheFolder, pythonsFolder],
+      },
+      { profileHome: path.join(dataFolder, "antigravity") },
+    );
+    assert.ok(directSettings.permissions.deny.includes(`read_file(${deniedProjectsDir})`));
+    assert.ok(directSettings.permissions.deny.includes(`read_file(${privateAnalysisReal})`));
+    assert.ok(!directSettings.permissions.deny.includes(`read_file(${boardFolder})`));
+    assert.ok(!directSettings.permissions.deny.includes(`read_file(${packageCacheFolder})`));
+    assert.ok(!directSettings.permissions.deny.includes(`read_file(${pythonsFolder})`));
+
+    await withAppDataDir(undefined, () =>
+      startRun("finish", {
+        runLogFile: path.join(boardFolder, "run-denied.jsonl"),
+        webAccess: true,
+        denyReadFolders: [deniedProjectsDir, privateAnalysisRoot],
+      }),
+    ).done;
+    const args = await readCallArgs();
+    const settings = JSON.parse(args[args.indexOf("--settings") + 1]!) as { permissions: { deny: string[] } };
+    assert.ok(settings.permissions.deny.includes(`read_file(${deniedProjectsDir})`));
+    assert.ok(settings.permissions.deny.includes(`read_file(${privateAnalysisReal})`));
+
+    const spares = await waitForSpares(2);
+    const spareSettings = JSON.parse(spares[1]!.args[spares[1]!.args.indexOf("--settings") + 1]!) as {
+      permissions: { deny: string[] };
+    };
+    assert.ok(
+      !spareSettings.permissions.deny.includes(`read_file(${deniedProjectsDir})`),
+      "Pre-warmed spare must not inherit per-run denyReadFolders",
+    );
+    assert.ok(
+      !spareSettings.permissions.deny.includes(`read_file(${privateAnalysisReal})`),
+      "Pre-warmed spare must not inherit private analysis scratch root deny",
+    );
+  } finally {
+    await Promise.all([
+      rm(deniedProjectsDir, { recursive: true, force: true }),
+      rm(scratchParent, { recursive: true, force: true }),
+    ]);
+  }
+});

@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ChevronRight,
   FileText,
   FileUp,
@@ -12,6 +13,11 @@ import {
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { AgentProgramChoice } from "../../shared/api.ts";
 import type { V2ProjectSummary } from "../../v2/api-types.ts";
+import {
+  DISPLAY_CLAIM_BUCKETS,
+  DISPLAY_CLAIM_BUCKET_LABELS,
+  type DisplayClaimBucket,
+} from "../../v2/claim-buckets.ts";
 import { resolveTextWithLiveValues } from "../../v2/draft-renderer.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
 import { readSettings } from "../api.ts";
@@ -24,20 +30,60 @@ export interface V2HomeProps {
   onOpenProject: (project: { id: string; title: string }) => void;
 }
 
-function summarizeProjectStatuses(statusCounts: V2ProjectSummary["statusCounts"]): Array<{
-  tone: "good" | "warn" | "danger" | "neutral";
+const DISPLAY_BUCKET_TONE: Readonly<
+  Record<DisplayClaimBucket, "good" | "warn" | "danger" | "inconclusive" | "neutral">
+> = {
+  replicated: "good",
+  supported: "good",
+  reported: "neutral",
+  fragile: "warn",
+  rejected: "danger",
+  needsRerun: "warn",
+  needsConfirmation: "warn",
+  papersDisagree: "warn",
+  needsData: "warn",
+  inconclusive: "inconclusive",
+  untested: "neutral",
+};
+
+function summarizeProjectStatuses(
+  statusCounts: V2ProjectSummary["statusCounts"],
+  displayStatusCounts?: V2ProjectSummary["displayStatusCounts"],
+): Array<{
+  tone: "good" | "warn" | "danger" | "inconclusive" | "neutral";
   count: number;
   label: string;
 }> {
-  const held = (statusCounts.replicated ?? 0) + (statusCounts.observed ?? 0);
+  const items: Array<{
+    tone: "good" | "warn" | "danger" | "inconclusive" | "neutral";
+    count: number;
+    label: string;
+  }> = [];
+  if (displayStatusCounts !== undefined) {
+    for (const bucket of DISPLAY_CLAIM_BUCKETS) {
+      const count = displayStatusCounts[bucket] ?? 0;
+      if (count > 0) {
+        items.push({
+          tone: DISPLAY_BUCKET_TONE[bucket],
+          count,
+          label: DISPLAY_CLAIM_BUCKET_LABELS[bucket],
+        });
+      }
+    }
+    return items;
+  }
+  const replicated = statusCounts.replicated ?? 0;
+  const supported = statusCounts.observed ?? 0;
   const fragile = statusCounts.fragile ?? 0;
   const ruledOut = statusCounts.contradicted ?? 0;
   const stale = statusCounts.stale ?? 0;
-  const items: Array<{ tone: "good" | "warn" | "danger" | "neutral"; count: number; label: string }> = [];
-  if (held > 0) items.push({ tone: "good", count: held, label: "supported" });
-  if (fragile > 0) items.push({ tone: "warn", count: fragile, label: "fragile" });
-  if (ruledOut > 0) items.push({ tone: "danger", count: ruledOut, label: "rejected" });
-  if (stale > 0) items.push({ tone: "warn", count: stale, label: "needs rerun" });
+  const untested = statusCounts.untested ?? 0;
+  if (replicated > 0) items.push({ tone: "good", count: replicated, label: DISPLAY_CLAIM_BUCKET_LABELS.replicated });
+  if (supported > 0) items.push({ tone: "good", count: supported, label: DISPLAY_CLAIM_BUCKET_LABELS.supported });
+  if (fragile > 0) items.push({ tone: "warn", count: fragile, label: DISPLAY_CLAIM_BUCKET_LABELS.fragile });
+  if (ruledOut > 0) items.push({ tone: "danger", count: ruledOut, label: DISPLAY_CLAIM_BUCKET_LABELS.rejected });
+  if (stale > 0) items.push({ tone: "warn", count: stale, label: DISPLAY_CLAIM_BUCKET_LABELS.needsRerun });
+  if (untested > 0) items.push({ tone: "neutral", count: untested, label: DISPLAY_CLAIM_BUCKET_LABELS.untested });
   return items;
 }
 
@@ -373,7 +419,9 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
               const isConfirming = confirmingDeleteId === project.id;
               const isDeleting = deletingIds.has(project.id);
               const hasLoadError = project.loadError !== undefined;
-              const nonZeroStatuses = summarizeProjectStatuses(project.statusCounts);
+              const idMismatch = project.idMismatch;
+              const hasIdMismatch = idMismatch !== undefined;
+              const nonZeroStatuses = summarizeProjectStatuses(project.statusCounts, project.displayStatusCounts);
               const displayTitle = resolveTextWithLiveValues(project.title, {});
               const displayQuestion = resolveTextWithLiveValues(project.question, {});
               const displayFindingCount = project.findingCount ?? project.claimCount;
@@ -381,7 +429,13 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
               return (
                 <article
                   key={project.id}
-                  className={hasLoadError ? "v2-project-row v2-project-row--error" : "v2-project-row"}
+                  className={
+                    hasLoadError
+                      ? "v2-project-row v2-project-row--error"
+                      : hasIdMismatch
+                        ? "v2-project-row v2-project-row--mismatch"
+                        : "v2-project-row"
+                  }
                 >
                   <button
                     type="button"
@@ -399,6 +453,14 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                         <span className="v2-project-error-badge" title={project.loadError}>
                           Could not open: {project.loadError}
                         </span>
+                      ) : hasIdMismatch ? (
+                        <span
+                          className="v2-project-mismatch-badge"
+                          title={`Folder "${idMismatch.folderId}" differs from project.json id "${idMismatch.storedId}"`}
+                        >
+                          <AlertTriangle size={12} strokeWidth={2.1} aria-hidden="true" />
+                          <span>Folder ID mismatch · read-only</span>
+                        </span>
                       ) : project.hasActiveRun ? (
                         <span className="v2-running-badge">
                           <Loader2 size={12} className="v2-spin" aria-hidden="true" />
@@ -406,6 +468,17 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                         </span>
                       ) : null}
                     </div>
+
+                    {!hasLoadError && hasIdMismatch && (
+                      <p className="v2-project-mismatch-note">
+                        Copied folder <code>{idMismatch.folderId}</code> still has id{" "}
+                        <code>{idMismatch.storedId}</code> in <code>project.json</code>. Set{" "}
+                        <code>&quot;id&quot;</code> in <code>project.json</code> to{" "}
+                        <code>{idMismatch.folderId}</code>, or rename the folder to a new unique name
+                        matching a new <code>&quot;id&quot;</code> in <code>project.json</code>, to
+                        enable edits and deletion.
+                      </p>
+                    )}
 
                     {!hasLoadError && displayQuestion.trim() !== "" && (
                       <p className="v2-project-row-question">{displayQuestion}</p>
@@ -436,12 +509,12 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                   </button>
 
                   <div className="v2-project-row-actions">
-                    {isConfirming ? (
+                    {isConfirming && !hasIdMismatch ? (
                       <div className="v2-delete-confirm">
                         <button
                           type="button"
                           className="v2-btn v2-btn--danger v2-btn--xs"
-                          disabled={isDeleting}
+                          disabled={isDeleting || hasIdMismatch}
                           onClick={() => void handleConfirmDelete(project.id)}
                         >
                           {isDeleting ? "Deleting…" : "Delete"}
@@ -459,9 +532,16 @@ export function V2Home({ onOpenProject }: V2HomeProps) {
                       <button
                         type="button"
                         className="v2-icon-btn v2-icon-btn--danger"
-                        onClick={() => setConfirmingDeleteId(project.id)}
+                        disabled={hasIdMismatch}
+                        onClick={() => {
+                          if (!hasIdMismatch) setConfirmingDeleteId(project.id);
+                        }}
                         aria-label={`Delete ${displayTitle}`}
-                        title="Delete project"
+                        title={
+                          hasIdMismatch
+                            ? "Delete is disabled until project.json id matches this copied folder name"
+                            : "Delete project"
+                        }
                       >
                         <Trash2 size={14} strokeWidth={1.9} aria-hidden="true" />
                       </button>

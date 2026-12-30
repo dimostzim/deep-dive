@@ -26,8 +26,8 @@ if (arch !== undefined && arch !== "arm64" && arch !== "x64") {
   process.exit(2);
 }
 
-execFileSync(process.execPath, [path.resolve("scripts/build.ts")], { stdio: "inherit" });
-execFileSync(process.execPath, [path.resolve("scripts/verify-bundle.ts")], { stdio: "inherit" });
+const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+execFileSync(npmCommand, ["run", "check"], { stdio: "inherit", env: { ...process.env } });
 
 const builderBin = path.resolve("node_modules/.bin/electron-builder");
 const configPath = path.resolve("electron-builder.config.mjs");

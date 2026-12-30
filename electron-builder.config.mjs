@@ -37,6 +37,9 @@ export function createElectronBuilderConfig(env = process.env) {
       "dist/**/*",
       "!node_modules/**/*",
     ],
+    extraResources: [
+      { from: "LICENSE", to: "LICENSE" },
+    ],
     afterPack: path.join(repoRoot, "scripts/after-pack.mjs"),
     mac: {
       category: "public.app-category.education",
@@ -75,7 +78,7 @@ export function createElectronBuilderConfig(env = process.env) {
       syncDesktopName: true,
       icon: "assets/packaging/icons",
       category: "Science;Education;Utility",
-      synopsis: "Visual research boards built from papers and data files",
+      synopsis: "Desktop research engine for testing hypotheses and building reproducible results",
       maintainer: "Deep Dive <maintainers@deepdive.app>",
       target: [
         {
@@ -86,7 +89,7 @@ export function createElectronBuilderConfig(env = process.env) {
       desktop: {
         entry: {
           Name: "Deep Dive",
-          Comment: "Visual research boards built from papers and data files",
+          Comment: "Desktop research engine for testing hypotheses and building reproducible results",
           Categories: "Science;Education;Utility;",
         },
       },
@@ -99,9 +102,8 @@ export function createElectronBuilderConfig(env = process.env) {
         `${metainfoPath}=/usr/share/metainfo/app.deepdive.desktop.metainfo.xml`,
       ],
       // Debian 13 / Ubuntu 24.04 use 64-bit time_t package names; keep old names as fallbacks.
-      // poppler-utils provides pdftoppm and pdfinfo required for reading and cropping PDF sources; python3 provides
-      // /usr/bin/python3, which runs the app's filesystem worker. bubblewrap and socat make the sandbox of the app and
-      // of Claude Code, which the app never works without.
+      // poppler-utils provides pdftotext, pdftoppm, and pdfinfo for reading PDF sources; python3 provides
+      // system Python for host tooling and replay; bubblewrap and socat provide the OS sandbox on Linux.
       depends: [
         "libgtk-3-0t64 | libgtk-3-0",
         "libnotify4",

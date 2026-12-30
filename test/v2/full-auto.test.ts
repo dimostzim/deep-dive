@@ -5,12 +5,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import type { AgentProgram, AgentRun, RunRequest } from "../../src/agent-programs/agent-program.ts";
+import { LocalFakeV2AgentProgram } from "../../src/agent-programs/app-agent-program.ts";
+import { startServer } from "../../src/server/server.ts";
 import { V2AgentRunner } from "../../src/v2/agent-runner.ts";
 import {
   applyFullAutoPolicies,
@@ -23,7 +25,16 @@ import {
   readPersistedBriefing,
   writePersistedBriefing,
 } from "../../src/v2/briefing.ts";
-import { evaluateProject } from "../../src/v2/evaluator.ts";
+import {
+  CheckRerunFailedError,
+  findTargetDesignMismatches,
+  runDataCheck,
+  updateCheckParamsAndRerun,
+} from "../../src/v2/check-runner.ts";
+import { createLabelPermutationScript, createNegativeControlScript } from "../../src/v2/break-it.ts";
+import { planDeterministicBreakIts } from "../../src/v2/break-it-plan.ts";
+import { profileCsvFile } from "../../src/v2/csv-profile.ts";
+import { computeTargetCheckRunHash, evaluateProject } from "../../src/v2/evaluator.ts";
 import { exportReproducibleBundle } from "../../src/v2/export-runner.ts";
 import { setAllowWebSearch } from "../../src/v2/search-log.ts";
 import {
@@ -37,10 +48,12 @@ import {
 import {
   createProjectFolder,
   readProject,
+  sha256File,
   writeProject,
 } from "../../src/v2/store.ts";
 import { computeBriefingDiff, proposeChange } from "../../src/v2/tracked-changes.ts";
 import type { Check, Claim, DraftProject } from "../../src/v2/types.ts";
+import { waitUntilGone } from "../stand-in-helpers.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -335,7 +348,7 @@ test("buildPersistedBriefing produces plain scientific prose with zero raw IDs/j
       verdict: "supports",
       summary: "Signal rose by 8.0 units in chk-main-1.",
       dataUnit: emptyUnit,
-      declaredInputs: [],
+      declaredInputs: ["assay.csv"],
       result: {
         verdict: "supports",
         summary: "Signal rose by 8.0 units.",
@@ -354,7 +367,7 @@ test("buildPersistedBriefing produces plain scientific prose with zero raw IDs/j
       verdict: "contradicts",
       summary: "Contradicts claim-contra (K = 1) due to flat control response.",
       dataUnit: emptyUnit,
-      declaredInputs: [],
+      declaredInputs: ["assay.csv"],
       result: {
         verdict: "contradicts",
         summary: "Control response remained flat, ruling out claim-contra.",
@@ -768,10 +781,37 @@ test("Full Auto policy respects scientist-confirmed claims, forbids remove/recla
       createdAt: now,
     };
 
+    const supportDataCheck: Check = {
+      id: "chk-sup-data",
+      kind: "data",
+      title: "Measured supporting data check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Measured cohort supports refined finding.",
+      dataUnit: disjointUnit,
+      declaredInputs: ["cohort-b.csv"],
+      result: { verdict: "supports", summary: "Measured cohort supports refined finding.", metrics: { effect: 2.0 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: "s-sup",
+        paramsHash: "p-sup",
+        inputHashes: { "cohort-b.csv": hashB },
+        inputFileKinds: { "cohort-b.csv": "tabular" },
+        resultHash: "r-sup",
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
     const base = await readProject(projectDir);
     let project: DraftProject = {
       ...base,
-      checks: { "chk-contra": contraCheck, "chk-sup": supportCheck },
+      checks: { "chk-contra": contraCheck, "chk-sup": supportCheck, "chk-sup-data": supportDataCheck },
       claims: [
         {
           id: "claim-confirmed",
@@ -794,7 +834,7 @@ test("Full Auto policy respects scientist-confirmed claims, forbids remove/recla
         {
           id: "claim-refined-1",
           text: "Level-1 refined finding.",
-          evidence: [{ checkId: "chk-sup", role: "primary" as const }],
+          evidence: [{ checkId: "chk-sup-data", role: "primary" as const }],
           refinedFrom: "claim-confirmed",
           reviewState: "unreviewed" as const,
           authoredBy: { actor: "agent" as const },
@@ -2851,6 +2891,1907 @@ test("Round 3 Track R3-B: Q2 planned-test worker & Search Turn B strip/reject Q1
     const q1AfterSearch = afterSearch.claims.find((c) => c.id === "claim-q1-only");
     assert.equal(q1AfterSearch?.evidence.length, 1, "Q1 claim must remain untouched after Q2 search Turn B");
     await searchRunner.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3: reversible-staging multi-file Undo rolls back on mid-cleanup failure, preserves snapshot for second Undo, never creates DRAFT.html, and uses 'last run' wording", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-t3-undo-"));
+  const projectDir = path.join(root, "proj");
+  const now = "2026-12-28T10:00:00.000Z";
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-t3-undo",
+      title: "Reversible Undo Test",
+      question: "Does mid-Undo failure roll back cleanly?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const prevBriefingJson = `${JSON.stringify({ mode: "guided", oneSentenceAnswer: "Before run." }, null, 2)}\n`;
+    await writeFile(path.join(projectDir, BRIEFING_FILE), prevBriefingJson, "utf8");
+    await mkdir(path.join(projectDir, "sources", "fetched"), { recursive: true });
+    await writeFile(path.join(projectDir, "sources", "fetched", "existing.csv"), "a,b\n1,2\n", "utf8");
+
+    const projectBefore = await readFile(path.join(projectDir, "project.json"), "utf8");
+    const claimsBefore = await readFile(path.join(projectDir, "claims.json"), "utf8");
+
+    const snap = await createFullAutoSnapshot(projectDir, "run-t3-1");
+
+    // Unfinalized Undo error uses "last run" wording (never "Full Auto").
+    await assert.rejects(
+      () => undoFullAutoSnapshot(projectDir, snap.snapshotId),
+      (err: unknown) => {
+        assert.ok(err instanceof SnapshotStaleError);
+        assert.match(err.message, /last run/i);
+        assert.doesNotMatch(err.message, /Full Auto/);
+        return true;
+      },
+    );
+
+    // Simulate a run creating 2 check folders, 2 fetched files, and mutating core JSONs + briefing.json.
+    const proj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...proj,
+      title: "After Run Title",
+      claims: [
+        {
+          id: "clm-session",
+          text: "Added during last run.",
+          evidence: [],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+    const newCheckA = path.join(projectDir, "checks", "chk-new-a");
+    const newCheckB = path.join(projectDir, "checks", "chk-new-b");
+    await mkdir(newCheckA, { recursive: true });
+    await mkdir(newCheckB, { recursive: true });
+    await writeFile(path.join(newCheckA, "marker.txt"), "check-a\n", "utf8");
+    await writeFile(path.join(newCheckB, "marker.txt"), "check-b\n", "utf8");
+
+    const newFetchedA = path.join(projectDir, "sources", "fetched", "added-a.csv");
+    const newFetchedB = path.join(projectDir, "sources", "fetched", "added-b.pdf");
+    await writeFile(newFetchedA, "x,y\n1,2\n", "utf8");
+    await writeFile(newFetchedB, "%PDF-1.4 added\n", "utf8");
+
+    const postBriefingJson = `${JSON.stringify({ mode: "full-auto", oneSentenceAnswer: "After run." }, null, 2)}\n`;
+    await writeFile(path.join(projectDir, BRIEFING_FILE), postBriefingJson, "utf8");
+
+    await finalizeFullAutoSnapshot(projectDir, snap.snapshotId);
+    const projectAfterRun = await readFile(path.join(projectDir, "project.json"), "utf8");
+    const claimsAfterRun = await readFile(path.join(projectDir, "claims.json"), "utf8");
+
+    // 1. Mid-cleanup failure on 2nd check dir (AFTER 1st check dir was already moved to rollback staging)
+    // must restore 1st check dir and keep snapshot intact!
+    await assert.rejects(
+      () =>
+        undoFullAutoSnapshot(projectDir, snap.snapshotId, {
+          onBeforeStageCheckRemoval: (checkId) => {
+            if (checkId === "chk-new-b") {
+              throw new Error("Simulated failure midway through check cleanup");
+            }
+          },
+        }),
+      /Simulated failure midway through check cleanup/,
+    );
+    assert.equal(await readFile(path.join(newCheckA, "marker.txt"), "utf8"), "check-a\n");
+    assert.equal(await readFile(path.join(newCheckB, "marker.txt"), "utf8"), "check-b\n");
+    assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectAfterRun);
+    assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsAfterRun);
+    assert.equal(await readFile(path.join(projectDir, BRIEFING_FILE), "utf8"), postBriefingJson);
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, snap.snapshotId);
+
+    // 2. Mid-cleanup failure on 2nd fetched file (AFTER both check dirs and 1st fetched file were staged)
+    // must restore both check dirs and 1st fetched file and keep snapshot intact!
+    await assert.rejects(
+      () =>
+        undoFullAutoSnapshot(projectDir, snap.snapshotId, {
+          onBeforeStageFetchedRemoval: (relPath) => {
+            if (relPath.endsWith("added-b.pdf")) {
+              throw new Error("Simulated failure midway through fetched file cleanup");
+            }
+          },
+        }),
+      /Simulated failure midway through fetched file cleanup/,
+    );
+    assert.equal(await readFile(path.join(newCheckA, "marker.txt"), "utf8"), "check-a\n");
+    assert.equal(await readFile(path.join(newCheckB, "marker.txt"), "utf8"), "check-b\n");
+    assert.equal(await readFile(newFetchedA, "utf8"), "x,y\n1,2\n");
+    assert.equal(await readFile(newFetchedB, "utf8"), "%PDF-1.4 added\n");
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, snap.snapshotId);
+
+    // 3. Failure right before consuming snapshot (AFTER project.json, claims.json, briefing.json were restored)
+    // must roll back ALL core JSONs, check dirs, and fetched files and keep snapshot intact!
+    await assert.rejects(
+      () =>
+        undoFullAutoSnapshot(projectDir, snap.snapshotId, {
+          onBeforeConsumeSnapshot: () => {
+            throw new Error("Simulated failure before consuming snapshot");
+          },
+        }),
+      /Simulated failure before consuming snapshot/,
+    );
+    assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectAfterRun);
+    assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsAfterRun);
+    assert.equal(await readFile(path.join(projectDir, BRIEFING_FILE), "utf8"), postBriefingJson);
+    assert.equal(await readFile(path.join(newCheckA, "marker.txt"), "utf8"), "check-a\n");
+    assert.equal(await readFile(newFetchedB, "utf8"), "%PDF-1.4 added\n");
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, snap.snapshotId);
+
+    // 4. Subsequent Undo succeeds cleanly, regenerates DRAFT.md, and NEVER creates DRAFT.html!
+    const undone = await undoFullAutoSnapshot(projectDir, snap.snapshotId);
+    assert.deepEqual(undone.restoredChecksRemoved, ["chk-new-a", "chk-new-b"]);
+    assert.deepEqual(undone.restoredFetchedFilesRemoved, ["fetched/added-a.csv", "fetched/added-b.pdf"]);
+    assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectBefore);
+    assert.equal(await readFile(path.join(projectDir, "claims.json"), "utf8"), claimsBefore);
+    assert.equal(await readFile(path.join(projectDir, BRIEFING_FILE), "utf8"), prevBriefingJson);
+    assert.equal(
+      await stat(path.join(projectDir, "sources", "fetched", "existing.csv")).then(() => true, () => false),
+      true,
+      "Pre-existing fetched file must be preserved",
+    );
+    assert.equal(
+      await stat(path.join(projectDir, "DRAFT.md")).then(() => true, () => false),
+      true,
+      "Undo must regenerate app-owned DRAFT.md",
+    );
+    assert.equal(
+      await stat(path.join(projectDir, "DRAFT.html")).then(() => true, () => false),
+      false,
+      "Undo must NEVER create DRAFT.html",
+    );
+    assert.equal(await getLatestUndoableSnapshot(projectDir), undefined);
+
+    // Already-undone error uses "last run" wording (never "Full Auto").
+    await assert.rejects(
+      () => undoFullAutoSnapshot(projectDir, snap.snapshotId),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /last run/i);
+        assert.doesNotMatch(err.message, /Full Auto/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("T3: retry recording supersedesCheckId on new check -> Undo -> reopen automatically un-supersedes old check without mutating old check.json", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-t3-supersede-undo-"));
+  const projectDir = path.join(root, "proj");
+  const now = "2026-12-28T11:00:00.000Z";
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-supersede-undo",
+      title: "Retry Undo Superseding Test",
+      question: "Does Undo restore an old check without mutating old check.json?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(projectDir, "sources", "assay.csv"), MULTI_SITE_CSV, "utf8");
+    const csvHash = createHash("sha256").update(MULTI_SITE_CSV, "utf8").digest("hex");
+
+    const oldFailedCheck: Check = {
+      id: "chk-old-failed",
+      kind: "data",
+      title: "Initial failed primary check",
+      role: "primary",
+      verdict: "failed",
+      summary: "Check failed: initial script error",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: [csvHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["assay.csv"],
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: "s-old",
+        paramsHash: "p-old",
+        inputHashes: { "assay.csv": csvHash },
+        inputFileKinds: { "assay.csv": "tabular" },
+        resultHash: "",
+        exitCode: 1,
+        durationMs: 10,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const base = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...base,
+      checks: { "chk-old-failed": oldFailedCheck },
+      claims: [
+        {
+          id: "clm-main",
+          text: "Treatment raises assay values.",
+          evidence: [{ checkId: "chk-old-failed", role: "primary" }],
+          authoredBy: { actor: "agent" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const oldCheckJsonPath = path.join(projectDir, "checks", "chk-old-failed", "check.json");
+    const oldCheckJsonBefore = await readFile(oldCheckJsonPath, "utf8");
+
+    const snap = await createFullAutoSnapshot(projectDir, "run-retry-1");
+
+    // Retry creates a new check recording supersedesCheckId on the NEW check only (old check.json untouched).
+    const retryCheck: Check = {
+      id: "chk-retry-ok",
+      kind: "data",
+      title: "Retried primary check",
+      role: "primary",
+      verdict: "supports",
+      summary: "Treated exceeds vehicle by 8.1 units.",
+      supersedesCheckId: "chk-old-failed",
+      supersedesMeta: { claimId: "clm-main", role: "primary" },
+      dataUnit: {
+        unitKind: "global",
+        unitIds: ["S1", "S2"],
+        inputHashes: [csvHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: ["assay.csv"],
+      result: { verdict: "supports", summary: "Treated exceeds vehicle.", metrics: { mean_diff: 8.1 } },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: "s-retry",
+        paramsHash: "p-retry",
+        inputHashes: { "assay.csv": csvHash },
+        inputFileKinds: { "assay.csv": "tabular" },
+        resultHash: "r-retry",
+        exitCode: 0,
+        durationMs: 15,
+        ranAt: now,
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    const afterRetryProj = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...afterRetryProj,
+      checks: {
+        ...afterRetryProj.checks,
+        "chk-retry-ok": retryCheck,
+      },
+      claims: afterRetryProj.claims.map((c) =>
+        c.id === "clm-main"
+          ? { ...c, evidence: [...c.evidence, { checkId: "chk-retry-ok", role: "primary" as const }] }
+          : c,
+      ),
+      updatedAt: now,
+    });
+    await finalizeFullAutoSnapshot(projectDir, snap.snapshotId);
+
+    // Before Undo: chk-old-failed is dynamically superseded and its check.json was NEVER mutated.
+    assert.equal(await readFile(oldCheckJsonPath, "utf8"), oldCheckJsonBefore);
+    const evalBeforeUndo = evaluateProject(await readProject(projectDir));
+    assert.deepEqual(evalBeforeUndo.claims[0]?.supersededCheckIds, ["chk-old-failed"]);
+    assert.equal(evalBeforeUndo.claims[0]?.primaryStatus, "observed");
+
+    // Undo deletes chk-retry-ok and restores claims.json/project.json -> reopening un-supersedes chk-old-failed!
+    const undoRes = await undoFullAutoSnapshot(projectDir, snap.snapshotId);
+    assert.deepEqual(undoRes.restoredChecksRemoved, ["chk-retry-ok"]);
+    const reopened = await readProject(projectDir);
+    assert.equal(reopened.checks["chk-retry-ok"], undefined);
+    assert.ok(reopened.checks["chk-old-failed"]);
+    assert.equal(await readFile(oldCheckJsonPath, "utf8"), oldCheckJsonBefore);
+    const evalReopened = evaluateProject(reopened);
+    assert.equal(evalReopened.claims[0]?.supersededCheckIds, undefined);
+    assert.equal(evalReopened.claims[0]?.primaryStatus, "untested");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Undo rollback preserves rollbackDir when restoring a moved check dir or fetched file fails", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-undo-keep-rollback-"));
+  const projectDir = path.join(root, "proj");
+  const now = "2026-12-28T12:00:00.000Z";
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-rollback-keep",
+      title: "Rollback Preservation Test",
+      question: "Does failed rollback retain rollbackDir?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await mkdir(path.join(projectDir, "sources", "fetched"), { recursive: true });
+    const snap = await createFullAutoSnapshot(projectDir, "run-rb-1");
+
+    const checkDir = path.join(projectDir, "checks", "chk-rb-1");
+    await mkdir(checkDir, { recursive: true });
+    await writeFile(path.join(checkDir, "marker.txt"), "precious-check-data\n", "utf8");
+    const fetchedPath = path.join(projectDir, "sources", "fetched", "precious.csv");
+    await writeFile(fetchedPath, "col\n1\n", "utf8");
+    await finalizeFullAutoSnapshot(projectDir, snap.snapshotId);
+
+    // During Undo (after checkDir and fetchedPath were moved into rollbackDir), create non-empty colliding
+    // directories at both original paths so rollback rename() fails, then throw.
+    await assert.rejects(
+      () =>
+        undoFullAutoSnapshot(projectDir, snap.snapshotId, {
+          onBeforeConsumeSnapshot: async () => {
+            await mkdir(checkDir, { recursive: true });
+            await writeFile(path.join(checkDir, "blocker.txt"), "conflict\n", "utf8");
+            await mkdir(fetchedPath, { recursive: true });
+            await writeFile(path.join(fetchedPath, "blocker.txt"), "conflict\n", "utf8");
+            throw new Error("Simulated commit failure with colliding restore paths");
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Simulated commit failure with colliding restore paths/);
+        assert.match(err.message, /undo rollback also failed/i);
+        assert.match(err.message, /restore fetched file "fetched\/precious\.csv"/);
+        assert.match(err.message, /restore check "chk-rb-1"/);
+        assert.match(err.message, /rollback staging preserved at/);
+        return true;
+      },
+    );
+
+    const snapshotsDir = path.join(projectDir, "work", "v2-snapshots");
+    const entries = await readdir(snapshotsDir);
+    const rollbackDirs = entries.filter((name) => name.startsWith(`.undo-staging-${snap.snapshotId}-`));
+    assert.equal(rollbackDirs.length, 1, "rollbackDir must NOT be deleted when rollback restore fails");
+    const preservedRollbackDir = path.join(snapshotsDir, rollbackDirs[0]!);
+    assert.equal(
+      await readFile(path.join(preservedRollbackDir, "checks", "chk-rb-1", "marker.txt"), "utf8"),
+      "precious-check-data\n",
+    );
+    const stagedFetched = await readdir(path.join(preservedRollbackDir, "fetched"));
+    assert.equal(stagedFetched.length, 1);
+    assert.equal(await readFile(path.join(preservedRollbackDir, "fetched", stagedFetched[0]!), "utf8"), "col\n1\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("check-runner regressions: failed-check param rerun preserves paramsHash, successful rerun clears sourceRemovedFiles, publish window rolls back on failure, and execProcess kills forked grandchildren", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-check-runner-reg-"));
+  const projectDir = path.join(root, "proj");
+  const now = "2026-12-28T12:30:00.000Z";
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-chk-reg",
+      title: "Check Runner Regressions",
+      question: "Do check-runner invariants hold?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await writeFile(path.join(projectDir, "sources", "data.csv"), "x\n1\n2\n", "utf8");
+    const dataHash = await sha256File(path.join(projectDir, "sources", "data.csv"));
+
+    const marker = String(8100 + (process.pid % 400));
+    const scriptBody = `import argparse, json, shutil, subprocess, sys
+from pathlib import Path
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--params", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+    if params.get("spawn_grandchild"):
+        sleep_bin = shutil.which("sleep") or "/bin/sleep"
+        subprocess.Popen([sleep_bin, str(params["marker"])])
+    if params.get("fail"):
+        sys.stderr.write("intentional failure\\n")
+        sys.exit(2)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(json.dumps({
+        "verdict": "supports",
+        "summary": f"Succeeded with scale={params.get('scale', 1)}.",
+        "metrics": {"scale": params.get("scale", 1)},
+    }) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+`;
+    const failedSnap = await createFullAutoSnapshot(projectDir, "run-before-failed-check");
+    const checkDir = path.join(projectDir, "checks", "chk-reg");
+    await mkdir(checkDir, { recursive: true });
+    await writeFile(path.join(checkDir, "script.py"), scriptBody, "utf8");
+    const initialParamsText = `${JSON.stringify({ fail: true, scale: 1 }, null, 2)}\n`;
+    await writeFile(path.join(checkDir, "params.json"), initialParamsText, "utf8");
+
+    const seedFailedRegCheck = async (): Promise<void> => {
+      await mkdir(checkDir, { recursive: true });
+      await writeFile(path.join(checkDir, "script.py"), scriptBody, "utf8");
+      await writeFile(path.join(checkDir, "params.json"), initialParamsText, "utf8");
+      const base = await readProject(projectDir);
+      await writeProject(projectDir, {
+        ...base,
+        checks: {
+          ...base.checks,
+          "chk-reg": {
+            id: "chk-reg",
+            kind: "data",
+            title: "Regression check",
+            role: "primary",
+            verdict: "failed",
+            summary: "Check failed: initial error",
+            declaredInputs: ["data.csv"],
+            sourceRemovedFiles: ["data.csv"],
+            scriptPath: "checks/chk-reg/script.py",
+            paramsPath: "checks/chk-reg/params.json",
+            outDir: "checks/chk-reg/out",
+            dataUnit: {
+              unitIds: [],
+              inputHashes: [dataHash],
+              derivedFromHashes: [],
+              cohortIds: [],
+              rowFingerprintCounts: {},
+            },
+            authoredBy: { actor: "agent" },
+            createdAt: now,
+          },
+        },
+        updatedAt: now,
+      });
+    };
+    await seedFailedRegCheck();
+    await finalizeFullAutoSnapshot(projectDir, failedSnap.snapshotId);
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, failedSnap.snapshotId);
+
+    const projectJsonBeforeFailedRerun = await readFile(path.join(projectDir, "project.json"), "utf8");
+    const checkJsonBeforeFailedRerun = await readFile(path.join(checkDir, "check.json"), "utf8");
+
+    // 1. Parameter rerun with modified params on a previously FAILED check (result === undefined) that still fails
+    // MUST throw CheckRerunFailedError and NEVER write a mismatched lastRun.paramsHash!
+    await assert.rejects(
+      () => updateCheckParamsAndRerun(projectDir, "chk-reg", { scale: 2, fail: true }),
+      CheckRerunFailedError,
+    );
+    assert.equal(await readFile(path.join(checkDir, "params.json"), "utf8"), initialParamsText);
+    assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectJsonBeforeFailedRerun);
+    assert.equal(await readFile(path.join(checkDir, "check.json"), "utf8"), checkJsonBeforeFailedRerun);
+    const afterRejectedPatch = await readProject(projectDir);
+    assert.equal(afterRejectedPatch.checks["chk-reg"]?.lastRun, undefined);
+
+    // 2. MF #13: Plain Rerun (empty paramsPatch {}) on a previously FAILED check that still fails
+    // MUST throw CheckRerunFailedError with diagnostics, preserve project.json & check.json untouched,
+    // and keep undoFullAutoSnapshot working cleanly!
+    await assert.rejects(
+      () => updateCheckParamsAndRerun(projectDir, "chk-reg", {}),
+      (err: unknown) => {
+        assert.ok(err instanceof CheckRerunFailedError, `Expected CheckRerunFailedError, got ${String(err)}`);
+        assert.equal(err.exitCode, 2);
+        assert.match(err.stderrTail ?? "", /intentional failure/);
+        return true;
+      },
+    );
+    assert.equal(await readFile(path.join(checkDir, "params.json"), "utf8"), initialParamsText);
+    assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectJsonBeforeFailedRerun);
+    assert.equal(await readFile(path.join(checkDir, "check.json"), "utf8"), checkJsonBeforeFailedRerun);
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, failedSnap.snapshotId);
+    const undoneAfterFailedRerun = await undoFullAutoSnapshot(projectDir, failedSnap.snapshotId);
+    assert.deepEqual(undoneAfterFailedRerun.restoredChecksRemoved, ["chk-reg"]);
+    const afterUndoProject = await readProject(projectDir);
+    assert.equal(
+      afterUndoProject.checks["chk-reg"],
+      undefined,
+      "undoFullAutoSnapshot must succeed cleanly after rerunning an already-failed check with unchanged params",
+    );
+
+    // Re-seed chk-reg for steps 3 & 4.
+    await seedFailedRegCheck();
+
+    // 3. Successful rerun clears sourceRemovedFiles AND kills forked grandchild inheriting stdio promptly!
+    await writeProject(projectDir, {
+      ...(await readProject(projectDir)),
+      checks: {
+        ...(await readProject(projectDir)).checks,
+        "chk-reg": {
+          ...(await readProject(projectDir)).checks["chk-reg"]!,
+          sourceRemovedFiles: ["data.csv"],
+        },
+      },
+    });
+    const startedAt = Date.now();
+    const okRerun = await updateCheckParamsAndRerun(projectDir, "chk-reg", {
+      fail: false,
+      scale: 3,
+      spawn_grandchild: true,
+      marker,
+    });
+    assert.ok(Date.now() - startedAt < 10_000, "execProcess must not hang waiting for forked grandchild stdio");
+    assert.equal(await waitUntilGone(`sleep ${marker}`), 0, "execProcess must kill forked grandchild on exit");
+    assert.equal(okRerun.check.verdict, "supports");
+    assert.equal(okRerun.check.sourceRemovedFiles, undefined, "successful rerun must clear sourceRemovedFiles");
+
+    // 4. Failure during persistProject rolls back both out/ and params.json atomically AND leaves Undo intact,
+    // even if a partial check.json write occurred before persistProject threw.
+    const undoSnap = await createFullAutoSnapshot(projectDir, "run-before-persist-fail");
+    await finalizeFullAutoSnapshot(projectDir, undoSnap.snapshotId);
+    assert.equal((await getLatestUndoableSnapshot(projectDir))?.snapshotId, undoSnap.snapshotId);
+
+    const goodParamsText = await readFile(path.join(checkDir, "params.json"), "utf8");
+    const goodResultText = await readFile(path.join(checkDir, "out", "result.json"), "utf8");
+    const goodCheckJsonText = await readFile(path.join(checkDir, "check.json"), "utf8");
+    await assert.rejects(
+      () =>
+        updateCheckParamsAndRerun(
+          projectDir,
+          "chk-reg",
+          { scale: 42, spawn_grandchild: false },
+          {
+            writeProjectFn: async (_dir, nextProj) => {
+              // Simulate a partial check.json write followed by a project.json write failure (then store rollback).
+              await writeFile(
+                path.join(checkDir, "check.json"),
+                `${JSON.stringify(nextProj.checks["chk-reg"], null, 2)}\n`,
+                "utf8",
+              );
+              await writeFile(path.join(checkDir, "check.json"), goodCheckJsonText, "utf8");
+              throw new Error("Simulated persist failure");
+            },
+          },
+        ),
+      /Simulated persist failure/,
+    );
+    assert.equal(await readFile(path.join(checkDir, "params.json"), "utf8"), goodParamsText);
+    assert.equal(await readFile(path.join(checkDir, "out", "result.json"), "utf8"), goodResultText);
+    assert.equal(
+      (await getLatestUndoableSnapshot(projectDir))?.snapshotId,
+      undoSnap.snapshotId,
+      "Failed persistProject rollback must leave finalized Undo snapshot intact",
+    );
+
+    // 4b. If rollback itself fails after persistProject throws, the rollback error is surfaced loudly (not swallowed).
+    await assert.rejects(
+      () =>
+        updateCheckParamsAndRerun(
+          projectDir,
+          "chk-reg",
+          { scale: 99, spawn_grandchild: false },
+          {
+            writeProjectFn: async () => {
+              // Replace out/ backup target collision by removing the backup dir before rollback runs.
+              const entries = await readdir(checkDir);
+              for (const name of entries) {
+                if (name.startsWith(".out.prev.")) {
+                  await rm(path.join(checkDir, name), { recursive: true, force: true });
+                }
+              }
+              throw new Error("Simulated persist failure with broken backup");
+            },
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Simulated persist failure with broken backup/);
+        assert.match(err.message, /additionally, rollback failed: restore out\//);
+        return true;
+      },
+    );
+    // Restore clean out/result.json after the intentional broken-backup rollback test.
+    await mkdir(path.join(checkDir, "out"), { recursive: true });
+    await writeFile(path.join(checkDir, "out", "result.json"), goodResultText, "utf8");
+    await writeFile(path.join(checkDir, "params.json"), goodParamsText, "utf8");
+
+    // Also verify runDataCheck on a check with sourceRemovedFiles clears it on success.
+    await writeProject(projectDir, {
+      ...(await readProject(projectDir)),
+      checks: {
+        ...(await readProject(projectDir)).checks,
+        "chk-reg": {
+          ...(await readProject(projectDir)).checks["chk-reg"]!,
+          sourceRemovedFiles: ["data.csv"],
+        },
+      },
+    });
+    const directRun = await runDataCheck(projectDir, "chk-reg");
+    assert.equal(directRun.check.sourceRemovedFiles, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("LocalFakeV2AgentProgram emits valid DirectionQuestion schema grounded in sources/ and server.close() closes agent programs", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-fake-dir-server-close-"));
+  const boardDir = path.join(root, "board");
+  const stagingDir = path.join(root, "staging");
+  try {
+    await mkdir(path.join(boardDir, "sources"), { recursive: true });
+    await mkdir(stagingDir, { recursive: true });
+    const fake = new LocalFakeV2AgentProgram();
+
+    // Empty sources/ -> directionQuestions falls back to [].
+    await fake.startRun(
+      {
+        boardFolder: boardDir,
+        instruction: 'Return directionQuestions with EXACTLY 1 question with `"effect": "sets-question"`.',
+        model: "fake-v2",
+        effort: "medium",
+        runLogFile: path.join(root, "log1.jsonl"),
+        packageCacheFolder: root,
+        pythonsFolder: root,
+        uvPath: "uv",
+        extraWritableFolders: [stagingDir],
+      },
+      () => {},
+    ).done;
+    const emptyProposal = JSON.parse(await readFile(path.join(stagingDir, "proposal.json"), "utf8")) as {
+      directionQuestions: unknown[];
+    };
+    assert.deepEqual(emptyProposal.directionQuestions, []);
+
+    // With a real file in sources/, emits valid DirectionQuestion schema grounded in that file.
+    await writeFile(path.join(boardDir, "sources", "assay.csv"), "a,b\n1,2\n", "utf8");
+    await fake.startRun(
+      {
+        boardFolder: boardDir,
+        instruction: 'Return directionQuestions with EXACTLY 1 question with `"effect": "sets-question"`.',
+        model: "fake-v2",
+        effort: "medium",
+        runLogFile: path.join(root, "log2.jsonl"),
+        packageCacheFolder: root,
+        pythonsFolder: root,
+        uvPath: "uv",
+        extraWritableFolders: [stagingDir],
+      },
+      () => {},
+    ).done;
+    const validProposal = JSON.parse(await readFile(path.join(stagingDir, "proposal.json"), "utf8")) as {
+      directionQuestions: Array<{
+        id: string;
+        effect: string;
+        prompt: string;
+        groundedIn: string[];
+        options: Array<{ id: string; label: string; recommended?: boolean }>;
+      }>;
+    };
+    assert.equal(validProposal.directionQuestions.length, 1);
+    const q = validProposal.directionQuestions[0]!;
+    assert.equal(q.effect, "sets-question");
+    assert.ok(q.prompt.length > 0 && q.prompt.length <= 120);
+    assert.deepEqual(q.groundedIn, ["assay.csv"]);
+    assert.equal(q.options.length, 2);
+    assert.equal(q.options[0]!.id, "opt-primary");
+    assert.equal(q.options[0]!.recommended, true);
+    assert.equal(q.options[1]!.id, "opt-summary");
+    assert.equal(q.options[1]!.recommended, undefined);
+
+    // Verify server.close() calls program.close() on all agent programs.
+    let closedCount = 0;
+    const closableProgram: AgentProgram = {
+      name: "ClosableAgent",
+      defaultChoice: { model: "m" },
+      async listModels() {
+        return [{ name: "m", displayName: "M", efforts: [] }];
+      },
+      startRun() {
+        return { done: Promise.resolve(), stop: async () => {} };
+      },
+      async close() {
+        closedCount += 1;
+      },
+    };
+    const rendererDir = path.join(root, "renderer");
+    await mkdir(rendererDir, { recursive: true });
+    await writeFile(path.join(rendererDir, "index.html"), "<html><head></head><body></body></html>", "utf8");
+    const srv = await startServer({
+      boardsFolder: path.join(root, "boards"),
+      settingsFile: path.join(root, "settings.json"),
+      rendererFolder: rendererDir,
+      agentPrograms: [closableProgram],
+      openSourcePage: async () => {},
+      openExternalLink: async () => {},
+      openSignInLink: async () => {},
+      uvSetup: {
+        uvFolders: [],
+        dataFolder: path.join(root, "data"),
+        uvDownload: { version: "0.0.0", url: "https://example.invalid/uv.tar.gz", sha256: "0".repeat(64), archiveMember: "uv", timeoutMs: 1000 },
+      },
+    });
+    await srv.close();
+    assert.equal(closedCount, 1, "server.close() must invoke program.close() on all agent programs");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R2 Builder B regressions: alpha preserves design, design-absent drugA->drugB stays stale, max_control_abs normalizes to max_control_abs_effect, real multi-file save failure rolls back cleanly, and sampleIdColumn rerun refreshes dataUnit", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r2-builder-b-"));
+  const projectDir = path.join(root, "proj");
+  const now = "2026-12-29T10:00:00.000Z";
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-r2-b",
+      title: "Duo R2 Builder B Regressions",
+      question: "Does drugA raise response compared to vehicle?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const assayCsv = [
+      "plate_id,participant_id,condition,value",
+      "P1,U01,vehicle,10.00",
+      "P1,U02,vehicle,10.02",
+      "P1,U03,vehicle,9.98",
+      "P1,U04,vehicle,10.01",
+      "P1,U05,vehicle,9.99",
+      "P1,U06,vehicle,10.00",
+      "P1,U07,sham,10.11",
+      "P1,U08,sham,10.13",
+      "P1,U09,sham,10.10",
+      "P1,U10,sham,10.12",
+      "P1,U11,sham,10.14",
+      "P1,U12,sham,10.12",
+      "P1,U13,drugA,14.00",
+      "P1,U14,drugA,14.05",
+      "P1,U15,drugA,13.95",
+      "P1,U16,drugA,14.02",
+      "P1,U17,drugA,13.98",
+      "P1,U18,drugA,14.00",
+      "P1,U19,drugB,12.00",
+      "P1,U20,drugB,12.04",
+      "P1,U21,drugB,11.96",
+      "P1,U22,drugB,12.02",
+      "P1,U23,drugB,11.98",
+      "P1,U24,drugB,12.00",
+      "",
+    ].join("\n");
+    const assayPath = path.join(projectDir, "sources", "assay.csv");
+    await writeFile(assayPath, assayCsv, "utf8");
+    const assayHash = await sha256File(assayPath);
+
+    const twoGroupScript = `import argparse, csv, json
+from pathlib import Path
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--params", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+    ga = params.get("group_a", "drugA")
+    gb = params.get("group_b", "vehicle")
+    alpha = float(params.get("alpha", 0.05))
+    vals_a, vals_b = [], []
+    with (Path("sources") / params["input_csv"]).open("r", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row["condition"] == ga:
+                vals_a.append(float(row["value"]))
+            elif row["condition"] == gb:
+                vals_b.append(float(row["value"]))
+    diff = round((sum(vals_a) / len(vals_a)) - (sum(vals_b) / len(vals_b)), 4)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(json.dumps({
+        "verdict": "supports" if diff > 0.5 else "contradicts",
+        "summary": f"{ga} vs {gb} diff={diff} (alpha={alpha}).",
+        "metrics": {"diff": diff, "alpha": alpha},
+    }) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+`;
+
+    const primaryDir = path.join(projectDir, "checks", "chk-primary");
+    const negCtrlDir = path.join(projectDir, "checks", "chk-negctrl");
+    await Promise.all([mkdir(primaryDir, { recursive: true }), mkdir(negCtrlDir, { recursive: true })]);
+    await writeFile(path.join(primaryDir, "script.py"), twoGroupScript, "utf8");
+    await writeFile(
+      path.join(primaryDir, "params.json"),
+      `${JSON.stringify({ input_csv: "assay.csv", condition_column: "condition", value_column: "value", group_a: "drugA", group_b: "vehicle", alpha: 0.05 }, null, 2)}\n`,
+      "utf8",
+    );
+
+    await writeFile(path.join(negCtrlDir, "script.py"), createNegativeControlScript(), "utf8");
+    await writeFile(
+      path.join(negCtrlDir, "params.json"),
+      `${JSON.stringify(
+        {
+          input_csv: "sources/assay.csv",
+          condition_column: "condition",
+          value_column: "value",
+          baseline_label: "vehicle",
+          active_label: "drugA",
+          control_label: "sham",
+          max_control_ratio: 0.5,
+          max_control_abs_effect: 0.2,
+          max_control_abs: 0.2,
+          alpha: 0.05,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const baseProject = await readProject(projectDir);
+    const primaryCheck: Check = {
+      id: "chk-primary",
+      kind: "data",
+      title: "Primary drugA vs vehicle",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/chk-primary/script.py",
+      paramsPath: "checks/chk-primary/params.json",
+      outDir: "checks/chk-primary/out",
+      design: {
+        input_csv: "assay.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "drugA",
+          group_b: "vehicle",
+          control_label: "sham",
+        },
+      },
+      dataUnit: {
+        unitColumn: "plate_id",
+        unitColumnByInput: { "assay.csv": "plate_id" },
+        unitIds: ["P1"],
+        inputHashes: [assayHash],
+        derivedFromHashes: [],
+        cohortIds: ["cohort-a"],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const negCtrlCheck: Check = {
+      id: "chk-negctrl",
+      kind: "data",
+      title: "Negative control (sham)",
+      role: "control",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      targetCheckId: "chk-primary",
+      builtInBreakItKind: "negative-control",
+      declaredInputs: ["assay.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/chk-negctrl/script.py",
+      paramsPath: "checks/chk-negctrl/params.json",
+      outDir: "checks/chk-negctrl/out",
+      dataUnit: {
+        unitColumn: "plate_id",
+        unitColumnByInput: { "assay.csv": "plate_id" },
+        unitIds: ["P1"],
+        inputHashes: [assayHash],
+        derivedFromHashes: [],
+        cohortIds: ["cohort-a"],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    await writeProject(projectDir, {
+      ...baseProject,
+      checks: {
+        "chk-primary": primaryCheck,
+        "chk-negctrl": negCtrlCheck,
+      },
+      claims: [
+        {
+          id: "clm-drug",
+          text: "drugA increases value by {{chk-primary:diff:.2f}}.",
+          evidence: [
+            { checkId: "chk-primary", role: "primary" },
+            { checkId: "chk-negctrl", role: "control" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    // Baseline runs.
+    const basePrimaryRun = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(basePrimaryRun.check.verdict, "supports");
+    const basePrimaryHash = computeTargetCheckRunHash(basePrimaryRun.check);
+    assert.ok(basePrimaryHash);
+
+    const baseNegCtrlRun = await runDataCheck(projectDir, "chk-negctrl");
+    assert.equal(baseNegCtrlRun.check.verdict, "supports", "Control effect ~0.12 should pass under max_control_abs=0.20");
+    assert.equal(baseNegCtrlRun.check.targetCheckRunHash, basePrimaryHash);
+
+    // 1. MF #5b: Changing non-structural `alpha` on a two-group primary check preserves `design`
+    //    AND allows dependent stress-test Rerun to refresh cleanly!
+    const alphaRerun = await updateCheckParamsAndRerun(projectDir, "chk-primary", { alpha: 0.01 });
+    assert.equal(alphaRerun.check.verdict, "supports");
+    assert.deepEqual(alphaRerun.check.design, primaryCheck.design, "Changing alpha must NOT remove check.design");
+    assert.equal(alphaRerun.after.project.checks["chk-negctrl"]?.verdict, "stale");
+    const primaryHashAfterAlpha = computeTargetCheckRunHash(alphaRerun.check);
+    assert.ok(primaryHashAfterAlpha && primaryHashAfterAlpha !== basePrimaryHash);
+
+    const refreshedNegCtrl = await updateCheckParamsAndRerun(projectDir, "chk-negctrl", {});
+    assert.equal(refreshedNegCtrl.check.verdict, "supports");
+    assert.equal(refreshedNegCtrl.check.targetCheckRunHash, primaryHashAfterAlpha);
+
+    // 2. MF #5e: Patching `max_control_abs` from 0.20 -> 0.05 updates canonical `max_control_abs_effect`
+    //    and deletes `max_control_abs` so Python enforces 0.05 (control effect ~0.12 now fails/contradicts)!
+    const tighterNegCtrl = await updateCheckParamsAndRerun(projectDir, "chk-negctrl", { max_control_abs: 0.05 });
+    const persistedNegParams = JSON.parse(
+      await readFile(path.join(negCtrlDir, "params.json"), "utf8"),
+    ) as Record<string, unknown>;
+    assert.equal(persistedNegParams.max_control_abs_effect, 0.05);
+    assert.equal(Object.hasOwn(persistedNegParams, "max_control_abs"), false, "Duplicate max_control_abs must be deleted");
+    assert.notEqual(
+      tighterNegCtrl.check.verdict,
+      "supports",
+      `Control effect ~0.12 must fail once max_control_abs=0.05 is enforced (got ${tighterNegCtrl.check.verdict}: ${tighterNegCtrl.check.summary})`,
+    );
+
+    // Also verify patching max_control_abs_effect back to 0.20 restores passing verdict and keeps no stale alias.
+    const relaxedNegCtrl = await updateCheckParamsAndRerun(projectDir, "chk-negctrl", { max_control_abs_effect: 0.2 });
+    assert.equal(relaxedNegCtrl.check.verdict, "supports");
+    const relaxedNegParams = JSON.parse(
+      await readFile(path.join(negCtrlDir, "params.json"), "utf8"),
+    ) as Record<string, unknown>;
+    assert.equal(relaxedNegParams.max_control_abs_effect, 0.2);
+    assert.equal(Object.hasOwn(relaxedNegParams, "max_control_abs"), false);
+
+    // 3. MF #5c: Target check WITHOUT `design` switching group_a from "drugA" -> "drugB"
+    //    must cause findTargetDesignMismatches to catch the mismatch and keep the drugA control `stale`!
+    const drugBRerun = await updateCheckParamsAndRerun(projectDir, "chk-primary", { group_a: "drugB" });
+    assert.equal(drugBRerun.check.design, undefined, "Changing group_a to drugB invalidates cached drugA design");
+    assert.equal(drugBRerun.after.project.checks["chk-negctrl"]?.verdict, "stale");
+
+    // Direct unit check on exported findTargetDesignMismatches for design-absent target (active_label & custom cutoff).
+    const activeMismatches = findTargetDesignMismatches(
+      { active_label: "drugA", baseline_label: "vehicle" },
+      drugBRerun.check,
+      { group_a: "drugB", group_b: "vehicle" },
+    );
+    assert.ok(activeMismatches.some((m) => m.includes("drugA") && m.includes("drugB")));
+
+    const customCutoffMismatches = findTargetDesignMismatches(
+      { baseline_cutoff: 5, cutoffs: [3, 5, 7] },
+      drugBRerun.check,
+      { dose_cutoff: 7 },
+      { isCutoffSweep: true },
+    );
+    assert.ok(customCutoffMismatches.some((m) => m.includes("dose_cutoff") && m.includes("7")));
+
+    const missingCutoffMismatches = findTargetDesignMismatches(
+      { baseline_cutoff: 5, cutoffs: [3, 5, 7] },
+      drugBRerun.check,
+      { alpha: 0.05 },
+      { isCutoffSweep: true },
+    );
+    assert.ok(
+      missingCutoffMismatches.some((m) => m.includes("Target check has no structured design to verify baseline_cutoff")),
+    );
+
+    // End-to-end Rerun of the drugA negative control while target has no design and group_a="drugB" stays stale!
+    const staleNegCtrlRerun = await updateCheckParamsAndRerun(projectDir, "chk-negctrl", {});
+    assert.equal(staleNegCtrlRerun.check.verdict, "stale", "drugA negative control must remain stale after target switches to drugB");
+    assert.equal(
+      staleNegCtrlRerun.check.targetCheckRunHash,
+      primaryHashAfterAlpha,
+      "Stale negative control must NOT advance targetCheckRunHash",
+    );
+
+    // 4. Multi-file save failure (real writeProject writes check.json then fails on project.json)
+    //    rolls back BOTH params.json/out/ AND project.json/check.json cleanly!
+    const paramsBeforeFail = await readFile(path.join(primaryDir, "params.json"), "utf8");
+    const resultBeforeFail = await readFile(path.join(primaryDir, "out", "result.json"), "utf8");
+    const projectJsonBeforeFail = await readFile(path.join(projectDir, "project.json"), "utf8");
+    const checkJsonBeforeFail = await readFile(path.join(primaryDir, "check.json"), "utf8");
+    if (process.geteuid?.() !== 0) {
+      await assert.rejects(
+        () =>
+          updateCheckParamsAndRerun(
+            projectDir,
+            "chk-primary",
+            { alpha: 0.02 },
+            {
+              writeProjectFn: async (dir, nextProj) => {
+                // Make projectDir read-only while checks/chk-primary/ remains writable so real writeProject
+                // writes check.json first, then fails on claims.json/project.json and rolls back check.json.
+                await chmod(dir, 0o555);
+                try {
+                  await writeProject(dir, nextProj);
+                } finally {
+                  await chmod(dir, 0o755);
+                }
+              },
+            },
+          ),
+        /EACCES|EPERM/,
+      );
+      assert.equal(await readFile(path.join(primaryDir, "params.json"), "utf8"), paramsBeforeFail);
+      assert.equal(await readFile(path.join(primaryDir, "out", "result.json"), "utf8"), resultBeforeFail);
+      assert.equal(await readFile(path.join(projectDir, "project.json"), "utf8"), projectJsonBeforeFail);
+      assert.equal(await readFile(path.join(primaryDir, "check.json"), "utf8"), checkJsonBeforeFail);
+    }
+
+    // 5. MF #1: Correcting sampleIdColumn in sourceSamplingRecords (matching exact SHA-256) and rerunning
+    //    refreshes dataUnit.unitIds, unitColumn, and unitColumnByInput from the new column!
+    const projBeforeSampling = await readProject(projectDir);
+    assert.deepEqual(projBeforeSampling.checks["chk-primary"]?.dataUnit.unitIds, ["P1"]);
+    assert.equal(projBeforeSampling.checks["chk-primary"]?.dataUnit.unitColumn, "plate_id");
+
+    // Wrong sourceHash must be ignored.
+    await writeProject(projectDir, {
+      ...projBeforeSampling,
+      sourceSamplingRecords: {
+        "assay.csv": {
+          sourceFile: "assay.csv",
+          sourceHash: "0".repeat(64),
+          sampledPopulation: "Assay cohort",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "participant_id",
+          cohortId: "cohort-a",
+          confirmedBy: "scientist",
+          confirmedAt: now,
+        },
+      },
+      updatedAt: now,
+    });
+    const wrongHashRerun = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(wrongHashRerun.check.dataUnit.unitColumn, "plate_id");
+    assert.deepEqual(wrongHashRerun.check.dataUnit.unitIds, ["P1"]);
+
+    // Exact matching sourceHash refreshes unitIds, unitColumn, and unitColumnByInput on rerun!
+    const projBeforeExact = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projBeforeExact,
+      sourceSamplingRecords: {
+        "assay.csv": {
+          sourceFile: "assay.csv",
+          sourceHash: assayHash,
+          sampledPopulation: "Assay cohort",
+          sampleIdSystem: "participant_id",
+          sampleIdColumn: "participant_id",
+          cohortId: "cohort-a",
+          confirmedBy: "scientist",
+          confirmedAt: now,
+        },
+      },
+      updatedAt: now,
+    });
+    const refreshedSamplingRerun = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(refreshedSamplingRerun.check.dataUnit.unitColumn, "participant_id");
+    assert.deepEqual(refreshedSamplingRerun.check.dataUnit.unitColumnByInput, { "assay.csv": "participant_id" });
+    assert.equal(refreshedSamplingRerun.check.dataUnit.unitIds.length, 24);
+    assert.ok(refreshedSamplingRerun.check.dataUnit.unitIds.includes("U01"));
+    assert.ok(refreshedSamplingRerun.check.dataUnit.unitIds.includes("U24"));
+  } finally {
+    await chmod(projectDir, 0o755).catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R3 Builder B regressions: unknown target param removes design (MF #3a), full stress-test param & unverifiable checks stay stale (MF #3b), custom primary max_control_abs preserved (MF #4c), and separate baseline_cutoff passes cutoff-sweep validation (SF)", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-r3-builder-b-"));
+  const projectDir = path.join(root, "proj");
+  const now = "2026-12-29T12:00:00.000Z";
+  try {
+    await createProjectFolder(projectDir, {
+      id: "proj-r3-b",
+      title: "Duo R3 Builder B Regressions",
+      question: "Does drugA outperform placebo across blocks?",
+      scopeNotes: "",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const trialCsv = [
+      "sample_id,block,visit,condition,value",
+      "S01,B1,V1,placebo,10.0",
+      "S02,B1,V1,placebo,10.2",
+      "S03,B1,V1,placebo,10.1",
+      "S04,B1,V1,drugA,15.0",
+      "S05,B1,V1,drugA,15.2",
+      "S06,B1,V1,drugA,15.1",
+      "S07,B2,V1,placebo,10.1",
+      "S08,B2,V1,placebo,9.9",
+      "S09,B2,V1,placebo,10.0",
+      "S10,B2,V1,drugA,14.9",
+      "S11,B2,V1,drugA,15.1",
+      "S12,B2,V1,drugA,15.0",
+      "S13,B1,V1,drugB,12.5",
+      "S14,B1,V1,drugB,12.7",
+      "S15,B1,V1,drugB,12.6",
+      "S16,B2,V1,drugB,12.4",
+      "S17,B2,V1,drugB,12.6",
+      "S18,B2,V1,drugB,12.5",
+      "",
+    ].join("\n");
+    const trialPath = path.join(projectDir, "sources", "trial.csv");
+    await writeFile(trialPath, trialCsv, "utf8");
+    const trialHash = await sha256File(trialPath);
+
+    const customTreatmentScript = `import argparse, csv, json
+from pathlib import Path
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--params", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+    tx = params["treatment"]
+    ctrl = params["control"]
+    max_abs = float(params["max_control_abs"])
+    alpha = float(params.get("alpha", 0.05))
+    vt, vc = [], []
+    with (Path("sources") / "trial.csv").open("r", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row["condition"] == tx:
+                vt.append(float(row["value"]))
+            elif row["condition"] == ctrl:
+                vc.append(float(row["value"]))
+    diff = round((sum(vt) / len(vt)) - (sum(vc) / len(vc)), 4)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(json.dumps({
+        "verdict": "supports" if diff > max_abs else "contradicts",
+        "summary": f"{tx} vs {ctrl}: diff={diff} (alpha={alpha}, max_control_abs={max_abs}).",
+        "metrics": {"diff": diff, "alpha": alpha, "max_control_abs": max_abs},
+    }) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+`;
+
+    const primaryDir = path.join(projectDir, "checks", "chk-r3-primary");
+    const permDir = path.join(projectDir, "checks", "chk-r3-perm");
+    await Promise.all([mkdir(primaryDir, { recursive: true }), mkdir(permDir, { recursive: true })]);
+    await writeFile(path.join(primaryDir, "script.py"), customTreatmentScript, "utf8");
+    await writeFile(
+      path.join(primaryDir, "params.json"),
+      `${JSON.stringify(
+        {
+          treatment: "drugA",
+          control: "placebo",
+          block_column: "block",
+          claim_assertion: "effect",
+          alpha: 0.05,
+          max_control_abs: 0.4,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    await writeFile(path.join(permDir, "script.py"), createLabelPermutationScript(), "utf8");
+    await writeFile(
+      path.join(permDir, "params.json"),
+      `${JSON.stringify(
+        {
+          input_csv: "sources/trial.csv",
+          condition_column: "condition",
+          value_column: "value",
+          group_a: "drugA",
+          group_b: "placebo",
+          block_column: "block",
+          claim_assertion: "effect",
+          n_permutations: 100,
+          alpha: 0.05,
+          seed: 7,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const baseProject = await readProject(projectDir);
+    const primaryCheck: Check = {
+      id: "chk-r3-primary",
+      kind: "data",
+      title: "Primary drugA vs placebo",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      declaredInputs: ["trial.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/chk-r3-primary/script.py",
+      paramsPath: "checks/chk-r3-primary/params.json",
+      outDir: "checks/chk-r3-primary/out",
+      design: {
+        input_csv: "trial.csv",
+        value_column: "value",
+        comparison: {
+          kind: "two-group",
+          condition_column: "condition",
+          group_a: "drugA",
+          group_b: "placebo",
+        },
+        unit_column: "sample_id",
+        block_column: "block",
+        claimAssertion: "effect",
+      },
+      dataUnit: {
+        unitColumn: "sample_id",
+        unitIds: ["S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08"],
+        inputHashes: [trialHash],
+        derivedFromHashes: [],
+        cohortIds: ["trial-c1"],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const permCheck: Check = {
+      id: "chk-r3-perm",
+      kind: "data",
+      title: "Label permutation (drugA vs placebo)",
+      role: "break-it",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      targetCheckId: "chk-r3-primary",
+      declaredInputs: ["trial.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/chk-r3-perm/script.py",
+      paramsPath: "checks/chk-r3-perm/params.json",
+      outDir: "checks/chk-r3-perm/out",
+      dataUnit: {
+        unitColumn: "sample_id",
+        unitIds: ["S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08"],
+        inputHashes: [trialHash],
+        derivedFromHashes: [],
+        cohortIds: ["trial-c1"],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    await writeProject(projectDir, {
+      ...baseProject,
+      checks: {
+        "chk-r3-primary": primaryCheck,
+        "chk-r3-perm": permCheck,
+      },
+      claims: [
+        {
+          id: "clm-trial",
+          text: "drugA increases value by {{chk-r3-primary:diff:.2f}}.",
+          evidence: [
+            { checkId: "chk-r3-primary", role: "primary" },
+            { checkId: "chk-r3-perm", role: "break-it" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const runPrimary0 = await runDataCheck(projectDir, "chk-r3-primary");
+    assert.equal(runPrimary0.check.verdict, "supports");
+    const runPerm0 = await runDataCheck(projectDir, "chk-r3-perm");
+    assert.equal(runPerm0.check.verdict, "supports");
+    const primaryHash0 = computeTargetCheckRunHash(runPrimary0.check);
+    assert.equal(runPerm0.check.targetCheckRunHash, primaryHash0);
+
+    // MF #4c: Editing an unrelated param (`alpha`) OR `max_control_abs` on a custom primary script MUST leave
+    // `max_control_abs` untouched in params.json (never renamed to `max_control_abs_effect`)!
+    const alphaEdit = await updateCheckParamsAndRerun(projectDir, "chk-r3-primary", { alpha: 0.01 });
+    assert.equal(alphaEdit.check.verdict, "supports");
+    assert.deepEqual(alphaEdit.check.design, primaryCheck.design, "Allowlisted alpha change preserves design");
+    const paramsAfterAlpha = JSON.parse(await readFile(path.join(primaryDir, "params.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(paramsAfterAlpha.max_control_abs, 0.4, "Custom primary max_control_abs must stay untouched");
+    assert.equal(Object.hasOwn(paramsAfterAlpha, "max_control_abs_effect"), false);
+
+    const directMaxControlAbsEdit = await updateCheckParamsAndRerun(projectDir, "chk-r3-primary", {
+      max_control_abs: 0.5,
+    });
+    assert.equal(directMaxControlAbsEdit.check.verdict, "supports");
+    const paramsAfterDirect = JSON.parse(await readFile(path.join(primaryDir, "params.json"), "utf8")) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(paramsAfterDirect.max_control_abs, 0.5, "Custom primary max_control_abs must NOT be renamed");
+    assert.equal(Object.hasOwn(paramsAfterDirect, "max_control_abs_effect"), false);
+    // Non-allowlisted param `max_control_abs` on a primary check invalidates cached design.
+    assert.equal(directMaxControlAbsEdit.check.design, undefined);
+
+    // Restore design for MF #3a test: unknown target parameter `treatment: "drugA" -> "drugB"` MUST remove `design`!
+    const projRestore = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...projRestore,
+      checks: {
+        ...projRestore.checks,
+        "chk-r3-primary": {
+          ...projRestore.checks["chk-r3-primary"]!,
+          design: primaryCheck.design,
+        },
+      },
+    });
+    const switchTreatment = await updateCheckParamsAndRerun(projectDir, "chk-r3-primary", { treatment: "drugB" });
+    assert.equal(switchTreatment.check.verdict, "supports");
+    assert.equal(
+      switchTreatment.check.design,
+      undefined,
+      "Changing unknown parameter `treatment` from drugA to drugB MUST invalidate cached design",
+    );
+    const trialProfile = await profileCsvFile(trialPath);
+    assert.deepEqual(
+      planDeterministicBreakIts(switchTreatment.check.design, trialProfile),
+      [],
+      "Planner must NOT plan obsolete drugA stress tests once design is removed",
+    );
+    assert.equal(switchTreatment.after.project.checks["chk-r3-perm"]?.verdict, "stale");
+
+    // MF #3b: Rerunning the drugA permutation against target `treatment: "drugB"` MUST keep it stale!
+    const rerunStalePerm = await updateCheckParamsAndRerun(projectDir, "chk-r3-perm", {});
+    assert.equal(rerunStalePerm.check.verdict, "stale");
+    assert.equal(rerunStalePerm.check.targetCheckRunHash, primaryHash0);
+
+    // MF #3b: claim_assertion ("effect" vs "equivalence" / "no-difference") and block_column mismatches keep stress test stale!
+    const claimAssertMismatch = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        condition_column: "condition",
+        value_column: "value",
+        group_a: "drugB",
+        group_b: "placebo",
+        block_column: "block",
+        claim_assertion: "effect",
+        n_permutations: 100,
+      },
+      switchTreatment.check,
+      {
+        treatment: "drugB",
+        control: "placebo",
+        block_column: "block",
+        claim_assertion: "equivalence",
+      },
+    );
+    assert.ok(
+      claimAssertMismatch.some((m) => m.includes("claim_assertion") && m.includes("equivalence")),
+      `Expected claim_assertion mismatch, got: ${JSON.stringify(claimAssertMismatch)}`,
+    );
+
+    const noDiffMismatch = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        condition_column: "condition",
+        value_column: "value",
+        group_a: "drugA",
+        group_b: "placebo",
+        block_column: "block",
+        claim_assertion: "effect",
+        n_permutations: 100,
+      },
+      {
+        ...switchTreatment.check,
+        design: {
+          ...primaryCheck.design!,
+          claimAssertion: "no-difference",
+        },
+      },
+      { treatment: "drugA", control: "placebo", block_column: "block" },
+    );
+    assert.ok(
+      noDiffMismatch.some((m) => m.includes("claim_assertion") && m.includes("no-difference")),
+      `Expected design claimAssertion mismatch, got: ${JSON.stringify(noDiffMismatch)}`,
+    );
+
+    const blockColMismatch = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        condition_column: "condition",
+        value_column: "value",
+        group_a: "drugB",
+        group_b: "placebo",
+        block_column: "block",
+        claim_assertion: "effect",
+        n_permutations: 100,
+      },
+      switchTreatment.check,
+      {
+        treatment: "drugB",
+        control: "placebo",
+        block_column: "site_block",
+        claim_assertion: "effect",
+      },
+    );
+    assert.ok(
+      blockColMismatch.some((m) => m.includes("block_column") && m.includes("site_block")),
+      `Expected block_column mismatch, got: ${JSON.stringify(blockColMismatch)}`,
+    );
+
+    // MF #3b: Unverifiable unknown target key (`cohort`) or missing `control_label` when design is absent keeps stress test stale!
+    const unknownTargetKeyMismatch = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        condition_column: "condition",
+        value_column: "value",
+        group_a: "drugB",
+        group_b: "placebo",
+      },
+      switchTreatment.check,
+      {
+        treatment: "drugB",
+        control: "placebo",
+        cohort: "Cohort2",
+      },
+    );
+    assert.ok(
+      unknownTargetKeyMismatch.some((m) => m.includes("cohort")),
+      `Expected unverifiable unknown target parameter mismatch, got: ${JSON.stringify(unknownTargetKeyMismatch)}`,
+    );
+
+    const unverifiableControlLabel = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        condition_column: "condition",
+        value_column: "value",
+        active_label: "drugB",
+        baseline_label: "placebo",
+        control_label: "sham",
+      },
+      switchTreatment.check,
+      {
+        treatment: "drugB",
+        control: "placebo",
+      },
+    );
+    assert.ok(
+      unverifiableControlLabel.some((m) => m.includes("control_label")),
+      `Expected unverifiable control_label mismatch, got: ${JSON.stringify(unverifiableControlLabel)}`,
+    );
+
+    // SF Stress tests: cutoff-sweep with separately specified baseline_cutoff=10 and cutoffs=[8, 12] (omitting 10)
+    // MUST pass validation against target cutoff=10 (both with design and without design)!
+    const thresholdTargetWithDesign: Check = {
+      ...switchTreatment.check,
+      design: {
+        input_csv: "trial.csv",
+        value_column: "value",
+        comparison: {
+          kind: "threshold",
+          threshold_column: "value",
+          cutoff: 10,
+          cutoff_param: "cutoff",
+        },
+        low_operator: "lt",
+      },
+    };
+    const separateBaselineWithDesign = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        threshold_column: "value",
+        value_column: "value",
+        baseline_cutoff: 10,
+        cutoffs: [8, 12],
+        low_operator: "lt",
+      },
+      thresholdTargetWithDesign,
+      { cutoff: 10 },
+      { isCutoffSweep: true },
+    );
+    assert.deepEqual(
+      separateBaselineWithDesign,
+      [],
+      `Expected separate baseline_cutoff=10 + cutoffs=[8, 12] to pass with design, got: ${JSON.stringify(separateBaselineWithDesign)}`,
+    );
+
+    const separateBaselineWithoutDesign = findTargetDesignMismatches(
+      {
+        input_csv: "trial.csv",
+        threshold_column: "value",
+        value_column: "value",
+        baseline_cutoff: 10,
+        cutoffs: [8, 12],
+        low_operator: "lt",
+      },
+      { ...thresholdTargetWithDesign, design: undefined },
+      { cutoff: 10 },
+      { isCutoffSweep: true },
+    );
+    assert.deepEqual(
+      separateBaselineWithoutDesign,
+      [],
+      `Expected separate baseline_cutoff=10 + cutoffs=[8, 12] to pass without design, got: ${JSON.stringify(separateBaselineWithoutDesign)}`,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Duo R4: design-first mismatch checks (MF #4), cleared unit_column / omitted estimand (MF #5), custom Quick Confound grouping (MF #6), and builtInBreakItKind-gated negative-control rename", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "deep-dive-v2-r4-runner-"));
+  try {
+    const projectDir = path.join(root, "proj");
+    await createProjectFolder(projectDir, {
+      id: "proj-r4",
+      title: "Duo R4 Runner Fixes",
+      question: "Does treatment A increase score over B?",
+    });
+
+    // 4-participant paired dataset (A=10, B=0 -> paired min p = 2 / 2^4 = 0.125 > 0.05; unpaired min p ~ 0.0286 <= 0.05).
+    const pairedCsv = [
+      "patient_id,site,batch,arm,score",
+      "P1,SiteA,B1,B,0.0",
+      "P1,SiteA,B1,A,10.0",
+      "P2,SiteA,B2,B,0.0",
+      "P2,SiteA,B2,A,10.0",
+      "P3,SiteB,B1,B,0.0",
+      "P3,SiteB,B1,A,10.0",
+      "P4,SiteB,B2,B,0.0",
+      "P4,SiteB,B2,A,10.0",
+      "",
+    ].join("\n");
+    const pairedPath = path.join(projectDir, "sources", "paired.csv");
+    await writeFile(pairedPath, pairedCsv, "utf8");
+    const pairedHash = await sha256File(pairedPath);
+
+    const pairedPrimaryScript = `import argparse, csv, json
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--params", required=True)
+p.add_argument("--out", required=True)
+a = p.parse_args()
+params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+gcol = params["group_column"]
+va, vb = [], []
+with (Path("sources") / "paired.csv").open("r", encoding="utf-8") as fh:
+    for row in csv.DictReader(fh):
+        if row[gcol] == "A":
+            va.append(float(row["score"]))
+        elif row[gcol] == "B":
+            vb.append(float(row["score"]))
+diff = round((sum(va) / len(va)) - (sum(vb) / len(vb)), 4)
+out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+(out / "result.json").write_text(json.dumps({
+    "verdict": "supports" if diff > 0 else "contradicts",
+    "summary": f"Paired diff={diff}",
+    "metrics": {"diff": diff},
+}) + "\\n", encoding="utf-8")
+`;
+    const customAgentCtrlScript = `import argparse, json
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--params", required=True)
+p.add_argument("--out", required=True)
+a = p.parse_args()
+params = json.loads(Path(a.params).read_text(encoding="utf-8"))
+val = float(params["max_control_abs"])
+out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+(out / "result.json").write_text(json.dumps({
+    "verdict": "supports",
+    "summary": f"Custom agent control max_control_abs={val}",
+    "metrics": {"max_control_abs": val},
+    "details": {"break_it_kind": "negative-control"},
+}) + "\\n", encoding="utf-8")
+`;
+
+    const now = "2026-12-29T12:00:00.000Z";
+    const primaryDir = path.join(projectDir, "checks", "chk-r4-paired");
+    const permDir = path.join(projectDir, "checks", "breakit-label-permutation-r4");
+    const customCtrlDir = path.join(projectDir, "checks", "breakit-negative-control-custom");
+    await Promise.all([
+      mkdir(primaryDir, { recursive: true }),
+      mkdir(permDir, { recursive: true }),
+      mkdir(customCtrlDir, { recursive: true }),
+    ]);
+
+    await writeFile(path.join(primaryDir, "script.py"), pairedPrimaryScript, "utf8");
+    // Notice colliding free-form key `group_column: "arm"` in params.json while design.group_columns = ["site"]!
+    await writeFile(
+      path.join(primaryDir, "params.json"),
+      `${JSON.stringify({ group_column: "arm", value_column: "score", alpha: 0.05 }, null, 2)}\n`,
+      "utf8",
+    );
+    await writeFile(path.join(permDir, "script.py"), createLabelPermutationScript(), "utf8");
+    await writeFile(
+      path.join(permDir, "params.json"),
+      `${JSON.stringify(
+        {
+          input_csv: "sources/paired.csv",
+          condition_column: "arm",
+          value_column: "score",
+          group_a: "A",
+          group_b: "B",
+          unit_column: "patient_id",
+          n_permutations: 200,
+          alpha: 0.05,
+          seed: 42,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    await writeFile(path.join(customCtrlDir, "script.py"), customAgentCtrlScript, "utf8");
+    await writeFile(
+      path.join(customCtrlDir, "params.json"),
+      `${JSON.stringify({ max_control_abs: 0.25 }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const baseProject = await readProject(projectDir);
+    const pairedPrimary: Check = {
+      id: "chk-r4-paired",
+      kind: "data",
+      title: "Paired primary check",
+      role: "primary",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      declaredInputs: ["paired.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/chk-r4-paired/script.py",
+      paramsPath: "checks/chk-r4-paired/params.json",
+      outDir: "checks/chk-r4-paired/out",
+      design: {
+        input_csv: "paired.csv",
+        value_column: "score",
+        comparison: { kind: "two-group", condition_column: "arm", group_a: "A", group_b: "B" },
+        unit_column: "patient_id",
+        group_columns: ["site"],
+      },
+      dataUnit: {
+        unitColumn: "patient_id",
+        unitIds: ["P1", "P2", "P3", "P4"],
+        inputHashes: [pairedHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+    const pairedPerm: Check = {
+      id: "breakit-label-permutation-r4",
+      kind: "data",
+      title: "Paired label permutation",
+      role: "break-it",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      targetCheckId: pairedPrimary.id,
+      builtInBreakItKind: "label-permutation",
+      declaredInputs: ["paired.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/breakit-label-permutation-r4/script.py",
+      paramsPath: "checks/breakit-label-permutation-r4/params.json",
+      outDir: "checks/breakit-label-permutation-r4/out",
+      dataUnit: {
+        unitColumn: "patient_id",
+        unitIds: ["P1", "P2", "P3", "P4"],
+        inputHashes: [pairedHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "scientist" },
+      createdAt: now,
+    };
+    const customAgentCtrl: Check = {
+      id: "breakit-negative-control-custom",
+      kind: "data",
+      title: "Custom agent control reporting break_it_kind",
+      role: "control",
+      verdict: "inconclusive",
+      summary: "Pending.",
+      supersedesMeta: { claimId: "clm-r4", role: "control", kind: "negative-control" },
+      declaredInputs: ["paired.csv"],
+      evidenceSourceKind: "measured",
+      scriptPath: "checks/breakit-negative-control-custom/script.py",
+      paramsPath: "checks/breakit-negative-control-custom/params.json",
+      outDir: "checks/breakit-negative-control-custom/out",
+      dataUnit: {
+        unitColumn: "patient_id",
+        unitIds: ["P1", "P2", "P3", "P4"],
+        inputHashes: [pairedHash],
+        derivedFromHashes: [],
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      authoredBy: { actor: "agent" },
+      createdAt: now,
+    };
+
+    await writeProject(projectDir, {
+      ...baseProject,
+      checks: {
+        [pairedPrimary.id]: pairedPrimary,
+        [pairedPerm.id]: pairedPerm,
+        [customAgentCtrl.id]: customAgentCtrl,
+      },
+      claims: [
+        {
+          id: "clm-r4",
+          text: "A increases score over B by {{chk-r4-paired:diff:.2f}}.",
+          evidence: [
+            { checkId: pairedPrimary.id, role: "primary" },
+            { checkId: pairedPerm.id, role: "break-it" },
+            { checkId: customAgentCtrl.id, role: "control" },
+          ],
+          authoredBy: { actor: "scientist" },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      updatedAt: now,
+    });
+
+    const priRun = await runDataCheck(projectDir, pairedPrimary.id);
+    assert.equal(priRun.check.verdict, "supports");
+    const priHash = computeTargetCheckRunHash(priRun.check);
+    assert.ok(priHash);
+
+    // MF #4: Structured design takes precedence over colliding free-form targetParamsOnDisk.group_column = "arm"!
+    const targetParams = { group_column: "arm", value_column: "score", alpha: 0.05 };
+    const logoMatches = findTargetDesignMismatches(
+      {
+        input_csv: "paired.csv",
+        group_column: "site",
+        condition_column: "arm",
+        value_column: "score",
+        group_a: "A",
+        group_b: "B",
+      },
+      priRun.check,
+      targetParams,
+    );
+    assert.deepEqual(logoMatches, [], `MF #4: planned LOGO on "site" must not collide with targetParams.group_column="arm": ${JSON.stringify(logoMatches)}`);
+
+    const subRevMatches = findTargetDesignMismatches(
+      {
+        input_csv: "paired.csv",
+        stratum_column: "site",
+        condition_column: "arm",
+        value_column: "score",
+        group_a: "A",
+        group_b: "B",
+      },
+      priRun.check,
+      targetParams,
+    );
+    assert.deepEqual(subRevMatches, [], `MF #4: planned subgroup-reversal on "site" must be accepted: ${JSON.stringify(subRevMatches)}`);
+
+    // MF #6: Quick Confound testing custom grouping column "batch" (not in design.group_columns: ["site"]) is accepted!
+    const quickConfoundBatch = findTargetDesignMismatches(
+      {
+        input_csv: "paired.csv",
+        stratum_column: "batch",
+        condition_column: "arm",
+        value_column: "score",
+        group_a: "A",
+        group_b: "B",
+      },
+      priRun.check,
+      targetParams,
+    );
+    assert.deepEqual(quickConfoundBatch, [], `MF #6: custom Quick Confound grouping column "batch" must be accepted: ${JSON.stringify(quickConfoundBatch)}`);
+
+    const logoBatch = findTargetDesignMismatches(
+      {
+        input_csv: "paired.csv",
+        group_column: "batch",
+        condition_column: "arm",
+        value_column: "score",
+        group_a: "A",
+        group_b: "B",
+      },
+      priRun.check,
+      targetParams,
+    );
+    assert.deepEqual(logoBatch, [], `MF #6: custom LOGO grouping column "batch" must be accepted: ${JSON.stringify(logoBatch)}`);
+
+    // MF #5: Baseline paired permutation runs honestly (4 participants -> min paired p = 0.125 -> inconclusive).
+    const permRun0 = await runDataCheck(projectDir, pairedPerm.id);
+    assert.equal(permRun0.check.verdict, "inconclusive");
+    assert.equal(permRun0.check.targetCheckRunHash, priHash);
+
+    // Patching unit_column: "" over required paired design.unit_column MUST keep check stale (never "supports" / current)!
+    const clearedUnitRerun = await updateCheckParamsAndRerun(projectDir, pairedPerm.id, { unit_column: "" });
+    assert.equal(
+      clearedUnitRerun.check.verdict,
+      "stale",
+      `MF #5: clearing unit_column on paired permutation must stay stale, got ${clearedUnitRerun.check.verdict}: ${clearedUnitRerun.check.summary}`,
+    );
+    assert.match(clearedUnitRerun.check.summary, /unit_column.*patient_id/i);
+    assert.equal(clearedUnitRerun.after.checkFreshness[pairedPerm.id]?.isStale, true);
+
+    // Omitting unit_column altogether on a repeated-unit paired target is also caught!
+    const omittedUnitMismatches = findTargetDesignMismatches(
+      {
+        input_csv: "paired.csv",
+        condition_column: "arm",
+        value_column: "score",
+        group_a: "A",
+        group_b: "B",
+        n_permutations: 200,
+      },
+      priRun.check,
+      targetParams,
+    );
+    assert.ok(
+      omittedUnitMismatches.some((m) => m.includes("unit_column") && m.includes("patient_id")),
+      `MF #5: omitting unit_column on paired target must report mismatch, got: ${JSON.stringify(omittedUnitMismatches)}`,
+    );
+
+    // MF #5: Omitting or changing estimand on adjusted / equivalence / non-parametric target must report mismatch!
+    for (const reqEstimand of ["adjusted", "equivalence", "non-parametric"] as const) {
+      const targetWithEstimand: Check = {
+        ...priRun.check,
+        design: { ...priRun.check.design!, estimand: reqEstimand },
+      };
+      const omittedEst = findTargetDesignMismatches(
+        {
+          input_csv: "paired.csv",
+          condition_column: "arm",
+          value_column: "score",
+          group_a: "A",
+          group_b: "B",
+          unit_column: "patient_id",
+          n_permutations: 200,
+        },
+        targetWithEstimand,
+        targetParams,
+      );
+      assert.ok(
+        omittedEst.some((m) => m.includes("estimand") && m.includes(reqEstimand)),
+        `MF #5: omitting estimand for ${reqEstimand} target must report mismatch, got: ${JSON.stringify(omittedEst)}`,
+      );
+      const changedEst = findTargetDesignMismatches(
+        {
+          input_csv: "paired.csv",
+          condition_column: "arm",
+          value_column: "score",
+          group_a: "A",
+          group_b: "B",
+          unit_column: "patient_id",
+          estimand: "mean-difference",
+          n_permutations: 200,
+        },
+        targetWithEstimand,
+        targetParams,
+      );
+      assert.ok(
+        changedEst.some((m) => m.includes("estimand") && m.includes(reqEstimand)),
+        `MF #5: changing estimand for ${reqEstimand} target must report mismatch, got: ${JSON.stringify(changedEst)}`,
+      );
+    }
+
+    // SF Negative-control rename: custom agent script reporting details.break_it_kind & supersedesMeta.kind MUST NOT rename max_control_abs!
+    const customRun0 = await runDataCheck(projectDir, customAgentCtrl.id);
+    assert.equal(customRun0.check.verdict, "supports");
+    const customPatch = await updateCheckParamsAndRerun(projectDir, customAgentCtrl.id, { max_control_abs: 0.4 });
+    assert.equal(customPatch.check.verdict, "supports");
+    const customParamsOnDisk = JSON.parse(
+      await readFile(path.join(customCtrlDir, "params.json"), "utf8"),
+    ) as Record<string, unknown>;
+    assert.equal(customParamsOnDisk.max_control_abs, 0.4, "Custom agent script max_control_abs must NOT be renamed");
+    assert.equal(Object.hasOwn(customParamsOnDisk, "max_control_abs_effect"), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -54,6 +54,57 @@ const AWS_SWITCHES = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_MANTLE", "CLAU
 /** The settings that make Claude Code use Google Cloud, which then signs in through Google Cloud's own variables. */
 const GOOGLE_CLOUD_SWITCHES = ["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"];
 
+function isSameOrInsidePath(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
+function expandPathVariants(rawPath: string): string[] {
+  const trimmed = rawPath.trim();
+  if (trimmed === "" || !path.isAbsolute(trimmed)) return [];
+  const resolved = path.resolve(trimmed);
+  const out = new Set<string>([resolved]);
+  let cursor = resolved;
+  const suffix: string[] = [];
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    suffix.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  if (existsSync(cursor)) {
+    try {
+      const realBase = realpathSync(cursor);
+      out.add(suffix.length > 0 ? path.join(realBase, ...suffix) : realBase);
+    } catch {
+      // Keep resolved path when realpath fails.
+    }
+  }
+  return Array.from(out);
+}
+
+function resolveDenyReadFolders(
+  rawFolders: readonly string[] | undefined,
+  protectedPaths: readonly string[],
+): string[] {
+  if (!rawFolders || rawFolders.length === 0) return [];
+  const expanded = new Set<string>();
+  for (const raw of rawFolders) {
+    for (const variant of expandPathVariants(raw)) {
+      expanded.add(variant);
+    }
+  }
+  const filtered: string[] = [];
+  for (const candidate of expanded) {
+    if (candidate === "/") continue;
+    if (protectedPaths.some((protectedPath) => isSameOrInsidePath(protectedPath, candidate))) {
+      continue;
+    }
+    filtered.push(candidate);
+  }
+  return filtered.sort();
+}
+
 /**
  * Sandbox for shell commands: writes only to the working folder and the package cache folder, network to
  * every host only when `webAccess` is enabled (closed to `[]` when `webAccess` is false), no command may leave
@@ -62,11 +113,16 @@ const GOOGLE_CLOUD_SWITCHES = ["CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_ANTHRO
  * default, ~/.claude and ~/.npm/_logs are closed. Claude Code's default temp folder (/private/tmp/claude-<uid>
  * on macOS, /tmp/claude-<uid> on Linux) stays writable: the shell keeps its working-folder file there, and every
  * command ends with exit code 1 when it is closed. Edit deny rules close a folder to the shell as well, so the
- * temp folder gets none either. Note: `RunRequest` does not carry per-turn read-deny folders and Claude Code
- * search turns already isolate the workspace in a scratch directory without user files; adding `denyRead` rules
- * here is omitted to avoid breaking CLI startup across Claude Code versions.
+ * temp folder gets none either. When `denyReadFolders` is non-empty (such as `webAccess: true` discovery runs),
+ * those folders are added as an explicit exclusion list to `sandbox.filesystem.denyRead` and denied to `Read`,
+ * `Grep`, and `Glob` tools (other unrelated home directories outside `denyReadFolders` remain outside the exclusion list).
  */
-function createSettings(packageCacheFolder: string, extraWritableFolders: readonly string[] = [], webAccess = true) {
+function createSettings(
+  packageCacheFolder: string,
+  extraWritableFolders: readonly string[] = [],
+  webAccess = true,
+  denyReadFolders: readonly string[] = [],
+) {
   const closed = [path.join(homedir(), ".claude"), path.join(homedir(), ".npm", "_logs")];
   return {
     sandbox: {
@@ -77,11 +133,28 @@ function createSettings(packageCacheFolder: string, extraWritableFolders: readon
       // A bare "*" is accepted by Claude Code 2.1.331 although its settings text names only "*.<domain>" patterns.
       // When webAccess is false, lock shell network egress down to an empty allow-list.
       network: { allowedDomains: webAccess ? ["*"] : [] },
-      filesystem: { allowWrite: [packageCacheFolder, ...extraWritableFolders], denyWrite: closed },
+      filesystem: {
+        allowWrite: [packageCacheFolder, ...extraWritableFolders],
+        denyWrite: closed,
+        ...(denyReadFolders.length > 0 ? { denyRead: [...denyReadFolders] } : {}),
+      },
     },
     // --permission-mode acceptEdits accepts the file tools' edits only inside the working folder: an extra writable
     // folder, such as the staging folder of the board's memory, would be refused to them while the shell may write there.
-    permissions: { allow: extraWritableFolders.map((folder) => `Edit(/${folder}/**)`), deny: closed.map((folder) => `Edit(/${folder}/**)`) },
+    permissions: {
+      allow: extraWritableFolders.map((folder) => `Edit(/${folder}/**)`),
+      deny: [
+        ...closed.map((folder) => `Edit(/${folder}/**)`),
+        ...denyReadFolders.flatMap((entry) => [
+          `Read(/${entry})`,
+          `Read(/${entry}/**)`,
+          `Grep(/${entry})`,
+          `Grep(/${entry}/**)`,
+          `Glob(/${entry})`,
+          `Glob(/${entry}/**)`,
+        ]),
+      ],
+    },
     // The built-in plugin that loads AGENTS.md loads no project instruction file. With --safe-mode no
     // AGENTS.md, CLAUDE.md or .claude/ file of the board folder was loaded even without this (tested with
     // Claude Code 2.1.331); this keeps it so should the built-in plugin's default change.
@@ -205,6 +278,9 @@ export class ClaudeCodeConnection implements AgentProgram {
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
       const extraWritableFolders = (isSpare ? [] : (request.extraWritableFolders ?? [])).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
       const webAccess = request.webAccess !== false;
+      const denyReadFolders = isSpare
+        ? []
+        : resolveDenyReadFolders(request.denyReadFolders, [boardFolder, packageCacheFolder, ...extraWritableFolders]);
       const runTools = webAccess ? RUN_TOOLS : RUN_TOOLS.filter((tool) => tool !== "WebFetch" && tool !== "WebSearch");
       const sessionKey = JSON.stringify({
         boardFolder,
@@ -213,6 +289,7 @@ export class ClaudeCodeConnection implements AgentProgram {
         packageCacheFolder,
         extraWritableFolders,
         webAccess,
+        ...(denyReadFolders.length > 0 ? { denyReadFolders } : {}),
       });
       const args = [
         "--print",
@@ -232,7 +309,7 @@ export class ClaudeCodeConnection implements AgentProgram {
         "--permission-prompts", "none",
         "--allowedTools", webAccess ? "Bash,WebFetch,WebSearch" : "Bash",
         ...(webAccess ? [] : ["--disallowedTools", "WebFetch,WebSearch"]),
-        "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders, webAccess)),
+        "--settings", JSON.stringify(createSettings(packageCacheFolder, extraWritableFolders, webAccess, denyReadFolders)),
       ];
       // Without this the scratchpad is under /private/tmp/claude-<uid>, outside the board folder.
       const env = { ...buildClaudeCodeEnv(), CLAUDE_CODE_TMPDIR: path.join(boardFolder, TEMP_FOLDER_NAME) };
@@ -244,6 +321,7 @@ export class ClaudeCodeConnection implements AgentProgram {
       name: this.name,
       boardFolder: initial.boardFolder,
       sessionKey: initial.sessionKey,
+      ...(request.disableHotSpare === true ? { disableHotSpare: true } : {}),
       createSession: ({ isSpare }) => {
         const launch = prepareLaunch(isSpare);
         const session: HotSpareSession = new HotSpareSession({

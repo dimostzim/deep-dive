@@ -21,8 +21,7 @@ import {
 } from "../src/server/provider-status-cache.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { AgentProgramReport, BoardReport } from "../src/shared/api.ts";
-import { countProcessesRunning, waitUntilGone } from "./stand-in-helpers.ts";
+import type { AgentProgramReport } from "../src/shared/api.ts";
 
 const STAND_IN_CLAUDE = fileURLToPath(new URL("stand-in-claude.ts", import.meta.url));
 const STAND_IN_CODEX = fileURLToPath(new URL("stand-in-codex.ts", import.meta.url));
@@ -321,7 +320,7 @@ test("ProviderStatusCache applies invalidate(name) and invalidate() across disk 
   }
 });
 
-test("server uses hot spares across runs, tears them down on agent program switch and on server.close() across multiple boards", async () => {
+test("server caches GET /api/agent-programs across requests and closes cleanly", async () => {
   const boardsFolder = path.join(rootDir, "boards");
   const rendererFolder = path.join(rootDir, "renderer");
   await mkdir(boardsFolder, { recursive: true });
@@ -337,114 +336,45 @@ test("server uses hot spares across runs, tears them down on agent program switc
     settingsFile: path.join(dataDir, "settings.json"),
     rendererFolder,
     agentPrograms: [claude, codex, antigravity],
-    cardCheckIntervalMs: 50,
     openSourcePage: async () => {},
     openExternalLink: async () => {},
     openSignInLink: async () => {},
     uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder: dataDir, uvDownload: pinUvDownload() },
   });
 
-  const api = async <T>(urlPath: string, init?: RequestInit): Promise<T> => {
-    const headers = new Headers(init?.headers);
-    for (const [key, value] of Object.entries(server.authHeaders)) {
-      if (!headers.has(key)) headers.set(key, value);
-    }
-    const response = await fetch(new URL(urlPath, server.url), { ...init, headers });
-    if (!response.ok) {
-      assert.fail(`${init?.method ?? "GET"} ${urlPath} failed with ${response.status}: ${await response.text()}`);
-    }
-    return (await response.json()) as T;
-  };
-
-  const waitForIdle = async (boardId: string): Promise<BoardReport> => {
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const board = await api<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`);
-      if (board.run === null && board.targetedRuns.length === 0) return board;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    throw new Error(`Board ${boardId} did not become idle`);
-  };
-
   try {
-    // 1. Prime provider status cache and confirm second call returns fast from cache.
-    const coldReports = await api<AgentProgramReport[]>("/api/agent-programs");
-    assert.equal(coldReports.length, 3);
+    const coldRes = await fetch(new URL("/api/agent-programs", server.url), { headers: server.authHeaders });
+    assert.equal(coldRes.status, 200);
+    const coldRevision = Number(coldRes.headers.get(AGENT_PROGRAMS_REVISION_HEADER));
+    assert.ok(Number.isInteger(coldRevision) && coldRevision >= 1, `Expected positive revision, got ${coldRevision}`);
+    const coldReports = (await coldRes.json()) as AgentProgramReport[];
+    assert.deepEqual(
+      coldReports.map((report) => report.name),
+      ["Claude Code", "Codex", "Antigravity"],
+    );
+    for (const report of coldReports) {
+      assert.equal(report.unavailableReason, null, `Expected ${report.name} to be available, got: ${report.unavailableReason}`);
+      assert.ok(report.models.length >= 1, `Expected ${report.name} to report at least one model`);
+    }
+
     const warmStart = Date.now();
-    const warmReports = await api<AgentProgramReport[]>("/api/agent-programs");
+    const warmRes = await fetch(new URL("/api/agent-programs", server.url), { headers: server.authHeaders });
+    assert.equal(warmRes.status, 200);
+    const warmRevision = Number(warmRes.headers.get(AGENT_PROGRAMS_REVISION_HEADER));
+    const warmReports = (await warmRes.json()) as AgentProgramReport[];
     assert.ok(Date.now() - warmStart < 150, `warm /api/agent-programs took ${Date.now() - warmStart} ms`);
-    assert.equal(warmReports.length, 3);
-
-    // 2. Create board1 and run twice on Claude Code. A board run may write its own folder for its rewrites of the board's
-    // memory, which a spare pre-warmed before it cannot know: run 2 starts afresh, and the spare after it has no such folder.
-    const sampleSource = path.join(rootDir, "notes.txt");
-    await writeFile(sampleSource, "sample notes\n");
-    const board1 = await api<BoardReport>("/api/boards", {
-      method: "POST",
-      body: JSON.stringify({ name: "Board One", sourcePaths: [sampleSource], interestLine: "" }),
-    });
-    await waitForIdle(board1.id);
-    const board1Folder = path.join(boardsFolder, board1.id);
-    const initialSpares = (await readFile(path.join(board1Folder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
-    await writeFile(path.join(board1Folder, "stand-in-scenario.txt"), "finish");
-
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
-    await waitForIdle(board1.id);
-    // Initial failed runs + first finish run + its pre-warmed spare.
-    const sparesAfterFinish1 = await waitForSpares(initialSpares + 2, board1Folder);
-    const claudeSpareAfterRun1 = sparesAfterFinish1[initialSpares + 1]!;
-    assert.equal(isPidAlive(claudeSpareAfterRun1.pid), true);
-    assert.ok(!claudeSpareAfterRun1.args.join(" ").includes("memory-staging"));
-
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
-    await waitForIdle(board1.id);
-    const claudeTurns = (await readFile(path.join(board1Folder, "stand-in-turns.jsonl"), "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { pid: number; turnCount: number });
-    const sparesAfterFinish2 = await waitForSpares(initialSpares + 4, board1Folder);
-    assert.equal(claudeTurns.at(-1)!.pid, sparesAfterFinish2[initialSpares + 2]!.pid);
-    assert.equal(claudeTurns.at(-1)!.turnCount, 1);
-    assert.equal(isPidAlive(claudeSpareAfterRun1.pid), false);
-
-    const claudeNextSparePid = sparesAfterFinish2[initialSpares + 3]!.pid;
-    assert.equal(isPidAlive(claudeNextSparePid), true);
-
-    // 3. Switch board1 from Claude Code to Codex in the picker -> Claude's idle hot spare exits immediately!
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/agent-program-choice`, {
-      method: "PUT",
-      body: JSON.stringify({ agentProgram: "Codex", model: "gpt-stand-in", effort: "medium" }),
-    });
-    assert.equal(isPidAlive(claudeNextSparePid), false);
-
-    // Run Codex on board1 and Antigravity on board2, then verify server.close() tears down ALL idle hot spares.
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board1.id)}/run`, { method: "POST" });
-    await waitForIdle(board1.id);
-    const codexSparePid = (await waitForSpares(initialSpares + 6, board1Folder))[initialSpares + 5]!.pid;
-    assert.equal(isPidAlive(codexSparePid), true);
-
-    const board2 = await api<BoardReport>("/api/boards", {
-      method: "POST",
-      body: JSON.stringify({ name: "Board Two", sourcePaths: [sampleSource], interestLine: "" }),
-    });
-    await waitForIdle(board2.id);
-    const board2Folder = path.join(boardsFolder, board2.id);
-    const board2InitialSpares = (await readFile(path.join(board2Folder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
-    await writeFile(path.join(board2Folder, "stand-in-scenario.txt"), "finish");
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board2.id)}/agent-program-choice`, {
-      method: "PUT",
-      body: JSON.stringify({ agentProgram: "Antigravity", model: "gemini-stand-in", effort: "medium" }),
-    });
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board2.id)}/run`, { method: "POST" });
-    await waitForIdle(board2.id);
-    // Board 2 initial failed runs + Antigravity finish + its pre-warmed spare.
-    const agySparePid = (await waitForSpares(board2InitialSpares + 2, board2Folder))[board2InitialSpares + 1]!.pid;
-    assert.equal(isPidAlive(agySparePid), true);
+    assert.equal(warmRevision, coldRevision);
+    assert.deepEqual(warmReports, coldReports);
 
     const closeStart = Date.now();
     await server.close();
     assert.ok(Date.now() - closeStart < 3000, `server.close() took ${Date.now() - closeStart} ms`);
-    assert.equal(isPidAlive(codexSparePid), false);
-    assert.equal(isPidAlive(agySparePid), false);
+    await assert.rejects(
+      () => fetch(new URL("/api/agent-programs", server.url), { headers: server.authHeaders }),
+      /fetch failed|ECONNREFUSED/i,
+    );
+    // Repeated close() is idempotent.
+    await server.close();
   } finally {
     await server.close();
   }
@@ -482,7 +412,6 @@ test("GET /api/agent-programs/events emits current warm snapshot on connect and 
     settingsFile: path.join(dataDir, "settings.json"),
     rendererFolder,
     agentPrograms: [program],
-    cardCheckIntervalMs: 50,
     openSourcePage: async () => {},
     openExternalLink: async () => {},
     openSignInLink: async () => {},
@@ -547,8 +476,10 @@ test("GET /api/agent-programs/events emits current warm snapshot on connect and 
     const staleController = new AbortController();
     try {
       const staleSse = await fetch(new URL("/api/agent-programs/events", server.url), { signal: staleController.signal, headers: server.authHeaders });
+      assert.equal(staleSse.status, 200);
       const staleReader = staleSse.body!.getReader();
       const firstChunk = await staleReader.read();
+      assert.equal(firstChunk.done, false);
       const text = new TextDecoder().decode(firstChunk.value);
       assert.match(text, /^: connected\n\n/);
       assert.doesNotMatch(text, /^data: /m);
@@ -559,158 +490,8 @@ test("GET /api/agent-programs/events emits current warm snapshot on connect and 
     controller.abort();
     await server.close();
   }
-});
-
-test("mid-run choice change finishes active run without pre-warming obsolete spare, and leaving a board retires idle spares", async () => {
-  const boardsFolder = path.join(rootDir, "boards");
-  const rendererFolder = path.join(rootDir, "renderer");
-  await mkdir(boardsFolder, { recursive: true });
-  await mkdir(rendererFolder, { recursive: true });
-  await writeFile(path.join(rendererFolder, "index.html"), "<!doctype html><html></html>");
-
-  const claude = new ClaudeCodeConnection(STAND_IN_CLAUDE, { stopGraceMs: 200 });
-  const codex = new CodexConnection(STAND_IN_CODEX, { defaultChoice: { model: "gpt-stand-in", effort: "medium" }, stopGraceMs: 200 });
-  const server = await startServer({
-    boardsFolder,
-    settingsFile: path.join(dataDir, "settings.json"),
-    rendererFolder,
-    agentPrograms: [claude, codex],
-    cardCheckIntervalMs: 50,
-    openSourcePage: async () => {},
-    openExternalLink: async () => {},
-    openSignInLink: async () => {},
-    uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder: dataDir, uvDownload: pinUvDownload() },
-  });
-
-  const api = async <T>(urlPath: string, init?: RequestInit): Promise<T> => {
-    const headers = new Headers(init?.headers);
-    for (const [key, value] of Object.entries(server.authHeaders)) {
-      if (!headers.has(key)) headers.set(key, value);
-    }
-    const response = await fetch(new URL(urlPath, server.url), { ...init, headers });
-    if (!response.ok) assert.fail(`${init?.method ?? "GET"} ${urlPath} failed with ${response.status}: ${await response.text()}`);
-    return (await response.json()) as T;
-  };
-  const waitForIdle = async (boardId: string): Promise<BoardReport> => {
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const board = await api<BoardReport>(`/api/boards/${encodeURIComponent(boardId)}`);
-      if (board.run === null && board.targetedRuns.length === 0) return board;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    throw new Error(`Board ${boardId} did not become idle`);
-  };
-
-  const boardEventsController = new AbortController();
-  try {
-    const sampleSource = path.join(rootDir, "notes.txt");
-    await writeFile(sampleSource, "sample notes\n");
-    const board = await api<BoardReport>("/api/boards", {
-      method: "POST",
-      body: JSON.stringify({ name: "Lifecycle Board", sourcePaths: [sampleSource], interestLine: "" }),
-    });
-    await waitForIdle(board.id);
-    const boardFolder = path.join(boardsFolder, board.id);
-    const initialSpares = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean).length;
-
-    // 1. Mid-run choice change: run on Claude, switch to Codex while it runs -> active Claude run finishes cleanly with NO obsolete Claude spare pre-warmed!
-    // The run finishes only after the switch has returned: a run that finished first would rightly pre-warm a spare of the old choice.
-    await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "finish-when-released");
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" });
-    // Wait until Claude actually starts its turn before switching choice mid-run.
-    let isWorking = false;
-    for (let i = 0; i < 400 && !isWorking; i++) {
-      const b = await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}`);
-      isWorking = b.run?.progress === "Working on board.";
-      if (!isWorking) await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-    assert.equal(isWorking, true, "the Claude run must be working before the choice changes");
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}/agent-program-choice`, {
-      method: "PUT",
-      body: JSON.stringify({ agentProgram: "Codex", model: "gpt-stand-in", effort: "medium" }),
-    });
-    await writeFile(path.join(boardFolder, "stand-in-release.txt"), "");
-    const afterMidRunSwitch = await waitForIdle(board.id);
-    assert.equal(afterMidRunSwitch.endOfRunMessage, null);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    const sparesAfterMidRun = (await readFile(path.join(boardFolder, "stand-in-spares.jsonl"), "utf8")).trim().split("\n").filter(Boolean);
-    // Only the initial failed runs + the delayed-finish run (NO pre-warmed obsolete Claude spare!).
-    assert.equal(sparesAfterMidRun.length, initialSpares + 1);
-
-    // 2. Leaving a board (closing /api/boards/:id/events SSE stream): open board SSE, run Codex to pre-warm a Codex spare, then close SSE -> Codex spare exits!
-    const boardSse = await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}/events`, server.url), {
-      signal: boardEventsController.signal,
-      headers: server.authHeaders,
-    });
-    assert.equal(boardSse.status, 200);
-    const sseReader = boardSse.body!.getReader();
-    await sseReader.read();
-
-    await writeFile(path.join(boardFolder, "stand-in-scenario.txt"), "finish");
-    await api<BoardReport>(`/api/boards/${encodeURIComponent(board.id)}/run`, { method: "POST" });
-    await waitForIdle(board.id);
-    const sparesWithCodex = await waitForSpares(initialSpares + 3, boardFolder);
-    const codexIdleSparePid = sparesWithCodex[initialSpares + 2]!.pid;
-    assert.equal(isPidAlive(codexIdleSparePid), true);
-
-    // Disconnect board SSE (simulating Back to the boards / switching boards / closing window).
-    boardEventsController.abort();
-    for (let i = 0; i < 100 && isPidAlive(codexIdleSparePid); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.equal(isPidAlive(codexIdleSparePid), false, "leaving a board must retire its idle hot spare");
-  } finally {
-    boardEventsController.abort();
-    await server.close();
-  }
-});
-
-test("server.close() kills reparented backgrounded child processes left by an active board run", async () => {
-  const boardsFolder = path.join(rootDir, "boards");
-  const rendererFolder = path.join(rootDir, "renderer");
-  await mkdir(boardsFolder, { recursive: true });
-  await mkdir(rendererFolder, { recursive: true });
-  await writeFile(path.join(rendererFolder, "index.html"), "<!doctype html><html></html>");
-
-  const claude = new ClaudeCodeConnection(STAND_IN_CLAUDE, { stopGraceMs: 200 });
-  const server = await startServer({
-    boardsFolder,
-    settingsFile: path.join(dataDir, "settings.json"),
-    rendererFolder,
-    agentPrograms: [claude],
-    cardCheckIntervalMs: 50,
-    openSourcePage: async () => {},
-    openExternalLink: async () => {},
-    openSignInLink: async () => {},
-    uvSetup: { uvFolders: [STAND_IN_UV_FOLDER], dataFolder: dataDir, uvDownload: pinUvDownload() },
-  });
-
-  try {
-    const sampleSource = path.join(rootDir, "notes.txt");
-    await writeFile(sampleSource, "sample notes\n");
-    const board = (await (
-      await fetch(new URL("/api/boards", server.url), {
-        method: "POST",
-        headers: server.authHeaders,
-        body: JSON.stringify({ name: "Reparented Board", sourcePaths: [sampleSource], interestLine: "" }),
-      })
-    ).json()) as BoardReport;
-    for (let i = 0; i < 100; i++) {
-      const current = (await (await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}`, server.url), { headers: server.authHeaders })).json()) as BoardReport;
-      if (current.run === null && !current.targetedRuns.some((run) => run.kind === "source-ingest" || run.kind === "start-up-questions")) break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-
-    const marker = String(9200 + (process.pid % 500));
-    await writeFile(path.join(boardsFolder, board.id, "stand-in-scenario.txt"), `reparented-hang ${marker}`);
-    await fetch(new URL(`/api/boards/${encodeURIComponent(board.id)}/run`, server.url), { method: "POST", headers: server.authHeaders });
-    for (let i = 0; i < 100 && countProcessesRunning(`sleep ${marker}`) === 0; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.ok(countProcessesRunning(`sleep ${marker}`) > 0);
-
-    await server.close();
-    assert.equal(await waitUntilGone(`sleep ${marker}`), 0);
-  } finally {
-    await server.close();
-  }
+  await assert.rejects(
+    () => fetch(new URL("/api/agent-programs", server.url), { headers: server.authHeaders }),
+    /fetch failed|ECONNREFUSED/i,
+  );
 });

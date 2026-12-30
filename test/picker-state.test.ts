@@ -14,7 +14,8 @@ import {
   resolveInitialHomeChoice,
   selectEffortForModel,
 } from "../src/renderer/picker-state.ts";
-import type { AgentProgramReport } from "../src/shared/api.ts";
+import type { AgentProgramReport, AgentProgramSetupReport } from "../src/shared/api.ts";
+import { pruneInactiveSetups } from "../src/renderer/useAgentProgramSetup.ts";
 
 function makeReport(name: string, overrides: Partial<AgentProgramReport> = {}): AgentProgramReport {
   return {
@@ -256,5 +257,65 @@ describe("two-pane picker state helpers", () => {
     assert.equal(findChoiceProblem({ agentProgram: "Claude Code", model: "old" }, reports), undefined);
     assert.match(findChoiceProblem({ agentProgram: "Codex", model: "gpt-6.2-sol" }, reports) ?? "", /Codex is unavailable/);
     assert.match(findChoiceProblem({ agentProgram: "Claude Code", model: "sonnet" }, reports) ?? "", /needs an effort level/);
+  });
+
+  test("pruneInactiveSetups preserves active install/sign-in setups on picker close while clearing terminal reports", () => {
+    const runningInstall: AgentProgramSetupReport = {
+      operationId: "op-1",
+      agentProgram: "Claude Code",
+      action: "install",
+      phase: "running",
+      message: "Installing Claude Code…",
+      manualCommand: null,
+    };
+    const waitingSignIn: AgentProgramSetupReport = {
+      operationId: "op-2",
+      agentProgram: "Codex",
+      action: "sign-in",
+      phase: "waiting-for-browser",
+      message: "Finish sign-in in your browser.",
+      manualCommand: null,
+    };
+    const waitingCode: AgentProgramSetupReport = {
+      operationId: "op-3",
+      agentProgram: "Antigravity",
+      action: "sign-in",
+      phase: "waiting-for-code",
+      message: "Paste code.",
+      manualCommand: null,
+    };
+    const failedReport: AgentProgramSetupReport = {
+      operationId: "op-4",
+      agentProgram: "FailedAgent",
+      action: "install",
+      phase: "failed",
+      message: "Install failed.",
+      manualCommand: "manual cmd",
+    };
+    const cancelledReport: AgentProgramSetupReport = {
+      operationId: "op-5",
+      agentProgram: "CancelledAgent",
+      action: "sign-in",
+      phase: "cancelled",
+      message: "Cancelled.",
+      manualCommand: null,
+    };
+
+    const mixed: Record<string, AgentProgramSetupReport> = {
+      "Claude Code": runningInstall,
+      Codex: waitingSignIn,
+      Antigravity: waitingCode,
+      FailedAgent: failedReport,
+      CancelledAgent: cancelledReport,
+    };
+
+    const pruned = pruneInactiveSetups(mixed);
+    assert.deepEqual(Object.keys(pruned).sort(), ["Antigravity", "Claude Code", "Codex"]);
+    assert.equal(pruned["Claude Code"], runningInstall);
+    assert.equal(pruned.Codex, waitingSignIn);
+    assert.equal(pruned.Antigravity, waitingCode);
+
+    // Returns the same object reference when all setups are active (no unnecessary state churn).
+    assert.equal(pruneInactiveSetups(pruned), pruned);
   });
 });

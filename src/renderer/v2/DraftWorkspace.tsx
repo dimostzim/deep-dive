@@ -32,8 +32,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom";
 import type { AgentProgramChoice, Theme } from "../../shared/api.ts";
 import type {
+  V2ActiveRunReport,
   V2AutopilotConfig,
+  V2DeterministicBreakItKind,
   V2ExportResponse,
+  V2ProgressSseEvent,
   V2ProjectStateResponse,
   V2QuestionSuggestionRequest,
   V2ResolveDirectionRequest,
@@ -41,6 +44,7 @@ import type {
   V2WorkerProgressItem,
 } from "../../v2/api-types.ts";
 import {
+  computeClaimWordingBasis,
   formatActiveRunLabelPlain,
   formatAutopilotStepPlain,
   formatClaimProsePlain,
@@ -54,7 +58,14 @@ import {
   stripClaimProsePrefix,
   type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
-import type { ClaimPrimaryStatus, PlannedTestRole, ProjectQuestion } from "../../v2/types.ts";
+import type {
+  Check as V2Check,
+  ClaimPrimaryStatus,
+  PlannedTestRole,
+  ProjectQuestion,
+  RecommendedSourceRecord,
+  SourceSamplingRecord,
+} from "../../v2/types.ts";
 import { AgentProgramPicker } from "../AgentProgramPicker.tsx";
 import { readDroppedFiles } from "../dropped-files.ts";
 import { resolveInitialHomeChoice } from "../picker-state.ts";
@@ -76,6 +87,7 @@ import {
   addV2Recommendation,
   addV2Sources,
   askV2Project,
+  confirmV2ClaimWording,
   deleteV2Guidance,
   dismissV2Claim,
   dismissV2Recommendation,
@@ -86,10 +98,13 @@ import {
   pinV2Claim,
   readNewV2Sources,
   readV2Project,
+  refreshV2QuestionAnswer,
   rejectV2Change,
   removeV2Source,
   resolveV2DirectionGrill,
   resolveV2QuestionSuggestion,
+  restoreV2Claim,
+  saveV2SourceSamplingRecord,
   searchV2Sources,
   selectV2Question,
   startV2Autopilot,
@@ -104,6 +119,7 @@ import {
   updateV2CheckParams,
   updateV2Meta,
   updateV2SearchSettings,
+  V2ApiError,
 } from "./v2-api.ts";
 
 export interface DraftWorkspaceProps {
@@ -168,6 +184,169 @@ function plainOutcomeToDotTone(tone: PlainOutcomeTone): StatusDotTone {
 }
 
 const SSE_RECONNECT_DELAY_MS = 2_500;
+const SSE_SNAPSHOT_FALLBACK_DELAY_MS = 2_000;
+const EMPTY_RECOMMENDED_SOURCES: RecommendedSourceRecord[] = [];
+const DETERMINISTIC_BREAK_IT_KINDS: ReadonlySet<V2DeterministicBreakItKind> = new Set([
+  "leave-one-group-out",
+  "cutoff-sweep",
+  "duplicate-rows",
+  "label-permutation",
+  "negative-control",
+  "subgroup-reversal",
+]);
+
+export function resolveDeterministicBreakItKind(check: V2Check): V2DeterministicBreakItKind | undefined {
+  const candidates: Array<unknown> = [
+    check.supersedesMeta?.kind,
+    check.result?.details?.break_it_kind,
+  ];
+  for (const candidate of candidates) {
+    if (
+      typeof candidate === "string" &&
+      DETERMINISTIC_BREAK_IT_KINDS.has(candidate as V2DeterministicBreakItKind)
+    ) {
+      return candidate as V2DeterministicBreakItKind;
+    }
+  }
+  for (const kind of DETERMINISTIC_BREAK_IT_KINDS) {
+    if (check.id.startsWith(`breakit-${kind}-`)) {
+      return kind;
+    }
+  }
+  return undefined;
+}
+
+export function matchesWorkspaceProjectState(
+  next: V2ProjectStateResponse,
+  openedProjectId: string,
+): boolean {
+  return next.evaluated.project.id === openedProjectId || next.idMismatch?.folderId === openedProjectId;
+}
+
+export function shouldApplyProgressEvent(
+  event: V2ProgressSseEvent,
+  currentRevision: number,
+  completedRunIds: ReadonlySet<string>,
+): boolean {
+  if (event.revision < currentRevision) return false;
+  if (event.runId !== undefined && completedRunIds.has(event.runId)) return false;
+  return true;
+}
+
+export function filterActiveProgressRuns(
+  activeRuns: readonly V2ActiveRunReport[],
+  completedRunIds: ReadonlySet<string>,
+): V2ActiveRunReport[] {
+  return activeRuns.filter((run) => !completedRunIds.has(run.id));
+}
+
+export function formatUndoToastMessage(checksRemoved: number, fetchedFilesRemoved: number): string {
+  const parts: string[] = [];
+  if (checksRemoved > 0) {
+    parts.push(`${checksRemoved} generated ${checksRemoved === 1 ? "check" : "checks"}`);
+  }
+  if (fetchedFilesRemoved > 0) {
+    parts.push(`${fetchedFilesRemoved} fetched ${fetchedFilesRemoved === 1 ? "file" : "files"}`);
+  }
+  if (parts.length === 0) {
+    return "Undid last run and restored the previous state.";
+  }
+  return `Undid last run and removed ${parts.join(" and ")}.`;
+}
+
+function formatSkippedExportChecksSummary(
+  skippedChecks: NonNullable<V2ExportResponse["skippedChecks"]>,
+): string {
+  let dismissedRetired = 0;
+  let superseded = 0;
+  let stale = 0;
+  let failed = 0;
+  for (const item of skippedChecks) {
+    const reason = item.reason ?? "";
+    if (/dismissed|retired/i.test(reason)) {
+      dismissedRetired += 1;
+    } else if (/superseded/i.test(reason)) {
+      superseded += 1;
+    } else if (/stale/i.test(reason)) {
+      stale += 1;
+    } else {
+      failed += 1;
+    }
+  }
+  const parts: string[] = [];
+  if (dismissedRetired > 0) {
+    parts.push(
+      `${dismissedRetired} ${dismissedRetired === 1 ? "check" : "checks"} on dismissed or retired findings`,
+    );
+  }
+  if (superseded > 0) {
+    parts.push(`${superseded} superseded ${superseded === 1 ? "check" : "checks"}`);
+  }
+  if (stale > 0) {
+    parts.push(`${stale} stale ${stale === 1 ? "check" : "checks"}`);
+  }
+  if (failed > 0) {
+    parts.push(`${failed} failed ${failed === 1 ? "check" : "checks"}`);
+  }
+  return parts.length > 0 ? ` (${parts.join(", ")} skipped)` : "";
+}
+
+export function isSourceEligibleForSamplingConfirmation(src: V2SourceInfo): boolean {
+  if (src.fileKind === "tabular" || src.fileKind === "binary-data") return true;
+  if (src.fileKind === "pdf" || src.fileKind === "notes") return false;
+  return src.kind === "csv" || src.kind === "tsv";
+}
+
+function isTabularSamplingSource(src: V2SourceInfo): boolean {
+  return (
+    (src.columns !== undefined && src.columns.length > 0) ||
+    src.fileKind === "tabular" ||
+    (src.fileKind === undefined && (src.kind === "csv" || src.kind === "tsv"))
+  );
+}
+
+function guessDefaultSampleIdSystem(src: V2SourceInfo): string {
+  const cols = src.columns ?? [];
+  const preferred = cols.find((col) =>
+    /^(?:sample|participant|subject|patient|specimen|donor|animal|mouse|cell|well|unit|ukb)[_-]?e?id$/i.test(
+      col.trim(),
+    ),
+  );
+  if (preferred !== undefined) return preferred.trim();
+  const fallbackId = cols.find((col) => /(?:^|[_-])id$/i.test(col.trim()));
+  return fallbackId?.trim() ?? "";
+}
+
+function extractSamplingSaveWarnings(res: {
+  warnings?: readonly string[];
+  idRefreshWarning?: string;
+}): string[] {
+  const out: string[] = [];
+  if (Array.isArray(res.warnings)) {
+    for (const raw of res.warnings) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (trimmed !== "" && !out.includes(trimmed)) {
+        out.push(trimmed);
+      }
+    }
+  }
+  if (out.length === 0 && typeof res.idRefreshWarning === "string") {
+    const trimmed = res.idRefreshWarning.trim();
+    if (trimmed !== "") out.push(trimmed);
+  }
+  return out;
+}
+
+function buildActiveRunsSignature(activeRuns: readonly V2ActiveRunReport[]): string {
+  return JSON.stringify(
+    activeRuns.map((run) => ({
+      id: run.id,
+      progress: run.progress,
+      workers: run.workers?.map((w) => [w.id, w.status, w.progress ?? "", w.findingsAdded ?? 0, w.checksAdded ?? 0, w.error ?? ""]),
+    })),
+  );
+}
 
 export function formatFriendlyRunError(raw: string): string {
   const trimmed = raw.trim();
@@ -346,6 +525,172 @@ function extractPlaceholderCheckIds(text: string | undefined): string[] {
   return ids;
 }
 
+function AutopilotCountdown({ deadlineAt }: { deadlineAt: string | undefined }) {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (deadlineAt === undefined || !Number.isFinite(Date.parse(deadlineAt))) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [deadlineAt]);
+
+  const remaining = formatRemainingShort(deadlineAt, nowMs);
+  if (remaining === undefined) return null;
+  return <span className="v2-topbar-countdown">{remaining}</span>;
+}
+
+interface WorkspaceAskBarProps {
+  activeAskPlain: string | undefined;
+  onClearFocusedClaim: () => void;
+  allowWebSearch: boolean;
+  isReadOnlyMismatch: boolean;
+  isRunningAnything: boolean;
+  isSendingAsk: boolean;
+  isUpdatingSearchSettings: boolean;
+  onToggleAllowWebSearch: (next: boolean) => Promise<void>;
+  onSubmitAsk: (prompt: string) => Promise<boolean>;
+}
+
+function WorkspaceAskBar({
+  activeAskPlain,
+  onClearFocusedClaim,
+  allowWebSearch,
+  isReadOnlyMismatch,
+  isRunningAnything,
+  isSendingAsk,
+  isUpdatingSearchSettings,
+  onToggleAllowWebSearch,
+  onSubmitAsk,
+}: WorkspaceAskBarProps) {
+  const [askPrompt, setAskPrompt] = useState("");
+  const askInputRef = useRef<HTMLTextAreaElement>(null);
+
+  const syncAskTextareaHeight = useCallback(() => {
+    const el = askInputRef.current;
+    if (el === null) return;
+    if (el.value === "") {
+      el.style.height = "";
+      return;
+    }
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncAskTextareaHeight();
+  }, [askPrompt, syncAskTextareaHeight]);
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (isUpdatingSearchSettings) return;
+    const prompt = askPrompt.trim();
+    if (prompt === "" || isSendingAsk) return;
+    const submitted = await onSubmitAsk(prompt);
+    if (submitted) {
+      setAskPrompt("");
+    }
+  }
+
+  return (
+    <footer className="v2-ask-bar-wrap">
+      <form className="v2-ask-bar" onSubmit={(event) => void handleSubmit(event)}>
+        {activeAskPlain !== undefined && (
+          <div className="v2-ask-context-row">
+            <span className="v2-ask-context-chip" title={activeAskPlain}>
+              <span>Focused on: {truncateAskLabel(activeAskPlain)}</span>
+              <button
+                type="button"
+                className="v2-chip-clear"
+                onClick={onClearFocusedClaim}
+                aria-label="Clear focused finding"
+              >
+                <X size={11} strokeWidth={2.2} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+        )}
+
+        <div className="v2-ask-input-row">
+          <textarea
+            ref={askInputRef}
+            rows={1}
+            className="v2-ask-input"
+            value={askPrompt}
+            disabled={isReadOnlyMismatch}
+            onChange={(event) => setAskPrompt(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                if (
+                  !isReadOnlyMismatch &&
+                  !isRunningAnything &&
+                  !isSendingAsk &&
+                  !isUpdatingSearchSettings &&
+                  askPrompt.trim() !== ""
+                ) {
+                  event.currentTarget.form?.requestSubmit();
+                }
+              }
+            }}
+            placeholder={
+              isReadOnlyMismatch
+                ? "Read-only: match project.json id to this copied folder name…"
+                : isRunningAnything
+                  ? "Wait for the current run to finish, or click Stop…"
+                  : "Ask a follow-up…"
+            }
+            aria-label="Ask or steer project"
+          />
+          <div className="v2-hover-explain-anchor">
+            <button
+              type="button"
+              className={allowWebSearch ? "v2-web-pill v2-web-pill--on" : "v2-web-pill"}
+              aria-pressed={allowWebSearch}
+              disabled={isReadOnlyMismatch || isUpdatingSearchSettings}
+              title={allowWebSearch ? "Web search on" : "Web search off"}
+              onClick={() => void onToggleAllowWebSearch(!allowWebSearch).catch(() => {})}
+            >
+              <Globe size={13} strokeWidth={2} aria-hidden="true" />
+              <span>{allowWebSearch ? "Web: On" : "Web: Off"}</span>
+            </button>
+            <div className="v2-hover-explain v2-hover-explain--top v2-hover-explain--right v2-hover-explain--compact" role="tooltip">
+              <p className="v2-hover-explain-body">
+                {allowWebSearch ? "Web search on" : "Web search off"}
+              </p>
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="v2-btn v2-btn--primary v2-ask-send"
+            disabled={
+              isReadOnlyMismatch ||
+              isRunningAnything ||
+              isSendingAsk ||
+              isUpdatingSearchSettings ||
+              askPrompt.trim() === ""
+            }
+            title={
+              isReadOnlyMismatch
+                ? "Read-only folder mismatch"
+                : isRunningAnything
+                  ? "Wait for the current run to finish, or click Stop"
+                  : undefined
+            }
+          >
+            {isSendingAsk ? (
+              <Loader2 size={14} className="v2-spin" aria-hidden="true" />
+            ) : (
+              <Send size={14} strokeWidth={2} aria-hidden="true" />
+            )}
+            <span>Send</span>
+          </button>
+        </div>
+      </form>
+    </footer>
+  );
+}
+
 export function DraftWorkspace({
   projectId,
   runBarSlot,
@@ -353,6 +698,14 @@ export function DraftWorkspace({
   onTitleChange,
 }: DraftWorkspaceProps) {
   const [state, setState] = useState<V2ProjectStateResponse>();
+  const stateEvaluated = state?.evaluated;
+  const stateFigures = state?.figures;
+  const stateQuestions = state?.questions;
+  const stateAnswerSummary = state?.answerSummary;
+  const statePreviousQuestion = state?.previousQuestion;
+  const stateLastRunSummary = state?.lastRunSummary;
+  const idMismatch = state?.idMismatch;
+  const isReadOnlyMismatch = idMismatch !== undefined;
   const [loadError, setLoadError] = useState<string>();
   const [actionError, setActionError] = useState<ActionErrorState>();
   const [serverError, setServerError] = useState<ServerErrorState>();
@@ -373,6 +726,15 @@ export function DraftWorkspace({
   const [isReadingNewFiles, setIsReadingNewFiles] = useState(false);
   const [removingSources, setRemovingSources] = useState<ReadonlySet<string>>(() => new Set());
   const [confirmingRemoveSource, setConfirmingRemoveSource] = useState<string>();
+  const [editingSamplingSource, setEditingSamplingSource] = useState<string>();
+  const [samplingCohortId, setSamplingCohortId] = useState("");
+  const [samplingPopulation, setSamplingPopulation] = useState("");
+  const [samplingIdSystem, setSamplingIdSystem] = useState("");
+  const [samplingIdColumn, setSamplingIdColumn] = useState("");
+  const [samplingFormSourceHash, setSamplingFormSourceHash] = useState<string>();
+  const [savingSamplingSource, setSavingSamplingSource] = useState<string>();
+  const [samplingError, setSamplingError] = useState<string>();
+  const [samplingWarningsBySource, setSamplingWarningsBySource] = useState<Record<string, string[]>>({});
   const [isSearchingPapers, setIsSearchingPapers] = useState(false);
   const [drawerTarget, setDrawerTarget] = useState<DrawerTarget>();
   const [lightboxCheckId, setLightboxCheckId] = useState<string>();
@@ -386,18 +748,19 @@ export function DraftWorkspace({
   const [isDragOver, setIsDragOver] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportToast, setExportToast] = useState<V2ExportResponse>();
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Unified bottom steering bar state
-  const [askPrompt, setAskPrompt] = useState("");
   const [isSendingAsk, setIsSendingAsk] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [localChoice, setLocalChoice] = useState<AgentProgramChoice>();
 
   const setup = useAgentProgramSetup({ subscribeEvents: pickerOpen });
   const revisionRef = useRef(-1);
+  const seenActiveRunIdsRef = useRef<Set<string>>(new Set());
+  const completedRunIdsRef = useRef<Set<string>>(new Set());
+  const lastAdoptedActiveRunsSigRef = useRef<string>("");
+  const lastAdoptedAutopilotRunningRef = useRef<boolean>(false);
   const dragDepthRef = useRef(0);
-  const askInputRef = useRef<HTMLTextAreaElement>(null);
   const focusAnchorRef = useRef<HTMLDivElement>(null);
   const allowWebSearchRef = useRef(false);
   const workspaceMainRef = useRef<HTMLDivElement>(null);
@@ -453,21 +816,6 @@ export function DraftWorkspace({
     return () => clearTimeout(timer);
   }, [statusToast]);
 
-  const syncAskTextareaHeight = useCallback(() => {
-    const el = askInputRef.current;
-    if (el === null) return;
-    if (el.value === "") {
-      el.style.height = "";
-      return;
-    }
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, []);
-
-  useLayoutEffect(() => {
-    syncAskTextareaHeight();
-  }, [askPrompt, syncAskTextareaHeight]);
-
   useEffect(() => {
     setIsRunNoticeDetailOpen(false);
   }, [state?.lastRunNotice?.id ?? state?.lastRunNotice?.text]);
@@ -493,10 +841,36 @@ export function DraftWorkspace({
   }, []);
 
   const adoptState = useCallback(
-    (next: V2ProjectStateResponse) => {
-      if (next.evaluated.project.id !== projectId) return;
+    (next: V2ProjectStateResponse, source: "http" | "sse" = "http") => {
+      if (!matchesWorkspaceProjectState(next, projectId)) return;
       if (next.revision < revisionRef.current) return;
+
+      const nextActiveRunsSig = buildActiveRunsSignature(next.activeRuns);
+      const nextAutopilotRunning = next.autopilot.isRunning === true;
+      if (
+        source === "sse" &&
+        next.revision === revisionRef.current &&
+        nextActiveRunsSig === lastAdoptedActiveRunsSigRef.current &&
+        nextAutopilotRunning === lastAdoptedAutopilotRunningRef.current &&
+        next.lastError === prevLastErrorRef.current
+      ) {
+        return;
+      }
+
+      const nextActiveIds = new Set(next.activeRuns.map((run) => run.id));
+      for (const prevId of seenActiveRunIdsRef.current) {
+        if (!nextActiveIds.has(prevId)) {
+          completedRunIdsRef.current.add(prevId);
+        }
+      }
+      for (const activeId of nextActiveIds) {
+        seenActiveRunIdsRef.current.add(activeId);
+        completedRunIdsRef.current.delete(activeId);
+      }
+
       revisionRef.current = next.revision;
+      lastAdoptedActiveRunsSigRef.current = nextActiveRunsSig;
+      lastAdoptedAutopilotRunningRef.current = nextAutopilotRunning;
       setState(next);
       setLoadError(undefined);
 
@@ -548,9 +922,42 @@ export function DraftWorkspace({
     [projectId, onTitleChange],
   );
 
+  const adoptProgress = useCallback((event: V2ProgressSseEvent) => {
+    if (!shouldApplyProgressEvent(event, revisionRef.current, completedRunIdsRef.current)) {
+      return;
+    }
+    const filteredRuns = filterActiveProgressRuns(event.activeRuns, completedRunIdsRef.current);
+    const nextSig = buildActiveRunsSignature(filteredRuns);
+    if (nextSig === lastAdoptedActiveRunsSigRef.current) {
+      return;
+    }
+    for (const run of filteredRuns) {
+      seenActiveRunIdsRef.current.add(run.id);
+    }
+    // Only full state snapshots advance revisionRef so progress ticks never cause a state event to be dropped.
+    lastAdoptedActiveRunsSigRef.current = nextSig;
+    if (filteredRuns.some((r) => !r.background)) {
+      sawActiveRunSinceErrorRef.current = true;
+      if (pendingRunRetryRef.current !== undefined) {
+        pendingRunRetryRef.current.sawActiveRun = true;
+      }
+    }
+    setState((current) => {
+      if (current === undefined) return current;
+      return {
+        ...current,
+        activeRuns: filteredRuns,
+      };
+    });
+  }, []);
+
   // Initial load + live SSE subscription with clean automatic reconnect.
   useEffect(() => {
     revisionRef.current = -1;
+    seenActiveRunIdsRef.current = new Set();
+    completedRunIdsRef.current = new Set();
+    lastAdoptedActiveRunsSigRef.current = "";
+    lastAdoptedAutopilotRunningRef.current = false;
     setState(undefined);
     setLoadError(undefined);
     setActionError(undefined);
@@ -571,6 +978,11 @@ export function DraftWorkspace({
     setFocusedAskClaimId(undefined);
     setRecentlyAddedFiles([]);
     setConfirmingRemoveSource(undefined);
+    setEditingSamplingSource(undefined);
+    setSamplingIdColumn("");
+    setSamplingFormSourceHash(undefined);
+    setSamplingError(undefined);
+    setSamplingWarningsBySource({});
     setBusySourceRecIds(new Set());
     setIsSourcesOpen(false);
     setIsWhatChangedOpen(false);
@@ -581,12 +993,13 @@ export function DraftWorkspace({
     let isActive = true;
     let unsubscribe: (() => void) | undefined;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let snapshotFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
     const loadSnapshot = () => {
       readV2Project(projectId).then(
         (loaded) => {
           if (!isActive) return;
-          adoptState(loaded);
+          adoptState(loaded, "http");
           setIsReconnecting(false);
         },
         (err: Error) => {
@@ -596,55 +1009,62 @@ export function DraftWorkspace({
       );
     };
 
-    const connectSse = () => {
+    const connectSse = (isReconnect: boolean) => {
       if (!isActive) return;
       unsubscribe?.();
+      clearTimeout(snapshotFallbackTimer);
+      if (isReconnect) {
+        // On reconnect, the SSE endpoint pushes a fresh state snapshot immediately.
+        // Only fall back to an HTTP GET snapshot if no SSE state frame arrives promptly.
+        snapshotFallbackTimer = setTimeout(() => {
+          if (isActive) loadSnapshot();
+        }, SSE_SNAPSHOT_FALLBACK_DELAY_MS);
+      }
       unsubscribe = subscribeV2ProjectEvents(
         projectId,
         (next) => {
           if (!isActive) return;
+          clearTimeout(snapshotFallbackTimer);
           setIsReconnecting(false);
-          adoptState(next);
+          adoptState(next, "sse");
         },
         () => {
           if (!isActive) return;
+          clearTimeout(snapshotFallbackTimer);
           setIsReconnecting(true);
           unsubscribe?.();
           unsubscribe = undefined;
           clearTimeout(reconnectTimer);
           reconnectTimer = setTimeout(() => {
             if (!isActive) return;
-            loadSnapshot();
-            connectSse();
+            connectSse(true);
           }, SSE_RECONNECT_DELAY_MS);
+        },
+        (progress) => {
+          if (!isActive) return;
+          adoptProgress(progress);
         },
       );
     };
 
     loadSnapshot();
-    connectSse();
+    connectSse(false);
 
     return () => {
       isActive = false;
       clearTimeout(reconnectTimer);
+      clearTimeout(snapshotFallbackTimer);
       unsubscribe?.();
     };
-  }, [projectId, adoptState]);
+  }, [projectId, adoptState, adoptProgress]);
 
   // Countdown tick while Full Auto is running.
-  useEffect(() => {
-    if (!state?.autopilot.isRunning) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [state?.autopilot.isRunning]);
-
   // Fall back to Results view if all figures disappear.
   useEffect(() => {
-    if (activeTab === "figures" && state !== undefined && state.figures.length === 0) {
+    if (activeTab === "figures" && stateFigures !== undefined && stateFigures.length === 0) {
       setActiveTab("draft");
     }
-  }, [activeTab, state]);
+  }, [activeTab, stateFigures]);
 
   // Reset lightbox zoom whenever a different figure is opened.
   useEffect(() => {
@@ -652,12 +1072,12 @@ export function DraftWorkspace({
   }, [lightboxCheckId]);
 
   const lightboxFigures = useMemo(() => {
-    const withUrl = (state?.figures ?? []).filter((fig) => fig.figureUrl !== undefined);
-    if (state === undefined || withUrl.length <= 1) return withUrl;
+    const withUrl = (stateFigures ?? []).filter((fig) => fig.figureUrl !== undefined);
+    if (stateEvaluated === undefined || withUrl.length <= 1) return withUrl;
 
-    const activeClaims = state.evaluated.claims.filter((c) => c.claim.retiredAt === undefined);
+    const activeClaims = stateEvaluated.claims.filter((c) => c.claim.retiredAt === undefined);
     const isUntestedHypothesis = (c: (typeof activeClaims)[number]): boolean =>
-      isHypothesisClaim(c, state.evaluated.project.checks, state.evaluated.checkFreshness);
+      isHypothesisClaim(c, stateEvaluated.project.checks, stateEvaluated.checkFreshness);
 
     const directFindings = activeClaims.filter(
       (c) =>
@@ -710,7 +1130,7 @@ export function DraftWorkspace({
       }))
       .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
       .map(({ fig }) => fig);
-  }, [state]);
+  }, [stateFigures, stateEvaluated]);
 
   const activeLightboxIndex = useMemo(() => {
     if (lightboxCheckId === undefined) return -1;
@@ -864,31 +1284,57 @@ export function DraftWorkspace({
     });
   }, [drawerTarget?.claimId]);
 
+  const handleInspectClaim = useCallback(
+    (claimId: string, checkId?: string) => {
+      const target = stateEvaluated?.claims.find((c) => c.claim.id === claimId);
+      if (target !== undefined && target.claim.retiredAt === undefined) {
+        setFocusedAskClaimId(claimId);
+      }
+      openDetailView({
+        claimId,
+        ...(checkId !== undefined ? { checkId } : {}),
+        tab: "evidence",
+      });
+    },
+    [stateEvaluated?.claims, openDetailView],
+  );
+
+  const handleInspectLiveValue = useCallback(
+    (claimId: string, checkId: string) => {
+      const target = stateEvaluated?.claims.find((c) => c.claim.id === claimId);
+      if (target !== undefined && target.claim.retiredAt === undefined) {
+        setFocusedAskClaimId(claimId);
+      }
+      openDetailView({ claimId, checkId, tab: "params" });
+    },
+    [stateEvaluated?.claims, openDetailView],
+  );
+
   const projectQuestions = useMemo((): ProjectQuestion[] => {
-    if (state === undefined) return [];
-    const fromResp = state.questions;
+    if (stateEvaluated === undefined) return [];
+    const fromResp = stateQuestions;
     if (fromResp !== undefined && fromResp.length > 0) return fromResp;
-    const fromProject = state.evaluated.project.questions;
+    const fromProject = stateEvaluated.project.questions;
     if (fromProject !== undefined && fromProject.length > 0) return fromProject;
-    const rawAnswer = state.answerSummary ?? state.evaluated.project.answerSummary;
-    const rawPrevious = state.previousQuestion ?? state.evaluated.project.previousQuestion;
+    const rawAnswer = stateAnswerSummary ?? stateEvaluated.project.answerSummary;
+    const rawPrevious = statePreviousQuestion ?? stateEvaluated.project.previousQuestion;
     if (
-      state.evaluated.project.question.trim() !== "" ||
+      stateEvaluated.project.question.trim() !== "" ||
       (rawAnswer !== undefined && rawAnswer.trim() !== "")
     ) {
       return [
         {
           id: "q-1",
-          text: state.evaluated.project.question,
+          text: stateEvaluated.project.question,
           ...(rawAnswer !== undefined ? { answerSummary: rawAnswer } : {}),
           ...(rawPrevious !== undefined ? { previousQuestion: rawPrevious } : {}),
-          createdAt: state.evaluated.project.createdAt,
-          updatedAt: state.evaluated.project.updatedAt,
+          createdAt: stateEvaluated.project.createdAt,
+          updatedAt: stateEvaluated.project.updatedAt,
         },
       ];
     }
     return [];
-  }, [state]);
+  }, [stateEvaluated, stateQuestions, stateAnswerSummary, statePreviousQuestion]);
 
   const primaryQuestionId = projectQuestions[0]?.id ?? "q-1";
   const effectiveSelectedQuestionId: string | "all" =
@@ -909,7 +1355,7 @@ export function DraftWorkspace({
   const activeQuestionId = effectiveSelectedQuestionId === "all" ? undefined : activeQuestion?.id;
 
   const { mainFindingIds, backgroundFindingIds, hypothesisIds } = useMemo(() => {
-    if (state === undefined) {
+    if (stateEvaluated === undefined) {
       return {
         mainFindingIds: [] as string[],
         backgroundFindingIds: [] as string[],
@@ -923,10 +1369,10 @@ export function DraftWorkspace({
       background: 3,
     };
     const filterByQuestion = projectQuestions.length >= 2 && effectiveSelectedQuestionId !== "all";
-    const main: typeof state.evaluated.claims = [];
+    const main: typeof stateEvaluated.claims = [];
     const bg: string[] = [];
     const hypotheses: string[] = [];
-    for (const item of state.evaluated.claims) {
+    for (const item of stateEvaluated.claims) {
       if (item.claim.retiredAt !== undefined) continue;
       if (
         filterByQuestion &&
@@ -934,7 +1380,7 @@ export function DraftWorkspace({
       ) {
         continue;
       }
-      if (isHypothesisClaim(item, state.evaluated.project.checks, state.evaluated.checkFreshness)) {
+      if (isHypothesisClaim(item, stateEvaluated.project.checks, stateEvaluated.checkFreshness)) {
         hypotheses.push(item.claim.id);
       } else if (item.claim.relevanceRole === "background") {
         bg.push(item.claim.id);
@@ -952,7 +1398,7 @@ export function DraftWorkspace({
       backgroundFindingIds: bg,
       hypothesisIds: hypotheses,
     };
-  }, [state, projectQuestions.length, effectiveSelectedQuestionId, primaryQuestionId]);
+  }, [stateEvaluated, projectQuestions.length, effectiveSelectedQuestionId, primaryQuestionId]);
 
   const navigableClaimIds = useMemo(() => {
     const currentId = drawerTarget?.claimId;
@@ -1045,8 +1491,8 @@ export function DraftWorkspace({
 
   const activeAskClaimId = focusedAskClaimId ?? drawerTarget?.claimId;
   const activeAskClaim = useMemo(() => {
-    if (activeAskClaimId === undefined || state === undefined) return undefined;
-    const found = state.evaluated.claims.find((item) => item.claim.id === activeAskClaimId);
+    if (activeAskClaimId === undefined || stateEvaluated === undefined) return undefined;
+    const found = stateEvaluated.claims.find((item) => item.claim.id === activeAskClaimId);
     if (found === undefined || found.claim.retiredAt !== undefined) return undefined;
     if (activeQuestionId !== undefined) {
       const qIds =
@@ -1056,11 +1502,11 @@ export function DraftWorkspace({
       if (!qIds.includes(activeQuestionId)) return undefined;
     }
     return found;
-  }, [activeAskClaimId, activeQuestionId, primaryQuestionId, state]);
+  }, [activeAskClaimId, activeQuestionId, primaryQuestionId, stateEvaluated]);
 
   useEffect(() => {
-    if (focusedAskClaimId === undefined || state === undefined) return;
-    const found = state.evaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
+    if (focusedAskClaimId === undefined || stateEvaluated === undefined) return;
+    const found = stateEvaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
     if (found === undefined || found.claim.retiredAt !== undefined) {
       setFocusedAskClaimId(undefined);
       return;
@@ -1074,14 +1520,14 @@ export function DraftWorkspace({
         setFocusedAskClaimId(undefined);
       }
     }
-  }, [focusedAskClaimId, activeQuestionId, primaryQuestionId, state]);
+  }, [focusedAskClaimId, activeQuestionId, primaryQuestionId, stateEvaluated]);
 
   const handleSelectQuestionTab = useCallback(
     (nextQuestionId: string | "all") => {
       setSelectedQuestionId(nextQuestionId);
-      if (nextQuestionId !== "all" && state !== undefined) {
+      if (nextQuestionId !== "all" && stateEvaluated !== undefined) {
         if (focusedAskClaimId !== undefined) {
-          const found = state.evaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
+          const found = stateEvaluated.claims.find((item) => item.claim.id === focusedAskClaimId);
           const qIds =
             found?.claim.questionIds && found.claim.questionIds.length > 0
               ? found.claim.questionIds
@@ -1092,7 +1538,7 @@ export function DraftWorkspace({
         }
       }
     },
-    [focusedAskClaimId, primaryQuestionId, state],
+    [focusedAskClaimId, primaryQuestionId, stateEvaluated],
   );
 
   const { localSources, fetchedSources } = useMemo(() => {
@@ -1181,7 +1627,7 @@ export function DraftWorkspace({
   }
 
   async function runReadNewFiles(fileNames: string[]) {
-    if (fileNames.length === 0 || isReadingNewFiles) return;
+    if (isReadOnlyMismatch || fileNames.length === 0 || isReadingNewFiles) return;
     setIsReadingNewFiles(true);
     const retry = () => runReadNewFiles(fileNames);
     beginAction(retry);
@@ -1208,6 +1654,12 @@ export function DraftWorkspace({
       const updated = await removeV2Source(projectId, sourceName);
       adoptState(updated);
       setRecentlyAddedFiles((prev) => prev.filter((name) => name !== sourceName));
+      setSamplingWarningsBySource((prev) => {
+        if (!Object.hasOwn(prev, sourceName)) return prev;
+        const next = { ...prev };
+        delete next[sourceName];
+        return next;
+      });
       showToast(`Removed ${sourceName}.`);
     } catch (err) {
       failAction((err as Error).message);
@@ -1222,12 +1674,21 @@ export function DraftWorkspace({
 
   async function handleSearchPapers() {
     if (isSearchingPapers) return;
+    if (isReadOnlyMismatch) {
+      failAction("This copied project folder is read-only until project.json id matches the folder name.");
+      return;
+    }
+    if (!allowWebSearchRef.current) {
+      failAction("Web search is off. Turn on Web search to search online.");
+      return;
+    }
     setIsSearchingPapers(true);
     const retry = () => handleSearchPapers();
     beginAction(retry);
     try {
       const result = await searchV2Sources(projectId, {
         kind: "papers",
+        recommendOnly: true,
         ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
@@ -1240,6 +1701,14 @@ export function DraftWorkspace({
   }
 
   async function handleSearchForClaim(claimId: string, kind: "papers" | "data" | "any" = "data") {
+    if (isReadOnlyMismatch) {
+      failAction("This copied project folder is read-only until project.json id matches the folder name.");
+      return;
+    }
+    if (!allowWebSearchRef.current) {
+      failAction("Web search is off. Turn on Web search to search online.");
+      return;
+    }
     const retry = () => handleSearchForClaim(claimId, kind);
     beginAction(retry);
     try {
@@ -1254,6 +1723,138 @@ export function DraftWorkspace({
       adoptState(result.state);
     } catch (err) {
       failAction((err as Error).message, retry);
+    }
+  }
+
+  function handleOpenSamplingEditor(src: V2SourceInfo, existing?: SourceSamplingRecord) {
+    const capturedHash =
+      typeof src.sha256 === "string" && src.sha256.trim() !== "" ? src.sha256.trim() : undefined;
+    const guessedSystem = guessDefaultSampleIdSystem(src);
+    const existingColumn = existing?.sampleIdColumn?.trim() ?? "";
+    const hasColumns = src.columns !== undefined && src.columns.length > 0;
+    const initialColumn =
+      existingColumn !== "" && (!hasColumns || src.columns!.includes(existingColumn))
+        ? existingColumn
+        : "";
+    setEditingSamplingSource(src.name);
+    setSamplingFormSourceHash(capturedHash);
+    setSamplingCohortId(existing?.cohortId ?? "");
+    setSamplingPopulation(existing?.sampledPopulation ?? "");
+    setSamplingIdSystem(existing?.sampleIdSystem ?? guessedSystem);
+    setSamplingIdColumn(initialColumn);
+    setSamplingWarningsBySource((prev) => {
+      if (!Object.hasOwn(prev, src.name)) return prev;
+      const next = { ...prev };
+      delete next[src.name];
+      return next;
+    });
+    setSamplingError(
+      capturedHash === undefined
+        ? "File hash is unavailable for this source. Reload the project before confirming sampling provenance."
+        : undefined,
+    );
+  }
+
+  async function handleSaveSamplingRecord(event: FormEvent, src: V2SourceInfo) {
+    event.preventDefault();
+    if (isReadOnlyMismatch || savingSamplingSource !== undefined) return;
+    const capturedHash = samplingFormSourceHash?.trim();
+    if (capturedHash === undefined || capturedHash === "") {
+      setSamplingError(
+        "File hash is unavailable for this source. Reload the project before confirming sampling provenance.",
+      );
+      return;
+    }
+    const cohortId = samplingCohortId.trim();
+    const sampledPopulation = samplingPopulation.trim();
+    const sampleIdSystem = samplingIdSystem.trim();
+    const sampleIdColumn = samplingIdColumn.trim();
+    if (cohortId === "" || sampledPopulation === "" || sampleIdSystem === "") {
+      setSamplingError("Enter cohort ID, sampled population, and sample ID system.");
+      return;
+    }
+    const isTabular = isTabularSamplingSource(src);
+    const availableColumns = src.columns ?? [];
+    if (
+      isTabular &&
+      (sampleIdColumn === "" || (availableColumns.length > 0 && !availableColumns.includes(sampleIdColumn)))
+    ) {
+      setSamplingError("Select the sample ID column for this table.");
+      return;
+    }
+    setSavingSamplingSource(src.name);
+    setSamplingError(undefined);
+    beginAction();
+    try {
+      const res = await saveV2SourceSamplingRecord(projectId, src.name, {
+        sourceHash: capturedHash,
+        cohortId,
+        sampledPopulation,
+        sampleIdSystem,
+        ...(sampleIdColumn !== "" ? { sampleIdColumn } : {}),
+      });
+      adoptState(res.state);
+      setEditingSamplingSource(undefined);
+      setSamplingFormSourceHash(undefined);
+      setSamplingIdColumn("");
+      const saveWarnings = extractSamplingSaveWarnings(
+        res as typeof res & { warnings?: readonly string[]; idRefreshWarning?: string },
+      );
+      if (saveWarnings.length > 0) {
+        setSamplingWarningsBySource((prev) => ({ ...prev, [src.name]: saveWarnings }));
+        showToast(
+          `Confirmed sampling provenance for ${src.name}, with warning: ${saveWarnings.join(" ")}`,
+          "warning",
+          true,
+        );
+      } else {
+        setSamplingWarningsBySource((prev) => {
+          if (!Object.hasOwn(prev, src.name)) return prev;
+          const next = { ...prev };
+          delete next[src.name];
+          return next;
+        });
+        showToast(`Confirmed sampling provenance for ${src.name}.`);
+      }
+    } catch (err) {
+      const rawMessage = (err as Error).message;
+      const isFileChangedConflict =
+        err instanceof V2ApiError && err.status === 409 && !/being deleted/i.test(rawMessage);
+      if (isFileChangedConflict) {
+        let message =
+          "This file changed on disk since you opened the form. The latest file version has been loaded — review the columns and save again.";
+        try {
+          const refreshed = await readV2Project(projectId);
+          adoptState(refreshed);
+          const refreshedSource = refreshed.sources.find((candidate) => candidate.name === src.name);
+          const nextHash =
+            typeof refreshedSource?.sha256 === "string" && refreshedSource.sha256.trim() !== ""
+              ? refreshedSource.sha256.trim()
+              : undefined;
+          setSamplingFormSourceHash(nextHash);
+          if (refreshedSource !== undefined) {
+            const refreshedColumns = refreshedSource.columns ?? [];
+            if (refreshedColumns.length > 0 && !refreshedColumns.includes(sampleIdColumn)) {
+              setSamplingIdColumn("");
+            }
+          }
+          if (nextHash === undefined) {
+            message =
+              refreshedSource === undefined
+                ? `${src.name} is no longer in this project.`
+                : "This file changed on disk since you opened the form, and its updated file hash is unavailable. Reload the project before confirming sampling provenance.";
+          }
+        } catch {
+          message = `${src.name} changed on disk since you opened this form. Reload the project and review the updated file before confirming.`;
+        }
+        setSamplingError(message);
+        failAction(message);
+      } else {
+        setSamplingError(rawMessage);
+        failAction(rawMessage);
+      }
+    } finally {
+      setSavingSamplingSource(undefined);
     }
   }
 
@@ -1282,6 +1883,10 @@ export function DraftWorkspace({
     event.stopPropagation();
     dragDepthRef.current = 0;
     setIsDragOver(false);
+    if (isReadOnlyMismatch) {
+      failAction("This copied project folder is read-only until project.json id matches the folder name.");
+      return;
+    }
     const { sourcePaths, refusal } = readDroppedFiles(event.dataTransfer);
     if (refusal !== undefined) failAction(refusal);
     if (sourcePaths.length > 0) void handleAddSourcePaths(sourcePaths);
@@ -1370,8 +1975,12 @@ export function DraftWorkspace({
     beginAction();
 
     const targetCheckIds: string[] = [];
+    const ownerClaimByCheckId = new Map<string, string>();
     const seen = new Set<string>();
-    const addIfRunnableTarget = (checkId: string) => {
+    const addIfRunnableTarget = (checkId: string, ownerClaimId?: string) => {
+      if (ownerClaimId !== undefined && !ownerClaimByCheckId.has(checkId)) {
+        ownerClaimByCheckId.set(checkId, ownerClaimId);
+      }
       if (seen.has(checkId)) return;
       const check = state.evaluated.project.checks[checkId];
       if (check === undefined || check.kind !== "data") return;
@@ -1386,16 +1995,20 @@ export function DraftWorkspace({
     };
 
     const collectFromClaim = (target: (typeof state.evaluated.claims)[number]) => {
+      const supersededIds = new Set(target.supersededCheckIds ?? []);
       for (const link of target.claim.evidence) {
-        addIfRunnableTarget(link.checkId);
+        if (supersededIds.has(link.checkId)) continue;
+        addIfRunnableTarget(link.checkId, target.claim.id);
       }
       for (const broken of target.brokenValueRefs) {
         for (const id of extractPlaceholderCheckIds(broken)) {
-          addIfRunnableTarget(id);
+          if (supersededIds.has(id)) continue;
+          addIfRunnableTarget(id, target.claim.id);
         }
       }
       for (const id of extractPlaceholderCheckIds(target.claim.text)) {
-        addIfRunnableTarget(id);
+        if (supersededIds.has(id)) continue;
+        addIfRunnableTarget(id, target.claim.id);
       }
     };
 
@@ -1440,32 +2053,108 @@ export function DraftWorkspace({
       return;
     }
 
+    // Rerun primary/target checks before dependent stress-tests so auto-replanned break-it checks read fresh targets.
+    const orderedTargetCheckIds = [...targetCheckIds].sort((a, b) => {
+      const aHasTarget = state.evaluated.project.checks[a]?.targetCheckId !== undefined ? 1 : 0;
+      const bHasTarget = state.evaluated.project.checks[b]?.targetCheckId !== undefined ? 1 : 0;
+      return aHasTarget - bHasTarget;
+    });
+
     let latestState: V2ProjectStateResponse | undefined;
+    let knownCheckIds = new Set(Object.keys(state.evaluated.project.checks));
     let succeeded = 0;
     let stillFailed = 0;
     let stillStale = 0;
     const stillFailedTitles: string[] = [];
     const errors: string[] = [];
-    for (let idx = 0; idx < targetCheckIds.length; idx += 1) {
-      const checkId = targetCheckIds[idx]!;
-      showToast(`Rerunning check ${idx + 1} of ${targetCheckIds.length}…`, "success", true);
+    for (let idx = 0; idx < orderedTargetCheckIds.length; idx += 1) {
+      const checkId = orderedTargetCheckIds[idx]!;
+      const currentChecks = latestState?.evaluated.project.checks ?? state.evaluated.project.checks;
+      const check = currentChecks[checkId];
+      showToast(`Rerunning check ${idx + 1} of ${orderedTargetCheckIds.length}…`, "success", true);
+      const deterministicKind = check !== undefined ? resolveDeterministicBreakItKind(check) : undefined;
+      const resolvedClaimId = claimId ?? check?.supersedesMeta?.claimId ?? ownerClaimByCheckId.get(checkId);
+      const isDeterministicBreakItRerun =
+        check !== undefined &&
+        deterministicKind !== undefined &&
+        check.targetCheckId !== undefined &&
+        resolvedClaimId !== undefined;
       try {
-        const res = await updateV2CheckParams(projectId, checkId, {});
-        latestState = res.state;
-        const returnedCheck = res.check;
-        const returnedIsStale =
-          returnedCheck.verdict === "stale" ||
-          res.state.evaluated.checkFreshness[checkId]?.isStale === true;
-        if (returnedCheck.verdict === "failed") {
-          stillFailed += 1;
-          stillFailedTitles.push(returnedCheck.title || checkId);
-        } else if (returnedIsStale) {
-          stillStale += 1;
+        if (isDeterministicBreakItRerun) {
+          const sourceFile = check.declaredInputs[0];
+          const updatedState = await triggerV2BreakIt(projectId, resolvedClaimId, {
+            mode: "deterministic",
+            deterministicKind,
+            ...(sourceFile !== undefined ? { sourceFile } : {}),
+            targetCheckId: check.targetCheckId,
+            supersedesCheckId: check.id,
+            ...(check.refutesClaimOnFailure === true ? { refutesClaimOnFailure: true } : {}),
+          });
+          latestState = updatedState;
+          const nextChecks = updatedState.evaluated.project.checks;
+          const newlyAddedChecks = Object.values(nextChecks).filter((candidate) => !knownCheckIds.has(candidate.id));
+          const replacementCheck =
+            newlyAddedChecks.find((candidate) => candidate.supersedesCheckId === check.id) ??
+            newlyAddedChecks[0] ??
+            Object.values(nextChecks).find((candidate) => candidate.supersedesCheckId === check.id);
+          knownCheckIds = new Set(Object.keys(nextChecks));
+          if (replacementCheck === undefined) {
+            stillStale += 1;
+          } else {
+            const returnedIsStale =
+              replacementCheck.verdict === "stale" ||
+              updatedState.evaluated.checkFreshness[replacementCheck.id]?.isStale === true;
+            if (replacementCheck.verdict === "failed") {
+              stillFailed += 1;
+              stillFailedTitles.push(replacementCheck.title || replacementCheck.id);
+            } else if (returnedIsStale) {
+              stillStale += 1;
+            } else {
+              succeeded += 1;
+            }
+          }
         } else {
-          succeeded += 1;
+          const res = await updateV2CheckParams(projectId, checkId, {});
+          latestState = res.state;
+          knownCheckIds = new Set(Object.keys(res.state.evaluated.project.checks));
+          const returnedCheck = res.check;
+          const returnedIsStale =
+            returnedCheck.verdict === "stale" ||
+            res.state.evaluated.checkFreshness[checkId]?.isStale === true;
+          if (returnedCheck.verdict === "failed") {
+            stillFailed += 1;
+            stillFailedTitles.push(returnedCheck.title || checkId);
+          } else if (returnedIsStale) {
+            stillStale += 1;
+          } else {
+            succeeded += 1;
+          }
         }
       } catch (err) {
-        errors.push((err as Error).message);
+        const rawMessage = (err as Error).message;
+        const isDeterministicBreakItTargetError =
+          isDeterministicBreakItRerun &&
+          err instanceof V2ApiError &&
+          (err.status === 409 || err.status === 400) &&
+          !/being deleted|already in progress|already running|retired claim|changed between|changed while|project\.json|folder|supersedesCheckId/i.test(
+            rawMessage,
+          );
+        const isTargetMissingOrInactive =
+          isDeterministicBreakItTargetError &&
+          /missing|has not run|has not been executed|never run|not found|does not exist|(?:not|no longer) an active|replaced|inactive/i.test(
+            rawMessage,
+          );
+        const isTargetStructureChanged =
+          isDeterministicBreakItTargetError &&
+          !isTargetMissingOrInactive &&
+          /no structured design|changed structure|do not match current target/i.test(rawMessage);
+        errors.push(
+          isTargetMissingOrInactive
+            ? "The primary check this stress test audits was replaced, removed, or has not run yet. If the finding cites live values from the old check, click Use this on the proposed wording update first, then click Use this to accept the proposed removal of this obsolete stress test, and click Stress-test to run fresh stress tests on the current primary check."
+            : isTargetStructureChanged
+              ? "The primary check's parameters changed and no longer have a structured design. Ask for a new analysis on this finding, click Use this on the proposed wording update first if the finding cites live values from the old check, click Use this to accept the proposed removal of the obsolete check and stress test, and then click Stress-test to run fresh stress tests."
+              : rawMessage,
+        );
       }
     }
 
@@ -1558,6 +2247,14 @@ export function DraftWorkspace({
   }
 
   async function handleRecommendSources() {
+    if (isReadOnlyMismatch) {
+      failAction("This copied project folder is read-only until project.json id matches the folder name.");
+      return;
+    }
+    if (!allowWebSearchRef.current) {
+      failAction("Web search is off. Turn on Web search to refresh recommendations.");
+      return;
+    }
     const retry = () => handleRecommendSources();
     beginAction(retry);
     try {
@@ -1575,6 +2272,14 @@ export function DraftWorkspace({
   }
 
   async function handleAddRecommendation(recId: string) {
+    if (isReadOnlyMismatch) {
+      failAction("This copied project folder is read-only until project.json id matches the folder name.");
+      return;
+    }
+    if (!allowWebSearchRef.current) {
+      failAction("Web search is off. Turn on Web search to add online sources.");
+      return;
+    }
     beginAction();
     const beforeRunIds = new Set((state?.activeRuns ?? []).map((run) => run.id));
     try {
@@ -1678,6 +2383,7 @@ export function DraftWorkspace({
         prompt: "Run the planned tests for this hypothesis against the available files and record the results.",
         claimId,
         isHypothesis: true,
+        runPlannedTests: true,
         allowWebSearch: false,
         ...(activeQuestionId !== undefined ? { questionId: activeQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
@@ -1713,6 +2419,100 @@ export function DraftWorkspace({
       }
     } catch (err) {
       failAction((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handleRestoreClaim(claimId: string) {
+    if (isReadOnlyMismatch) return;
+    beginAction();
+    try {
+      const updated = await restoreV2Claim(projectId, claimId);
+      adoptState(updated);
+      showToast("Restored finding.");
+    } catch (err) {
+      failAction((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handleConfirmClaimWording(claimId: string) {
+    if (isReadOnlyMismatch || state === undefined) return;
+    const target = state.evaluated.claims.find((item) => item.claim.id === claimId);
+    const serverBasis = target?.wordingConfirmBasis?.trim();
+    const expectedBasis =
+      serverBasis !== undefined && serverBasis !== ""
+        ? serverBasis
+        : target !== undefined
+          ? computeClaimWordingBasis(target.claim, state.evaluated.project.checks)
+          : undefined;
+    if (expectedBasis === undefined || expectedBasis.trim() === "") {
+      failAction("Could not determine the current wording confirmation basis. Reload the project and try again.");
+      return;
+    }
+    beginAction();
+    try {
+      const updated = await confirmV2ClaimWording(projectId, claimId, { expectedBasis });
+      adoptState(updated);
+      showToast("Confirmed finding wording matches current checks.");
+    } catch (err) {
+      failAction((err as Error).message);
+      throw err;
+    }
+  }
+
+  async function handleRefreshQuestionAnswer(questionId: string) {
+    if (isReadOnlyMismatch) return;
+    const retry = () => handleRefreshQuestionAnswer(questionId);
+    beginAction(retry);
+    const prevQuestion = (state?.questions ?? state?.evaluated.project.questions ?? []).find(
+      (q) => q.id === questionId,
+    );
+    const prevAnswerSummary = prevQuestion?.answerSummary ?? state?.answerSummary;
+    showToast("Refreshing answer…", "success", true);
+    try {
+      const res = await refreshV2QuestionAnswer(
+        projectId,
+        questionId,
+        effectiveChoice !== undefined ? { choice: effectiveChoice } : undefined,
+      );
+      adoptState(res.state);
+      const nextQuestion = (
+        res.state.questions ?? res.state.evaluated.project.questions ?? []
+      ).find((q) => q.id === questionId);
+      const stillMarkedStale =
+        (res.state.staleQuestionAnswerIds ?? []).includes(questionId) ||
+        nextQuestion?.answerStaleReason !== undefined;
+      if (res.synthesisError !== undefined && res.synthesisError.trim() !== "") {
+        failAction(res.synthesisError.trim(), retry);
+      } else if (res.stopped === true) {
+        showToast("Answer refresh stopped early — showing the previous answer.", "warning", true);
+      } else if (stillMarkedStale) {
+        if (nextQuestion?.answerStaleReason === "synthesis-failed") {
+          failAction("Answer refresh failed — showing the previous answer.", retry);
+        } else {
+          showToast(
+            "Findings changed during refresh — the answer is still out of date. Click Refresh Answer again to update.",
+            "warning",
+            true,
+          );
+        }
+      } else if (res.clearedStaleReason === false) {
+        const answerUnchanged =
+          prevAnswerSummary !== undefined &&
+          (nextQuestion?.answerSummary ?? res.state.answerSummary) === prevAnswerSummary;
+        showToast(
+          answerUnchanged
+            ? "Answer refresh stopped before updating the answer."
+            : "Answer refresh finished, but the answer may still be out of date.",
+          "warning",
+          true,
+        );
+      } else {
+        showToast("Refreshed answer.");
+      }
+    } catch (err) {
+      failAction((err as Error).message, retry);
       throw err;
     }
   }
@@ -1838,6 +2638,7 @@ export function DraftWorkspace({
         prompt: "Test this hypothesis against the available files and record the result.",
         claimId,
         isHypothesis: true,
+        runPlannedTests: true,
         allowWebSearch: false,
         ...(testQuestionId !== undefined ? { questionId: testQuestionId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
@@ -1983,18 +2784,15 @@ export function DraftWorkspace({
   }
 
   async function handleUndoFullAuto() {
-    if (isUndoingFullAuto) return;
+    if (isUndoingFullAuto || isReadOnlyMismatch) return;
     setIsUndoingFullAuto(true);
     beginAction();
     try {
       const result = await undoV2FullAuto(projectId);
       adoptState(result.state);
       const removedCount = result.restoredChecksRemoved.length;
-      showToast(
-        removedCount > 0
-          ? `Undid last run and removed ${removedCount} generated ${removedCount === 1 ? "check" : "checks"}.`
-          : "Undid last run and restored the previous state.",
-      );
+      const fetchedRemovedCount = result.restoredFetchedFilesRemoved?.length ?? 0;
+      showToast(formatUndoToastMessage(removedCount, fetchedRemovedCount));
     } catch (err) {
       failAction((err as Error).message);
     } finally {
@@ -2022,38 +2820,35 @@ export function DraftWorkspace({
     targetQuestionId: string | undefined,
     targetClaimId: string | undefined,
     useWebSearch: boolean,
-    clearInputOnSuccess: boolean,
-  ) {
-    if (prompt === "" || isSendingAsk) return;
+  ): Promise<boolean> {
+    if (prompt === "" || isSendingAsk) return false;
     setIsSendingAsk(true);
-    const retry = () =>
-      submitAskPrompt(prompt, targetQuestionId, targetClaimId, useWebSearch && allowWebSearchRef.current, false);
+    const retry = async () => {
+      await submitAskPrompt(prompt, targetQuestionId, targetClaimId, useWebSearch && allowWebSearchRef.current);
+    };
     beginAction(retry);
     try {
       const resolvedTargetQuestionId = targetQuestionId ?? resolveQuestionIdForClaim(targetClaimId);
       const updated = await askV2Project(projectId, {
         prompt,
         allowWebSearch: useWebSearch,
+        runPlannedTests: false,
         ...(resolvedTargetQuestionId !== undefined ? { questionId: resolvedTargetQuestionId } : {}),
         ...(targetClaimId !== undefined ? { claimId: targetClaimId } : {}),
         ...(effectiveChoice !== undefined ? { choice: effectiveChoice } : {}),
       });
       adoptState(updated);
-      if (clearInputOnSuccess) {
-        setAskPrompt("");
-      }
+      return true;
     } catch (err) {
       failAction((err as Error).message, retry);
+      return false;
     } finally {
       setIsSendingAsk(false);
     }
   }
 
-  async function handleSubmitAsk(event: FormEvent) {
-    event.preventDefault();
-    if (isUpdatingSearchSettings) return;
-    const prompt = askPrompt.trim();
-    await submitAskPrompt(prompt, activeQuestionId, activeAskClaim?.claim.id, allowWebSearch, true);
+  async function handleSubmitAsk(prompt: string): Promise<boolean> {
+    return submitAskPrompt(prompt, activeQuestionId, activeAskClaim?.claim.id, allowWebSearch);
   }
 
   async function handleOpenSourcePage(sourceFile: string, page: number) {
@@ -2110,7 +2905,6 @@ export function DraftWorkspace({
     state?.evaluated.checkFreshness,
   ]);
 
-  const autopilotRemaining = formatRemainingShort(state?.autopilot.deadlineAt, nowMs);
   const guidanceItems = state?.guidance ?? state?.evaluated.project.guidance ?? [];
   const scopeNoteText = state?.evaluated.project.scopeNotes.trim() ?? "";
   const focusRuleCount = guidanceItems.length + (scopeNoteText !== "" ? 1 : 0);
@@ -2118,21 +2912,21 @@ export function DraftWorkspace({
   allowWebSearchRef.current = allowWebSearch;
 
   const resolvedRunSummary = useMemo(() => {
-    if (state === undefined) return undefined;
-    const raw = state.lastRunSummary ?? persistedBriefing?.oneSentenceAnswer;
+    if (stateEvaluated === undefined) return undefined;
+    const raw = stateLastRunSummary ?? persistedBriefing?.oneSentenceAnswer;
     if (raw === undefined || raw.trim() === "") return undefined;
-    return resolveTextWithLiveValues(raw, state.evaluated.project.checks, {
-      checkFreshness: state.evaluated.checkFreshness,
+    return resolveTextWithLiveValues(raw, stateEvaluated.project.checks, {
+      checkFreshness: stateEvaluated.checkFreshness,
     }).trim();
-  }, [state, persistedBriefing?.oneSentenceAnswer]);
+  }, [stateEvaluated, stateLastRunSummary, persistedBriefing?.oneSentenceAnswer]);
 
   const whatChangedItems = useMemo((): WhatChangedItem[] => {
-    if (state === undefined) return [];
+    if (stateEvaluated === undefined) return [];
     const items: WhatChangedItem[] = [];
     const seenKeys = new Set<string>();
-    const checks = state.evaluated.project.checks;
-    const claimById = new Map(state.evaluated.claims.map((c) => [c.claim.id, c]));
-    const opts = { checkFreshness: state.evaluated.checkFreshness };
+    const checks = stateEvaluated.project.checks;
+    const claimById = new Map(stateEvaluated.claims.map((c) => [c.claim.id, c]));
+    const opts = { checkFreshness: stateEvaluated.checkFreshness };
 
     const pushItem = (item: WhatChangedItem) => {
       const key = `${item.claimId ?? ""}|${item.statusBadge ?? ""}|${item.text}`;
@@ -2153,15 +2947,15 @@ export function DraftWorkspace({
       const claim = claimById.get(tr.claimId);
       const text =
         claim !== undefined
-          ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+          ? formatClaimProsePlain(claim, checks, stateEvaluated.checkFreshness)
           : resolveTextWithLiveValues(tr.summary, checks, opts).trim() || "Finding updated";
 
       let statusBadge: string;
       let statusTone: StatusDotTone;
       if (claim !== undefined) {
-        const plainTone = resolvePlainOutcomeTone(claim, checks, state.evaluated.checkFreshness);
-        const plainLabel = formatPlainOutcomeLabel(claim, checks, state.evaluated.checkFreshness);
-        const isUntestedHyp = isHypothesisClaim(claim, checks, state.evaluated.checkFreshness);
+        const plainTone = resolvePlainOutcomeTone(claim, checks, stateEvaluated.checkFreshness);
+        const plainLabel = formatPlainOutcomeLabel(claim, checks, stateEvaluated.checkFreshness);
+        const isUntestedHyp = isHypothesisClaim(claim, checks, stateEvaluated.checkFreshness);
         if (tr.beforeStatus === undefined) {
           if (isUntestedHyp) {
             statusBadge = "Hypotheses";
@@ -2199,7 +2993,7 @@ export function DraftWorkspace({
         const claim = claimById.get(item.claimId);
         const text =
           claim !== undefined
-            ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+            ? formatClaimProsePlain(claim, checks, stateEvaluated.checkFreshness)
             : resolveTextWithLiveValues(item.summary, checks, opts);
         pushItem({
           text,
@@ -2212,7 +3006,7 @@ export function DraftWorkspace({
         const claim = claimById.get(item.claimId);
         const text =
           claim !== undefined
-            ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+            ? formatClaimProsePlain(claim, checks, stateEvaluated.checkFreshness)
             : resolveTextWithLiveValues(item.summary, checks, opts);
         pushItem({
           text,
@@ -2228,7 +3022,7 @@ export function DraftWorkspace({
           : "";
         const baseText =
           claim !== undefined
-            ? formatClaimProsePlain(claim, checks, state.evaluated.checkFreshness)
+            ? formatClaimProsePlain(claim, checks, stateEvaluated.checkFreshness)
             : resolveTextWithLiveValues(item.summary, checks, opts);
         pushItem({
           text: `${baseText}${suffix}`,
@@ -2253,7 +3047,7 @@ export function DraftWorkspace({
     }
 
     return items.slice(0, 12);
-  }, [state, persistedBriefing, fallbackBriefing]);
+  }, [stateEvaluated, persistedBriefing, fallbackBriefing]);
 
   const groupedWhatChanged = useMemo(() => {
     const groups: Array<{
@@ -2414,6 +3208,7 @@ export function DraftWorkspace({
                             <button
                               type="button"
                               className="v2-icon-btn v2-focus-rule-remove"
+                              disabled={isReadOnlyMismatch}
                               onClick={() => void handleUpdateMeta({ scopeNotes: "" })}
                               aria-label={`Remove focus: ${scopeDisplay}`}
                             >
@@ -2434,6 +3229,7 @@ export function DraftWorkspace({
                             <button
                               type="button"
                               className="v2-icon-btn v2-focus-rule-remove"
+                              disabled={isReadOnlyMismatch}
                               onClick={() => void handleDeleteGuidance(item.id)}
                               aria-label={`Remove focus: ${guidanceDisplay}`}
                             >
@@ -2453,6 +3249,7 @@ export function DraftWorkspace({
                       type="text"
                       className="v2-input v2-focus-add-input"
                       value={focusInput}
+                      disabled={isReadOnlyMismatch}
                       onChange={(event) => setFocusInput(event.target.value)}
                       placeholder="Add a standing rule (e.g. ignore mouse data)…"
                       aria-label="Add focus rule"
@@ -2460,7 +3257,7 @@ export function DraftWorkspace({
                     <button
                       type="submit"
                       className="v2-btn v2-btn--primary v2-btn--sm"
-                      disabled={isSavingFocus || focusInput.trim() === ""}
+                      disabled={isReadOnlyMismatch || isSavingFocus || focusInput.trim() === ""}
                     >
                       {isSavingFocus ? "Saving…" : "Add"}
                     </button>
@@ -2495,9 +3292,11 @@ export function DraftWorkspace({
                       ? "v2-topbar-btn v2-topbar-btn--active"
                       : "v2-topbar-btn"
                 }
+                disabled={isReadOnlyMismatch && !state.autopilot.isRunning}
                 aria-haspopup="dialog"
                 aria-expanded={isAutopilotOpen}
                 onClick={() => {
+                  if (isReadOnlyMismatch && !state.autopilot.isRunning) return;
                   setIsAutopilotOpen((open) => !open);
                   setIsFocusOpen(false);
                 }}
@@ -2506,9 +3305,7 @@ export function DraftWorkspace({
                   <>
                     <span className="v2-pulse-dot" aria-hidden="true" />
                     <span>Full Auto</span>
-                    {autopilotRemaining !== undefined && (
-                      <span className="v2-topbar-countdown">{autopilotRemaining}</span>
-                    )}
+                    <AutopilotCountdown deadlineAt={state.autopilot.deadlineAt} />
                   </>
                 ) : (
                   <>
@@ -2574,6 +3371,7 @@ export function DraftWorkspace({
                 setup={setup}
                 preferredSide="below"
                 choice={effectiveChoice}
+                disabled={isReadOnlyMismatch}
                 onChoose={(choice) => void handleChooseAgentProgram(choice)}
                 onOpenChange={setPickerOpen}
                 problemLead="The next run cannot start"
@@ -2616,6 +3414,7 @@ export function DraftWorkspace({
   const answerSummary = state.answerSummary ?? state.evaluated.project.answerSummary;
   const questionSuggestion = state.questionSuggestion ?? state.evaluated.project.questionSuggestion;
   const previousQuestion = state.previousQuestion ?? state.evaluated.project.previousQuestion;
+  const recommendedSources = state.recommendedSources ?? EMPTY_RECOMMENDED_SOURCES;
 
   const resolvedPrimaryProgress =
     primaryActiveRun?.progress !== undefined && primaryActiveRun.progress.trim() !== ""
@@ -2652,6 +3451,239 @@ export function DraftWorkspace({
           (state.sources.length > 0 && !hasAnyDocumentContent ? () => handleStartIntake() : undefined))
         : undefined;
 
+  const renderSourceSamplingControl = (src: V2SourceInfo) => {
+    if (!isSourceEligibleForSamplingConfirmation(src)) return null;
+    const existingRecord =
+      src.samplingRecord ??
+      (state.sourceSamplingRecords !== undefined &&
+      Object.hasOwn(state.sourceSamplingRecords, src.name)
+        ? state.sourceSamplingRecords[src.name]
+        : undefined) ??
+      (state.evaluated.project.sourceSamplingRecords !== undefined &&
+      Object.hasOwn(state.evaluated.project.sourceSamplingRecords, src.name)
+        ? state.evaluated.project.sourceSamplingRecords[src.name]
+        : undefined);
+    const isTabular = isTabularSamplingSource(src);
+    const hasValidSourceHash = typeof src.sha256 === "string" && src.sha256.trim() !== "";
+    const hasValidRecordHash =
+      existingRecord !== undefined &&
+      typeof existingRecord.sourceHash === "string" &&
+      existingRecord.sourceHash.trim() !== "";
+    const hashMatches = Boolean(
+      hasValidSourceHash && hasValidRecordHash && existingRecord!.sourceHash === src.sha256,
+    );
+    const hasValidSampleIdColumn =
+      !isTabular ||
+      Boolean(
+        existingRecord !== undefined &&
+          typeof existingRecord.sampleIdColumn === "string" &&
+          existingRecord.sampleIdColumn.trim() !== "" &&
+          (src.columns === undefined ||
+            src.columns.length === 0 ||
+            src.columns.includes(existingRecord.sampleIdColumn.trim())),
+      );
+    const isCurrent = Boolean(hashMatches && hasValidSampleIdColumn);
+    const isOutdated = Boolean(
+      existingRecord !== undefined && hasValidSourceHash && (!hashMatches || !hasValidSampleIdColumn),
+    );
+    const isEditingThis = editingSamplingSource === src.name;
+    const isSavingThis = savingSamplingSource === src.name;
+
+    if (isEditingThis) {
+      const missingCapturedHash =
+        samplingFormSourceHash === undefined || samplingFormSourceHash.trim() === "";
+      const columnOptions =
+        src.columns !== undefined && src.columns.length > 0 ? Array.from(new Set(src.columns)) : [];
+      return (
+        <form
+          className="v2-sampling-form"
+          aria-label={`Confirm sampling provenance for ${src.name}`}
+          onSubmit={(event) => void handleSaveSamplingRecord(event, src)}
+        >
+          <div className="v2-sampling-fields">
+            <label className="v2-sampling-field">
+              <span className="v2-sampling-field-label">Cohort ID</span>
+              <input
+                type="text"
+                className="v2-input v2-input--xs"
+                value={samplingCohortId}
+                disabled={isReadOnlyMismatch || isSavingThis}
+                onChange={(event) => setSamplingCohortId(event.target.value)}
+                placeholder="e.g. lab-1-cohort"
+                aria-label={`Cohort ID for ${src.name}`}
+                required
+              />
+            </label>
+            <label className="v2-sampling-field">
+              <span className="v2-sampling-field-label">Sampled population</span>
+              <input
+                type="text"
+                className="v2-input v2-input--xs"
+                value={samplingPopulation}
+                disabled={isReadOnlyMismatch || isSavingThis}
+                onChange={(event) => setSamplingPopulation(event.target.value)}
+                placeholder="e.g. Independent lab 1 mice"
+                aria-label={`Sampled population for ${src.name}`}
+                required
+              />
+            </label>
+            <label className="v2-sampling-field">
+              <span className="v2-sampling-field-label">Sample ID system</span>
+              <input
+                type="text"
+                className="v2-input v2-input--xs"
+                value={samplingIdSystem}
+                disabled={isReadOnlyMismatch || isSavingThis}
+                onChange={(event) => setSamplingIdSystem(event.target.value)}
+                placeholder="e.g. sample_id"
+                aria-label={`Sample ID system for ${src.name}`}
+                required
+              />
+            </label>
+            {columnOptions.length > 0 ? (
+              <label className="v2-sampling-field">
+                <span className="v2-sampling-field-label">Sample ID column</span>
+                <select
+                  className="v2-input v2-input--xs"
+                  value={samplingIdColumn}
+                  disabled={isReadOnlyMismatch || isSavingThis}
+                  onChange={(event) => {
+                    setSamplingIdColumn(event.target.value);
+                    setSamplingError(undefined);
+                  }}
+                  aria-label={`Sample ID column for ${src.name}`}
+                  aria-required="true"
+                >
+                  <option value="" disabled>
+                    Select sample ID column…
+                  </option>
+                  {columnOptions.map((col) => (
+                    <option key={col} value={col}>
+                      {col}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : isTabular ? (
+              <label className="v2-sampling-field">
+                <span className="v2-sampling-field-label">Sample ID column</span>
+                <input
+                  type="text"
+                  className="v2-input v2-input--xs"
+                  value={samplingIdColumn}
+                  disabled={isReadOnlyMismatch || isSavingThis}
+                  onChange={(event) => {
+                    setSamplingIdColumn(event.target.value);
+                    setSamplingError(undefined);
+                  }}
+                  placeholder="e.g. sample_id"
+                  aria-label={`Sample ID column for ${src.name}`}
+                  aria-required="true"
+                />
+              </label>
+            ) : null}
+          </div>
+          {samplingError !== undefined && <p className="v2-inline-error">{samplingError}</p>}
+          <div className="v2-sampling-actions">
+            <button
+              type="submit"
+              className="v2-btn v2-btn--primary v2-btn--xs"
+              disabled={
+                isReadOnlyMismatch ||
+                isSavingThis ||
+                missingCapturedHash ||
+                samplingCohortId.trim() === "" ||
+                samplingPopulation.trim() === "" ||
+                samplingIdSystem.trim() === ""
+              }
+            >
+              {isSavingThis ? (
+                <>
+                  <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                  Saving…
+                </>
+              ) : (
+                "Save sampling"
+              )}
+            </button>
+            <button
+              type="button"
+              className="v2-btn v2-btn--ghost v2-btn--xs"
+              disabled={isSavingThis}
+              onClick={() => {
+                setEditingSamplingSource(undefined);
+                setSamplingFormSourceHash(undefined);
+                setSamplingIdColumn("");
+                setSamplingError(undefined);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      );
+    }
+
+    const sourceSamplingWarnings = Object.hasOwn(samplingWarningsBySource, src.name)
+      ? samplingWarningsBySource[src.name]
+      : undefined;
+
+    return (
+      <>
+        <div className="v2-sampling-row">
+          {isCurrent && existingRecord !== undefined ? (
+            <span
+              className="v2-sampling-badge v2-sampling-badge--confirmed"
+              title={`Population: ${existingRecord.sampledPopulation} · Sample ID system: ${existingRecord.sampleIdSystem}${existingRecord.sampleIdColumn ? ` · Column: ${existingRecord.sampleIdColumn}` : ""}`}
+            >
+              <CheckCircle2 size={11} strokeWidth={2.2} aria-hidden="true" />
+              <span>
+                Sampling confirmed · {existingRecord.cohortId} ({existingRecord.sampleIdSystem}
+                {existingRecord.sampleIdColumn ? ` / ${existingRecord.sampleIdColumn}` : ""})
+              </span>
+            </span>
+          ) : isOutdated ? (
+            <span
+              className="v2-sampling-badge v2-sampling-badge--outdated"
+              title={
+                hashMatches && !hasValidSampleIdColumn
+                  ? "Sample ID column must be confirmed for this table"
+                  : "File hash changed since sampling was confirmed"
+              }
+            >
+              <AlertTriangle size={11} strokeWidth={2.2} aria-hidden="true" />
+              <span>{hashMatches && !hasValidSampleIdColumn ? "Sample ID column needed" : "Sampling out of date"}</span>
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className="v2-row-action-btn v2-sampling-trigger-btn"
+            disabled={isReadOnlyMismatch}
+            aria-label={
+              isCurrent
+                ? `Edit sampling for ${src.name}`
+                : isOutdated
+                  ? `Reconfirm sampling for ${src.name}`
+                  : `Confirm sampling for ${src.name}`
+            }
+            onClick={() => handleOpenSamplingEditor(src, existingRecord)}
+          >
+            {isCurrent ? "Edit sampling" : isOutdated ? "Reconfirm sampling" : "Confirm sampling"}
+          </button>
+        </div>
+        {sourceSamplingWarnings !== undefined && sourceSamplingWarnings.length > 0 && (
+          <p
+            className="v2-wording-note v2-sampling-warning"
+            role="status"
+            style={{ color: "var(--warning-text)", marginTop: "4px" }}
+          >
+            {sourceSamplingWarnings.join(" ")}
+          </p>
+        )}
+      </>
+    );
+  };
+
   return (
     <div
       className="v2-workspace"
@@ -2668,6 +3700,24 @@ export function DraftWorkspace({
             <div className="v2-status-notice" role="status">
               <Loader2 size={13} className="v2-spin" aria-hidden="true" />
               <span>Reconnecting live stream…</span>
+            </div>
+          )}
+
+          {idMismatch !== undefined && (
+            <div className="v2-mismatch-banner" role="alert">
+              <AlertTriangle size={16} strokeWidth={2} className="v2-mismatch-banner-icon" aria-hidden="true" />
+              <div className="v2-mismatch-banner-body">
+                <p className="v2-mismatch-banner-title">Copied project folder — read-only mode</p>
+                <p className="v2-mismatch-banner-text">
+                  Folder <code>{idMismatch.folderId}</code> does not match{" "}
+                  <code>&quot;id&quot;: &quot;{idMismatch.storedId}&quot;</code> in <code>project.json</code>.
+                  Edits, runs, and deletion are disabled so you never overwrite the original project. To unlock
+                  this copy, open <code>project.json</code> in folder <code>{idMismatch.folderId}</code> and
+                  set <code>&quot;id&quot;</code> to <code>&quot;{idMismatch.folderId}&quot;</code>, or rename
+                  the folder to a new unique name matching a new <code>&quot;id&quot;</code> in{" "}
+                  <code>project.json</code>, then reopen it.
+                </p>
+              </div>
             </div>
           )}
 
@@ -2720,6 +3770,7 @@ export function DraftWorkspace({
                   <button
                     type="button"
                     className="v2-btn v2-btn--secondary v2-btn--xs"
+                    disabled={isReadOnlyMismatch}
                     onClick={handleChooseFiles}
                   >
                     <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
@@ -2728,7 +3779,14 @@ export function DraftWorkspace({
                   <button
                     type="button"
                     className="v2-btn v2-btn--ghost v2-btn--xs"
-                    disabled={isSearchingPapers}
+                    disabled={isReadOnlyMismatch || !allowWebSearch || isSearchingPapers}
+                    title={
+                      isReadOnlyMismatch
+                        ? "Read-only folder mismatch"
+                        : !allowWebSearch
+                          ? "Web search is off — turn on Web search to search online"
+                          : "Search online for recommended papers and datasets"
+                    }
                     onClick={() => void handleSearchPapers()}
                   >
                     {isSearchingPapers ? (
@@ -2744,6 +3802,7 @@ export function DraftWorkspace({
                     onClick={() => {
                       setIsSourcesOpen(false);
                       setConfirmingRemoveSource(undefined);
+                      setEditingSamplingSource(undefined);
                     }}
                     aria-label="Close Sources panel"
                   >
@@ -2757,7 +3816,9 @@ export function DraftWorkspace({
                   <h3 className="v2-sources-group-title">Your files ({localSources.length})</h3>
                   {localSources.length === 0 ? (
                     <p className="v2-sources-empty">
-                      No local files yet. Drop papers and data files here, or click Search online.
+                      {allowWebSearch
+                        ? "No local files yet. Drop papers and data files here, or click Search online."
+                        : "No local files yet. Drop papers and data files here, or turn on Web search."}
                     </p>
                   ) : (
                     <ul className="v2-sources-list">
@@ -2779,13 +3840,14 @@ export function DraftWorkspace({
                                   })}
                                 </p>
                               )}
+                              {renderSourceSamplingControl(src)}
                             </div>
-                            {isConfirming ? (
+                            {isConfirming && !isReadOnlyMismatch ? (
                               <div className="v2-source-remove-confirm">
                                 <button
                                   type="button"
                                   className="v2-btn v2-btn--danger v2-btn--xs"
-                                  disabled={isRemoving}
+                                  disabled={isRemoving || isReadOnlyMismatch}
                                   onClick={() => void handleRemoveSource(src.name)}
                                   aria-label={`Confirm remove ${src.name}`}
                                 >
@@ -2809,7 +3871,7 @@ export function DraftWorkspace({
                               <button
                                 type="button"
                                 className="v2-btn v2-btn--ghost v2-btn--xs"
-                                disabled={isRemoving}
+                                disabled={isRemoving || isReadOnlyMismatch}
                                 onClick={() => setConfirmingRemoveSource(src.name)}
                                 aria-label={`Remove ${src.name}`}
                               >
@@ -2884,13 +3946,14 @@ export function DraftWorkspace({
                                 {meta?.host && <span className="v2-source-host-badge">{meta.host}</span>}
                               </div>
                               {resolvedReason && <p className="v2-source-row-desc">{resolvedReason}</p>}
+                              {renderSourceSamplingControl(src)}
                             </div>
-                            {isConfirming ? (
+                            {isConfirming && !isReadOnlyMismatch ? (
                               <div className="v2-source-remove-confirm">
                                 <button
                                   type="button"
                                   className="v2-btn v2-btn--danger v2-btn--xs"
-                                  disabled={isRemoving}
+                                  disabled={isRemoving || isReadOnlyMismatch}
                                   onClick={() => void handleRemoveSource(src.name)}
                                   aria-label={`Confirm remove ${displayTitle}`}
                                 >
@@ -2914,7 +3977,7 @@ export function DraftWorkspace({
                               <button
                                 type="button"
                                 className="v2-btn v2-btn--ghost v2-btn--xs"
-                                disabled={isRemoving}
+                                disabled={isRemoving || isReadOnlyMismatch}
                                 onClick={() => setConfirmingRemoveSource(src.name)}
                                 aria-label={`Remove ${displayTitle}`}
                               >
@@ -2934,15 +3997,16 @@ export function DraftWorkspace({
                 </div>
               </div>
 
-              {(state.recommendedSources ?? []).length > 0 && (
+              {recommendedSources.length > 0 && (
                 <div className="v2-sources-recommendations">
                   <h3 className="v2-sources-group-title">
-                    Recommended ({(state.recommendedSources ?? []).length})
+                    Recommended ({recommendedSources.length})
                   </h3>
                   <ul className="v2-rec-list">
-                    {(state.recommendedSources ?? []).map((rec) => {
+                    {recommendedSources.map((rec) => {
                       const canDirectAdd = rec.directFetchable !== false;
                       const isRecBusy = busySourceRecIds.has(rec.id);
+                      const isAddDisabled = isRecBusy || !allowWebSearch || isReadOnlyMismatch;
                       const metaParts = [
                         rec.kind === "table" ? "Dataset" : "Paper",
                         ...(rec.host !== undefined && rec.host.trim() !== "" ? [rec.host.trim()] : []),
@@ -2974,8 +4038,16 @@ export function DraftWorkspace({
                               <button
                                 type="button"
                                 className="v2-btn v2-btn--primary v2-btn--xs"
-                                disabled={isRecBusy}
+                                disabled={isAddDisabled}
+                                title={
+                                  isReadOnlyMismatch
+                                    ? "Read-only folder mismatch"
+                                    : !allowWebSearch
+                                      ? "Web search is off — turn on Web search to add online sources"
+                                      : undefined
+                                }
                                 onClick={() => {
+                                  if (isAddDisabled) return;
                                   setBusySourceRecIds((prev) => new Set(prev).add(rec.id));
                                   void handleAddRecommendation(rec.id)
                                     .catch(() => {})
@@ -3023,7 +4095,7 @@ export function DraftWorkspace({
                             <button
                               type="button"
                               className="v2-btn v2-btn--ghost v2-btn--xs"
-                              disabled={isRecBusy}
+                              disabled={isRecBusy || isReadOnlyMismatch}
                               onClick={() => void handleDismissRecommendation(rec.id)}
                             >
                               Dismiss
@@ -3046,7 +4118,7 @@ export function DraftWorkspace({
               <button
                 type="button"
                 className="v2-btn v2-btn--primary v2-btn--xs"
-                disabled={isReadingNewFiles}
+                disabled={isReadOnlyMismatch || isReadingNewFiles}
                 onClick={() => void handleReadNewFiles()}
               >
                 {isReadingNewFiles ? (
@@ -3093,8 +4165,8 @@ export function DraftWorkspace({
                             <span className="v2-status-bar-count">· {summaryCount}</span>
                           </div>
                           <div className="v2-status-bar-actions">
-                            {state.autopilot.isRunning && autopilotRemaining !== undefined && (
-                              <span className="v2-topbar-countdown">{autopilotRemaining}</span>
+                            {state.autopilot.isRunning && (
+                              <AutopilotCountdown deadlineAt={state.autopilot.deadlineAt} />
                             )}
                             <button
                               type="button"
@@ -3139,8 +4211,8 @@ export function DraftWorkspace({
                   <div className="v2-status-bar v2-status-bar--running" role="status">
                     <Loader2 size={14} className="v2-spin v2-accent-icon" aria-hidden="true" />
                     <span className="v2-status-bar-text">{runningStatusText}</span>
-                    {state.autopilot.isRunning && autopilotRemaining !== undefined && (
-                      <span className="v2-topbar-countdown">{autopilotRemaining}</span>
+                    {state.autopilot.isRunning && (
+                      <AutopilotCountdown deadlineAt={state.autopilot.deadlineAt} />
                     )}
                     <button
                       type="button"
@@ -3178,7 +4250,7 @@ export function DraftWorkspace({
                       <button
                         type="button"
                         className="v2-row-action-btn"
-                        disabled={isUndoingFullAuto || isRunningAnything}
+                        disabled={isReadOnlyMismatch || isUndoingFullAuto || isRunningAnything}
                         title="Undo available until your next edit"
                         onClick={() => void handleUndoFullAuto()}
                       >
@@ -3332,10 +4404,13 @@ export function DraftWorkspace({
                 onPinClaim={handlePinClaim}
                 onEditClaim={handleEditClaim}
                 onDismissClaim={handleDismissClaim}
+                onRestoreClaim={handleRestoreClaim}
+                onConfirmClaimWording={handleConfirmClaimWording}
                 onChallengeClaim={handleChallengeClaim}
                 onTestClaim={handleTestClaim}
                 onPlanTests={handlePlanTests}
                 isRunning={isRunningAnything}
+                readOnly={isReadOnlyMismatch}
                 onUpdatePlannedTests={handleUpdatePlannedTests}
                 onRunPlannedTests={handleRunPlannedTests}
                 onUpdateRelatedFindings={handleUpdateRelatedFindings}
@@ -3356,7 +4431,7 @@ export function DraftWorkspace({
                 selectedQuestionId={effectiveSelectedQuestionId}
                 questionSuggestion={questionSuggestion}
                 previousQuestion={previousQuestion}
-                recommendedSources={state.recommendedSources ?? []}
+                recommendedSources={recommendedSources}
                 selectedClaimId={focusedAskClaimId}
                 activeDocTab={activeDocTab}
                 onChangeDocTab={handleChangeDocTab}
@@ -3379,26 +4454,13 @@ export function DraftWorkspace({
                 onEditClaim={handleEditClaim}
                 onPinClaim={handlePinClaim}
                 onDismissClaim={handleDismissClaim}
+                onRestoreClaim={handleRestoreClaim}
+                onConfirmClaimWording={handleConfirmClaimWording}
+                onRefreshAnswer={handleRefreshQuestionAnswer}
                 onAcceptChange={handleAcceptChange}
                 onRejectChange={handleRejectChange}
-                onInspectClaim={(claimId, checkId) => {
-                  const target = state.evaluated.claims.find((c) => c.claim.id === claimId);
-                  if (target !== undefined && target.claim.retiredAt === undefined) {
-                    setFocusedAskClaimId(claimId);
-                  }
-                  openDetailView({
-                    claimId,
-                    ...(checkId !== undefined ? { checkId } : {}),
-                    tab: "evidence",
-                  });
-                }}
-                onInspectLiveValue={(claimId, checkId) => {
-                  const target = state.evaluated.claims.find((c) => c.claim.id === claimId);
-                  if (target !== undefined && target.claim.retiredAt === undefined) {
-                    setFocusedAskClaimId(claimId);
-                  }
-                  openDetailView({ claimId, checkId, tab: "params" });
-                }}
+                onInspectClaim={handleInspectClaim}
+                onInspectLiveValue={handleInspectLiveValue}
                 onChallengeClaim={handleChallengeClaim}
                 onTestClaim={handleTestClaim}
                 onPlanTests={handlePlanTests}
@@ -3407,6 +4469,7 @@ export function DraftWorkspace({
                 onSearchForClaim={handleSearchForClaim}
                 onOpenFigureLightbox={openFigureLightbox}
                 onStopRuns={handleStopRuns}
+                readOnly={isReadOnlyMismatch}
                 onAddHypothesis={handleAddHypothesis}
               />
             )
@@ -3444,97 +4507,30 @@ export function DraftWorkspace({
 
       {(state.evaluated.claims.some((c) => c.claim.retiredAt === undefined) ||
         (answerSummary !== undefined && answerSummary.trim() !== "")) && (
-      <footer className="v2-ask-bar-wrap">
-        <form className="v2-ask-bar" onSubmit={(event) => void handleSubmitAsk(event)}>
-          {activeAskClaim !== undefined && (() => {
-            const activeAskPlain = formatClaimProsePlain(
-              activeAskClaim,
-              state.evaluated.project.checks,
-              state.evaluated.checkFreshness,
-            );
-            return (
-              <div className="v2-ask-context-row">
-                <span className="v2-ask-context-chip" title={activeAskPlain}>
-                  <span>Focused on: {truncateAskLabel(activeAskPlain)}</span>
-                  <button
-                    type="button"
-                    className="v2-chip-clear"
-                    onClick={() => {
-                      setFocusedAskClaimId(undefined);
-                      if (focusedAskClaimId === undefined && drawerTarget !== undefined) {
-                        closeDetailView();
-                      }
-                    }}
-                    aria-label="Clear focused finding"
-                  >
-                    <X size={11} strokeWidth={2.2} aria-hidden="true" />
-                  </button>
-                </span>
-              </div>
-            );
-          })()}
-
-          <div className="v2-ask-input-row">
-            <textarea
-              ref={askInputRef}
-              rows={1}
-              className="v2-ask-input"
-              value={askPrompt}
-              onChange={(event) => setAskPrompt(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  if (
-                    !isRunningAnything &&
-                    !isSendingAsk &&
-                    !isUpdatingSearchSettings &&
-                    askPrompt.trim() !== ""
-                  ) {
-                    event.currentTarget.form?.requestSubmit();
-                  }
-                }
-              }}
-              placeholder={
-                isRunningAnything
-                  ? "Wait for the current run to finish, or click Stop…"
-                  : "Ask a follow-up…"
-              }
-              aria-label="Ask or steer project"
-            />
-            <div className="v2-hover-explain-anchor">
-              <button
-                type="button"
-                className={allowWebSearch ? "v2-web-pill v2-web-pill--on" : "v2-web-pill"}
-                aria-pressed={allowWebSearch}
-                disabled={isUpdatingSearchSettings}
-                title={allowWebSearch ? "Web search on" : "Web search off"}
-                onClick={() => void handleToggleAllowWebSearch(!allowWebSearch).catch(() => {})}
-              >
-                <Globe size={13} strokeWidth={2} aria-hidden="true" />
-                <span>{allowWebSearch ? "Web: On" : "Web: Off"}</span>
-              </button>
-              <div className="v2-hover-explain v2-hover-explain--top v2-hover-explain--right v2-hover-explain--compact" role="tooltip">
-                <p className="v2-hover-explain-body">
-                  {allowWebSearch ? "Web search on" : "Web search off"}
-                </p>
-              </div>
-            </div>
-            <button
-              type="submit"
-              className="v2-btn v2-btn--primary v2-ask-send"
-              disabled={isRunningAnything || isSendingAsk || isUpdatingSearchSettings || askPrompt.trim() === ""}
-              title={isRunningAnything ? "Wait for the current run to finish, or click Stop" : undefined}
-            >
-              {isSendingAsk ? (
-                <Loader2 size={14} className="v2-spin" aria-hidden="true" />
-              ) : (
-                <Send size={14} strokeWidth={2} aria-hidden="true" />
-              )}
-              <span>Send</span>
-            </button>
-          </div>
-        </form>
-      </footer>
+        <WorkspaceAskBar
+          activeAskPlain={
+            activeAskClaim !== undefined
+              ? formatClaimProsePlain(
+                  activeAskClaim,
+                  state.evaluated.project.checks,
+                  state.evaluated.checkFreshness,
+                )
+              : undefined
+          }
+          onClearFocusedClaim={() => {
+            setFocusedAskClaimId(undefined);
+            if (focusedAskClaimId === undefined && drawerTarget !== undefined) {
+              closeDetailView();
+            }
+          }}
+          allowWebSearch={allowWebSearch}
+          isReadOnlyMismatch={isReadOnlyMismatch}
+          isRunningAnything={isRunningAnything}
+          isSendingAsk={isSendingAsk}
+          isUpdatingSearchSettings={isUpdatingSearchSettings}
+          onToggleAllowWebSearch={handleToggleAllowWebSearch}
+          onSubmitAsk={handleSubmitAsk}
+        />
       )}
 
       {isDragOver && (
@@ -3585,7 +4581,7 @@ export function DraftWorkspace({
             <span className="v2-export-toast-title">
               Exported {exportToast.exportedChecks.length} checks &amp; {exportToast.exportedSources.length} sources
               {exportToast.skippedChecks !== undefined && exportToast.skippedChecks.length > 0
-                ? ` (${exportToast.skippedChecks.length} failed non-supporting skipped)`
+                ? formatSkippedExportChecksSummary(exportToast.skippedChecks)
                 : ""}
             </span>
             <code className="v2-export-toast-path" title={exportToast.exportFolder}>

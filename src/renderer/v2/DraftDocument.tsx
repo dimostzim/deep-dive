@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import {
   Fragment,
+  memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -32,7 +34,10 @@ import type {
   V2ResolveDirectionRequest,
   V2SourceInfo,
 } from "../../v2/api-types.ts";
+import { classifyLiveClaimBucket, isEligibleMeasuredDataCheck } from "../../v2/claim-buckets.ts";
 import {
+  classifyRetiredKind,
+  computeClaimSupersededCheckIds,
   formatActiveRunLabelPlain,
   formatClaimProsePlain,
   formatClaimWhySentence,
@@ -45,11 +50,14 @@ import {
   getLinkedFindingIds,
   hasOpenDirectionBrief,
   isHypothesisClaim,
+  isQuestionAnswerBasisStale,
+  resolveEffectiveCheckVerdictForClaim,
   resolvePlainOutcomeTone,
   resolveTextWithLiveValues,
   sanitizeProgressMessage,
   stripClaimProsePrefix,
   truncatePlainText,
+  WORDING_EDIT_STALE_REASON,
   type PlainOutcomeTone,
 } from "../../v2/draft-renderer.ts";
 import type {
@@ -69,6 +77,11 @@ import type {
 } from "../../v2/types.ts";
 
 export type DocTab = "findings" | "hypotheses" | "recommendations";
+
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_RECOMMENDED_SOURCES: RecommendedSourceRecord[] = [];
+const EMPTY_TRACKED_CHANGES: TrackedChange[] = [];
+const EMPTY_OTHER_QUESTION_LINKS: OtherQuestionLink[] = [];
 
 export interface DraftDocumentProps {
   evaluated: EvaluatedProject;
@@ -108,6 +121,9 @@ export interface DraftDocumentProps {
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
   onDismissClaim: (claimId: string, reason?: string) => Promise<void>;
+  onRestoreClaim?: (claimId: string) => Promise<void>;
+  onConfirmClaimWording?: (claimId: string) => Promise<void>;
+  onRefreshAnswer?: (questionId: string) => Promise<void>;
   onAcceptChange: (changeId: string) => Promise<void>;
   onRejectChange: (changeId: string, reason?: string) => Promise<void>;
   onInspectClaim: (claimId: string, checkId?: string) => void;
@@ -120,6 +136,7 @@ export interface DraftDocumentProps {
   onSearchForClaim: (claimId: string, kind?: "papers" | "data" | "any") => Promise<void>;
   onOpenFigureLightbox?: (checkId: string) => void;
   onStopRuns?: () => void;
+  readOnly?: boolean;
   onAddHypothesis?: (
     text: string,
     options?: { planTests?: boolean; relatedClaimIds?: string[] },
@@ -143,13 +160,56 @@ export interface SanitizedAnswerProse {
   hasUnavailableValues: boolean;
 }
 
-export function sanitizeAnswerProse(resolved: string): SanitizedAnswerProse {
-  const hasStaleValues = resolved.includes("[needs rerun]");
-  const hasUnavailableValues = resolved.includes("[value unavailable]");
-  if (!hasStaleValues && !hasUnavailableValues) {
-    return { text: resolved, hasStaleValues: false, hasUnavailableValues: false };
+export function scrubRawLiveValueMarkers(text: string): string {
+  return text
+    .replace(/\[STALE:\s*\{\{[\s\S]*?\}\}\]/g, "[needs rerun]")
+    .replace(/\[MISSING:\s*\{\{[\s\S]*?\}\}\]/g, "[value unavailable]");
+}
+
+export function resolveCleanProseText(
+  text: string,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness?: Readonly<Record<string, CheckFreshness>>,
+): string {
+  return resolveTextWithLiveValues(
+    scrubRawLiveValueMarkers(text),
+    checks,
+    checkFreshness !== undefined ? { checkFreshness } : undefined,
+  );
+}
+
+function renderCleanProseBadges(resolvedText: string): ReactNode {
+  if (!resolvedText.includes("[needs rerun]") && !resolvedText.includes("[value unavailable]")) {
+    return resolvedText;
   }
-  const cleaned = resolved
+  const parts = resolvedText.split(/(\[needs rerun\]|\[value unavailable\])/g);
+  return parts.map((part, idx) => {
+    if (part === "[needs rerun]") {
+      return (
+        <span key={idx} className="v2-live-val v2-live-val--stale">
+          [needs rerun]
+        </span>
+      );
+    }
+    if (part === "[value unavailable]") {
+      return (
+        <span key={idx} className="v2-live-val v2-live-val--missing">
+          [value unavailable]
+        </span>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+export function sanitizeAnswerProse(resolved: string): SanitizedAnswerProse {
+  const scrubbed = scrubRawLiveValueMarkers(resolved);
+  const hasStaleValues = scrubbed.includes("[needs rerun]");
+  const hasUnavailableValues = scrubbed.includes("[value unavailable]");
+  if (!hasStaleValues && !hasUnavailableValues) {
+    return { text: scrubbed, hasStaleValues: false, hasUnavailableValues: false };
+  }
+  const cleaned = scrubbed
     .replace(/\s*\([^()]*\[(?:needs rerun|value unavailable)\][^()]*\)/g, "")
     .replace(/[+-]?\[needs rerun\][%x×]?/g, "a pending value")
     .replace(/[+-]?\[value unavailable\][%x×]?/g, "an unavailable value")
@@ -235,7 +295,7 @@ function renderClaimProse(
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
   onInspectLiveValue: (claimId: string, checkId: string) => void,
 ): ReactNode {
-  const segments = scanPlaceholderTokens(evaluatedClaim.claim.text);
+  const segments = scanPlaceholderTokens(scrubRawLiveValueMarkers(evaluatedClaim.claim.text));
   let bindingIdx = 0;
   let brokenIdx = 0;
   let strippedLeadingPrefix = false;
@@ -244,7 +304,7 @@ function renderClaimProse(
     if (segment.kind === "text") {
       const value = !strippedLeadingPrefix ? stripClaimProsePrefix(segment.value) : segment.value;
       strippedLeadingPrefix = true;
-      return <Fragment key={index}>{value}</Fragment>;
+      return <Fragment key={index}>{renderCleanProseBadges(value)}</Fragment>;
     }
     strippedLeadingPrefix = true;
 
@@ -324,8 +384,8 @@ function renderClaimProse(
       );
     }
 
-    const resolvedFallback = resolveTextWithLiveValues(raw, checks, { checkFreshness });
-    return <Fragment key={index}>{resolvedFallback}</Fragment>;
+    const resolvedFallback = resolveCleanProseText(raw, checks, checkFreshness);
+    return <Fragment key={index}>{renderCleanProseBadges(resolvedFallback)}</Fragment>;
   });
 }
 
@@ -408,7 +468,7 @@ function renderOverviewInline(text: string): ReactNode {
     const rest = boldPrefixMatch[2]!.trim();
     return (
       <>
-        <strong className="v2-source-overview-label">{label}:</strong> {rest}
+        <strong className="v2-source-overview-label">{label}:</strong> {renderCleanProseBadges(rest)}
       </>
     );
   }
@@ -419,12 +479,12 @@ function renderOverviewInline(text: string): ReactNode {
     if (!label.includes("http") && label.split(/\s+/).length <= 3) {
       return (
         <>
-          <strong className="v2-source-overview-label">{label}:</strong> {rest}
+          <strong className="v2-source-overview-label">{label}:</strong> {renderCleanProseBadges(rest)}
         </>
       );
     }
   }
-  return trimmed;
+  return renderCleanProseBadges(trimmed);
 }
 
 function splitOverviewSentences(text: string): string[] {
@@ -626,20 +686,103 @@ function partitionDocumentClaims(
   };
 }
 
+export function getClaimSupersededCheckIds(
+  evaluatedClaim: EvaluatedClaim | undefined,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+): ReadonlySet<string> {
+  if (evaluatedClaim === undefined) return new Set();
+  const supersededIds = new Set(evaluatedClaim.supersededCheckIds ?? []);
+  for (const id of computeClaimSupersededCheckIds(
+    evaluatedClaim.claim,
+    checks,
+    checkFreshness,
+    (check) => check !== undefined && checkFreshness[check.id]?.isCorrupt === true,
+  )) {
+    supersededIds.add(id);
+  }
+  return supersededIds;
+}
+
 function findPrimaryFigure(
   evaluatedClaim: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
   figureByCheckId: ReadonlyMap<string, V2FigureItem>,
 ): V2FigureItem | undefined {
-  for (const link of evaluatedClaim.claim.evidence) {
-    if (link.role === "primary") {
+  const supersededIds = getClaimSupersededCheckIds(evaluatedClaim, checks, checkFreshness);
+  const activeEvidenceLinks = evaluatedClaim.claim.evidence.filter(
+    (link) => !supersededIds.has(link.checkId),
+  );
+  const activeCoreEvidenceIds = new Set(
+    activeEvidenceLinks
+      .filter((link) => link.role === "primary" || link.role === "replication")
+      .map((link) => link.checkId),
+  );
+
+  const isCheckCorrupt = (checkId: string): boolean => checkFreshness[checkId]?.isCorrupt === true;
+  const isCheckStale = (checkId: string, check: Check | undefined): boolean =>
+    check === undefined ||
+    check.verdict === "stale" ||
+    checkFreshness[checkId]?.isStale === true;
+  const isCheckCurrent = (checkId: string, check: Check | undefined): boolean =>
+    check !== undefined &&
+    !isCheckCorrupt(checkId) &&
+    check.verdict !== "failed" &&
+    !isCheckStale(checkId, check);
+  const isOrphanedAuxiliary = (check: Check): boolean => {
+    if (check.targetCheckId === undefined) return false;
+    const targetCheck = Object.hasOwn(checks, check.targetCheckId)
+      ? checks[check.targetCheckId]
+      : undefined;
+    return (
+      targetCheck === undefined ||
+      !activeCoreEvidenceIds.has(check.targetCheckId) ||
+      !isCheckCurrent(check.targetCheckId, targetCheck)
+    );
+  };
+
+  // Pass 1: current (non-stale) primary or replication check with a figure (prefer primary, then replication).
+  for (const role of ["primary", "replication"] as const) {
+    for (const link of activeEvidenceLinks) {
+      if (link.role !== role) continue;
+      if (!isCheckCurrent(link.checkId, checks[link.checkId])) continue;
       const fig = figureByCheckId.get(link.checkId);
       if (fig?.figureUrl !== undefined) return fig;
     }
   }
-  for (const link of evaluatedClaim.claim.evidence) {
+
+  // Pass 2: current, non-orphaned auxiliary check (control / break-it / context) with a figure.
+  for (const link of activeEvidenceLinks) {
+    if (link.role === "primary" || link.role === "replication") continue;
+    const check = checks[link.checkId];
+    if (check === undefined || !isCheckCurrent(link.checkId, check) || isOrphanedAuxiliary(check)) {
+      continue;
+    }
     const fig = figureByCheckId.get(link.checkId);
     if (fig?.figureUrl !== undefined) return fig;
   }
+
+  // Pass 3: last resort only when no current primary/replication check exists at all (e.g. Needs rerun).
+  const hasCurrentCoreCheck = activeEvidenceLinks.some(
+    (link) =>
+      (link.role === "primary" || link.role === "replication") &&
+      isCheckCurrent(link.checkId, checks[link.checkId]),
+  );
+  if (hasCurrentCoreCheck) return undefined;
+
+  for (const role of ["primary", "replication"] as const) {
+    for (const link of activeEvidenceLinks) {
+      if (link.role !== role) continue;
+      const check = checks[link.checkId];
+      if (check === undefined || isCheckCorrupt(link.checkId) || check.verdict === "failed") {
+        continue;
+      }
+      const fig = figureByCheckId.get(link.checkId);
+      if (fig?.figureUrl !== undefined) return fig;
+    }
+  }
+
   return undefined;
 }
 
@@ -668,14 +811,76 @@ function claimHasRerunDataCheck(evaluatedClaim: EvaluatedClaim, checks: Record<s
   return false;
 }
 
+function claimHasActiveStaleOrFailedDataCheck(
+  evaluatedClaim: EvaluatedClaim,
+  checks: Record<string, Check>,
+  checkFreshness: Record<string, CheckFreshness>,
+): boolean {
+  const supersededIds = getClaimSupersededCheckIds(evaluatedClaim, checks, checkFreshness);
+  for (const link of evaluatedClaim.claim.evidence) {
+    if (supersededIds.has(link.checkId)) continue;
+    const check = checks[link.checkId];
+    if (check === undefined || check.kind !== "data") continue;
+    const freshness = checkFreshness[link.checkId];
+    if (freshness?.isCorrupt === true) continue;
+    if (check.verdict === "stale" || check.verdict === "failed" || freshness?.isStale === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function claimHasFreshMeasuredPrimaryCheck(
+  evaluatedClaim: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+): boolean {
+  const supersededIds = getClaimSupersededCheckIds(evaluatedClaim, checks, checkFreshness);
+  for (const link of evaluatedClaim.claim.evidence) {
+    if (link.role !== "primary" && link.role !== "replication") continue;
+    if (supersededIds.has(link.checkId)) continue;
+    const check = checks[link.checkId];
+    if (check === undefined || !isEligibleMeasuredDataCheck(check)) continue;
+    const freshness = checkFreshness[link.checkId];
+    if (freshness?.isCorrupt === true || freshness?.isStale === true) continue;
+    if (check.verdict === "stale" || check.verdict === "failed") continue;
+    return true;
+  }
+  return false;
+}
+
+export function claimHasReplicationGapExplanation(
+  evaluatedClaim: EvaluatedClaim,
+  checks: Readonly<Record<string, Check>>,
+  checkFreshness: Readonly<Record<string, CheckFreshness>>,
+): boolean {
+  if (evaluatedClaim.claim.retiredAt !== undefined) {
+    return false;
+  }
+  if (classifyLiveClaimBucket(evaluatedClaim, checks, checkFreshness) !== "supported") {
+    return false;
+  }
+  if (
+    evaluatedClaim.replicationBlockedReason !== undefined &&
+    evaluatedClaim.replicationBlockedReason.trim() !== ""
+  ) {
+    return true;
+  }
+  return (evaluatedClaim.measuredDataK ?? evaluatedClaim.predicates.K) >= 2;
+}
+
 interface ClaimRowActionsProps {
   outcomeTone: PlainOutcomeTone;
   isHypothesis: boolean;
+  isWordingConfirmationOnly?: boolean;
   hasDataCheck: boolean;
+  hasFreshMeasuredPrimaryCheck?: boolean;
+  hasStaleDataCheck?: boolean;
   plannedTestCount?: number;
   isPinned: boolean;
   isBusy: boolean;
   isPinBusy: boolean;
+  readOnly?: boolean;
   needsDataAction?: {
     label: string;
     onClick: () => void;
@@ -693,11 +898,15 @@ interface ClaimRowActionsProps {
 function ClaimRowActions({
   outcomeTone,
   isHypothesis,
+  isWordingConfirmationOnly = false,
   hasDataCheck,
+  hasFreshMeasuredPrimaryCheck = false,
+  hasStaleDataCheck = false,
   plannedTestCount = 0,
   isPinned,
   isBusy,
   isPinBusy,
+  readOnly = false,
   needsDataAction,
   onChallenge,
   onTest,
@@ -708,8 +917,21 @@ function ClaimRowActions({
   onStartDismiss,
 }: ClaimRowActionsProps) {
   const canStressTest =
-    !isHypothesis && hasDataCheck && (outcomeTone === "held" || outcomeTone === "fragile");
-  const canRerunStale = !isHypothesis && outcomeTone === "stale" && onRerun !== undefined;
+    !isHypothesis &&
+    hasDataCheck &&
+    (outcomeTone === "held" ||
+      outcomeTone === "fragile" ||
+      (outcomeTone === "stale" && hasFreshMeasuredPrimaryCheck));
+  const showDisabledStressTestHint =
+    !isHypothesis &&
+    hasDataCheck &&
+    outcomeTone === "stale" &&
+    !hasFreshMeasuredPrimaryCheck;
+  const canRerunStale =
+    !isHypothesis &&
+    !isWordingConfirmationOnly &&
+    onRerun !== undefined &&
+    (outcomeTone === "stale" || hasStaleDataCheck);
   const showHypothesisPlan =
     isHypothesis && outcomeTone !== "needs-data" && plannedTestCount === 0 && onPlanTests !== undefined;
   const showHypothesisRun =
@@ -720,7 +942,7 @@ function ClaimRowActions({
         <button
           type="button"
           className="v2-row-action-btn v2-row-action-btn--primary-inline"
-          disabled={isBusy}
+          disabled={readOnly || isBusy}
           onClick={() => void onRerun()}
         >
           {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
@@ -732,7 +954,7 @@ function ClaimRowActions({
         <button
           type="button"
           className="v2-row-action-btn v2-row-action-btn--primary-inline"
-          disabled={needsDataAction.isBusy === true || isBusy}
+          disabled={readOnly || needsDataAction.isBusy === true || isBusy}
           onClick={needsDataAction.onClick}
         >
           {(needsDataAction.isBusy === true || isBusy) && (
@@ -746,7 +968,7 @@ function ClaimRowActions({
         <button
           type="button"
           className="v2-row-action-btn v2-row-action-btn--primary-inline"
-          disabled={isBusy}
+          disabled={readOnly || isBusy}
           onClick={() => void onPlanTests!()}
         >
           {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
@@ -758,7 +980,7 @@ function ClaimRowActions({
         <button
           type="button"
           className="v2-row-action-btn v2-row-action-btn--primary-inline"
-          disabled={isBusy}
+          disabled={readOnly || isBusy}
           onClick={() => void onTest()}
         >
           {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
@@ -770,8 +992,12 @@ function ClaimRowActions({
         <div className="v2-hover-explain-anchor">
           <button
             type="button"
-            className="v2-row-action-btn v2-row-action-btn--primary-inline"
-            disabled={isBusy}
+            className={
+              canRerunStale
+                ? "v2-row-action-btn"
+                : "v2-row-action-btn v2-row-action-btn--primary-inline"
+            }
+            disabled={readOnly || isBusy}
             onClick={() => void onChallenge()}
           >
             {isBusy && <Loader2 size={12} className="v2-spin" aria-hidden="true" />}
@@ -785,11 +1011,29 @@ function ClaimRowActions({
         </div>
       )}
 
+      {showDisabledStressTestHint && (
+        <div className="v2-hover-explain-anchor">
+          <button
+            type="button"
+            className="v2-row-action-btn"
+            disabled={true}
+            title="Rerun or replace the primary check first before running new stress tests."
+          >
+            Stress-test
+          </button>
+          <div className="v2-hover-explain v2-hover-explain--right v2-hover-explain--compact" role="tooltip">
+            <p className="v2-hover-explain-body">
+              Rerun or replace the primary check first before running new stress tests.
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="v2-hover-explain-anchor">
         <button
           type="button"
           className={isPinned ? "v2-row-action-btn v2-row-action-btn--pinned" : "v2-row-action-btn"}
-          disabled={isPinBusy}
+          disabled={readOnly || isPinBusy}
           onClick={() => void onPinToggle()}
         >
           {isPinned ? "Unpin" : "Pin"}
@@ -804,13 +1048,14 @@ function ClaimRowActions({
         </div>
       </div>
 
-      <button type="button" className="v2-row-action-btn" onClick={onStartEdit}>
+      <button type="button" className="v2-row-action-btn" disabled={readOnly} onClick={onStartEdit}>
         Edit
       </button>
 
       <button
         type="button"
         className="v2-row-action-btn v2-row-action-btn--danger"
+        disabled={readOnly}
         onClick={onStartDismiss}
       >
         Dismiss
@@ -959,6 +1204,7 @@ interface InlinePendingBannerProps {
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
   isBusy: boolean;
+  readOnly?: boolean;
   onAccept: (changeId: string) => Promise<void>;
   onReject: (changeId: string) => Promise<void>;
 }
@@ -969,11 +1215,11 @@ function InlinePendingUpdateBanner({
   checks,
   checkFreshness,
   isBusy,
+  readOnly = false,
   onAccept,
   onReject,
 }: InlinePendingBannerProps) {
-  const resolveInline = (raw: string): string =>
-    resolveTextWithLiveValues(raw, checks, { checkFreshness });
+  const resolveInline = (raw: string): string => resolveCleanProseText(raw, checks, checkFreshness);
   const proposedText =
     change.proposedText !== undefined
       ? stripClaimProsePrefix(resolveInline(change.proposedText))
@@ -1024,7 +1270,7 @@ function InlinePendingUpdateBanner({
         <button
           type="button"
           className="v2-btn v2-btn--ghost v2-btn--xs"
-          disabled={isBusy}
+          disabled={readOnly || isBusy}
           onClick={() => void onReject(change.id)}
         >
           Keep mine
@@ -1032,7 +1278,7 @@ function InlinePendingUpdateBanner({
         <button
           type="button"
           className="v2-btn v2-btn--primary v2-btn--xs"
-          disabled={isBusy}
+          disabled={readOnly || isBusy}
           onClick={() => void onAccept(change.id)}
         >
           Use this
@@ -1050,6 +1296,7 @@ interface HypothesisRowProps {
   linkedFindingCount: number;
   selectedClaimId?: string;
   allowWebSearch: boolean;
+  readOnly?: boolean;
   activeRunForRow?: V2ActiveRunReport;
   isBusy: boolean;
   isPinBusy: boolean;
@@ -1057,7 +1304,7 @@ interface HypothesisRowProps {
   onInspectClaim: (claimId: string, checkId?: string) => void;
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onOpenSourcesForData?: (claimId?: string) => void;
-  onFindDataOnline?: () => Promise<void>;
+  onFindDataOnline?: (claimId: string) => Promise<void>;
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
   onPlanTests?: (claimId: string) => Promise<void>;
@@ -1068,7 +1315,7 @@ interface HypothesisRowProps {
   onRejectChange: (changeId: string) => Promise<void>;
 }
 
-function HypothesisRow({
+const HypothesisRow = memo(function HypothesisRow({
   evaluatedClaim,
   checks,
   checkFreshness,
@@ -1076,6 +1323,7 @@ function HypothesisRow({
   linkedFindingCount,
   selectedClaimId,
   allowWebSearch,
+  readOnly = false,
   activeRunForRow,
   isBusy,
   isPinBusy,
@@ -1119,7 +1367,7 @@ function HypothesisRow({
       ? allowWebSearch && onFindDataOnline !== undefined
         ? {
             label: "Find data",
-            onClick: () => void onFindDataOnline(),
+            onClick: () => void onFindDataOnline(claimId),
             isBusy: isBusy || isRunningThisRow,
           }
         : onOpenSourcesForData !== undefined
@@ -1251,7 +1499,7 @@ function HypothesisRow({
           </p>
         ) : effectiveNeedsData !== undefined ? (
           <p className="v2-next-test-gap">
-            {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
+            {renderCleanProseBadges(resolveCleanProseText(effectiveNeedsData, checks, checkFreshness))}
           </p>
         ) : plannedTestCount > 0 ? (
           <p className="v2-hypothesis-planned-count">
@@ -1269,6 +1517,7 @@ function HypothesisRow({
             isPinned={isPinned}
             isBusy={isBusy || isRunningThisRow}
             isPinBusy={isPinBusy}
+            readOnly={readOnly}
             needsDataAction={needsDataAction}
             onChallenge={() => onChallengeClaim(claimId)}
             onTest={() => onTestClaim(claimId)}
@@ -1323,13 +1572,14 @@ function HypothesisRow({
           checks={checks}
           checkFreshness={checkFreshness}
           isBusy={resolvingChangeIds.has(change.id)}
+          readOnly={readOnly}
           onAccept={onAcceptChange}
           onReject={onRejectChange}
         />
       ))}
     </article>
   );
-}
+});
 
 interface OtherQuestionLink {
   id: string;
@@ -1339,6 +1589,7 @@ interface OtherQuestionLink {
 
 interface FindingCardProps {
   evaluatedClaim: EvaluatedClaim;
+  allClaims: readonly Claim[];
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
   figureByCheckId: ReadonlyMap<string, V2FigureItem>;
@@ -1349,6 +1600,7 @@ interface FindingCardProps {
   busyClaimIds: ReadonlySet<string>;
   pinBusyClaimIds: ReadonlySet<string>;
   resolvingChangeIds: ReadonlySet<string>;
+  readOnly?: boolean;
   onInspectClaim: (claimId: string, checkId?: string) => void;
   onInspectLiveValue: (claimId: string, checkId: string) => void;
   onOpenFigureLightbox?: (checkId: string) => void;
@@ -1356,6 +1608,7 @@ interface FindingCardProps {
   onChallengeClaim: (claimId: string) => Promise<void>;
   onTestClaim: (claimId: string) => Promise<void>;
   onRerunStaleChecks?: (claimId: string) => Promise<void>;
+  onConfirmClaimWording?: (claimId: string) => Promise<void>;
   onPinClaim: (claimId: string, pinned: boolean) => Promise<void>;
   onEditClaim: (claimId: string, text: string) => Promise<void>;
   onDismissClaim: (claimId: string, reason?: string) => Promise<void>;
@@ -1363,8 +1616,9 @@ interface FindingCardProps {
   onRejectChange: (changeId: string) => Promise<void>;
 }
 
-function FindingCard({
+const FindingCard = memo(function FindingCard({
   evaluatedClaim,
+  allClaims,
   checks,
   checkFreshness,
   figureByCheckId,
@@ -1375,6 +1629,7 @@ function FindingCard({
   busyClaimIds,
   pinBusyClaimIds,
   resolvingChangeIds,
+  readOnly = false,
   onInspectClaim,
   onInspectLiveValue,
   onOpenFigureLightbox,
@@ -1382,6 +1637,7 @@ function FindingCard({
   onChallengeClaim,
   onTestClaim,
   onRerunStaleChecks,
+  onConfirmClaimWording,
   onPinClaim,
   onEditClaim,
   onDismissClaim,
@@ -1409,17 +1665,54 @@ function FindingCard({
   const statusSuffix = testSummary ?? cleanedEvidenceSource;
   const hasDataCheck = claimHasDataCheck(evaluatedClaim, checks);
   const hasRerunDataCheck = claimHasRerunDataCheck(evaluatedClaim, checks);
+  const hasStaleDataCheck = claimHasActiveStaleOrFailedDataCheck(evaluatedClaim, checks, checkFreshness);
+  const hasFreshMeasuredPrimaryCheck = claimHasFreshMeasuredPrimaryCheck(
+    evaluatedClaim,
+    checks,
+    checkFreshness,
+  );
   const effectiveNeedsData =
     outcomeTone === "needs-data" ? getEffectiveNeedsData(evaluatedClaim, checks) : undefined;
-  const primaryFigure = findPrimaryFigure(evaluatedClaim, figureByCheckId);
+  const primaryFigure = findPrimaryFigure(evaluatedClaim, checks, checkFreshness, figureByCheckId);
   const robustness = useMemo(
-    () => formatRobustnessSummary(evaluatedClaim, checks, checkFreshness),
-    [evaluatedClaim, checks, checkFreshness],
+    () => formatRobustnessSummary(evaluatedClaim, checks, checkFreshness, allClaims),
+    [evaluatedClaim, checks, checkFreshness, allClaims],
   );
-  const plainStaleReasons = useMemo(
-    () => formatStaleReasonsPlain(evaluatedClaim.staleReasons, checks),
-    [evaluatedClaim.staleReasons, checks],
-  );
+  const isWordingConfirmationOnly =
+    evaluatedClaim.needsWordingConfirmation === true &&
+    evaluatedClaim.brokenValueRefs.length === 0 &&
+    evaluatedClaim.staleReasons.every((reason) => reason === WORDING_EDIT_STALE_REASON);
+  const plainStaleReasons = useMemo(() => {
+    const rawReasons =
+      evaluatedClaim.needsWordingConfirmation === true && onConfirmClaimWording !== undefined
+        ? evaluatedClaim.staleReasons.filter((reason) => reason !== WORDING_EDIT_STALE_REASON)
+        : evaluatedClaim.staleReasons;
+    return formatStaleReasonsPlain(rawReasons, checks);
+  }, [evaluatedClaim.needsWordingConfirmation, evaluatedClaim.staleReasons, checks, onConfirmClaimWording]);
+
+  const activeLinkedChecksForWordingConfirm = useMemo(() => {
+    if (evaluatedClaim.needsWordingConfirmation !== true) return [];
+    const supersededIds = getClaimSupersededCheckIds(evaluatedClaim, checks, checkFreshness);
+    const seenIds = new Set<string>();
+    const items: Array<{ id: string; title: string; verdictLabel: string }> = [];
+    for (const link of evaluatedClaim.claim.evidence) {
+      if (supersededIds.has(link.checkId) || seenIds.has(link.checkId)) continue;
+      const check = checks[link.checkId];
+      if (check === undefined) continue;
+      seenIds.add(link.checkId);
+      const effectiveVerdict = resolveEffectiveCheckVerdictForClaim(
+        evaluatedClaim.claim,
+        check,
+        allClaims,
+        link,
+      );
+      const isStale = effectiveVerdict === "stale" || checkFreshness[check.id]?.isStale === true;
+      const verdictLabel = isStale ? "stale" : effectiveVerdict;
+      const cleanTitle = resolveCleanProseText(check.title || check.id, checks, checkFreshness);
+      items.push({ id: check.id, title: cleanTitle, verdictLabel });
+    }
+    return items;
+  }, [evaluatedClaim, allClaims, checks, checkFreshness]);
 
   async function saveEdit(event: FormEvent) {
     event.preventDefault();
@@ -1520,10 +1813,14 @@ function FindingCard({
         <ClaimRowActions
           outcomeTone={outcomeTone}
           isHypothesis={false}
+          isWordingConfirmationOnly={isWordingConfirmationOnly}
           hasDataCheck={hasDataCheck}
+          hasFreshMeasuredPrimaryCheck={hasFreshMeasuredPrimaryCheck}
+          hasStaleDataCheck={hasStaleDataCheck}
           isPinned={isPinned}
           isBusy={isBusy}
           isPinBusy={isPinBusy}
+          readOnly={readOnly}
           onChallenge={() => onChallengeClaim(claimId)}
           onTest={() => onTestClaim(claimId)}
           {...(onRerunStaleChecks !== undefined && hasRerunDataCheck
@@ -1587,7 +1884,8 @@ function FindingCard({
         <div className="v2-needs-data-callout" role="note" onClick={(event) => event.stopPropagation()}>
           <HelpCircle size={13} strokeWidth={2.1} aria-hidden="true" />
           <span className="v2-needs-data-text">
-            <strong>Needs data:</strong> {resolveTextWithLiveValues(effectiveNeedsData, checks, { checkFreshness })}
+            <strong>Needs data:</strong>{" "}
+            {renderCleanProseBadges(resolveCleanProseText(effectiveNeedsData, checks, checkFreshness))}
           </span>
           {onOpenSourcesForData !== undefined && (
             <button
@@ -1604,8 +1902,65 @@ function FindingCard({
         </div>
       )}
 
+      {evaluatedClaim.needsWordingConfirmation === true && onConfirmClaimWording !== undefined && (
+        <div
+          className="v2-wording-confirm-banner"
+          role="note"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="v2-wording-confirm-text">
+            <span>
+              Wording changed after checks ran. Confirm that the current wording matches the linked checks.
+            </span>
+            {activeLinkedChecksForWordingConfirm.length > 0 && (
+              <div
+                className="v2-wording-confirm-checks"
+                aria-label="Linked checks to confirm"
+                style={{ marginTop: "4px", fontSize: "11.5px", opacity: 0.92 }}
+              >
+                <strong>Linked checks:</strong>{" "}
+                {activeLinkedChecksForWordingConfirm
+                  .map((item) => `${item.title} (${item.verdictLabel})`)
+                  .join(" · ")}
+              </div>
+            )}
+            {(isEditing || isSaving) && (
+              <div
+                className="v2-wording-confirm-hint"
+                style={{ marginTop: "4px", fontSize: "11.5px", fontWeight: 600 }}
+              >
+                Save your wording edit first.
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="v2-btn v2-btn--primary v2-btn--xs"
+            disabled={readOnly || isBusy || isEditing || isSaving}
+            title={isEditing || isSaving ? "Save your wording edit first" : undefined}
+            onClick={() => void onConfirmClaimWording(claimId)}
+          >
+            {isBusy && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+            Confirm matches checks
+          </button>
+        </div>
+      )}
+
+      {evaluatedClaim.rejectedOnEarlierWording === true && (
+        <p className="v2-wording-note v2-wording-note--rejected" role="note">
+          {formatClaimWhySentence(evaluatedClaim, checks, checkFreshness, allClaims)}
+        </p>
+      )}
+
+      {evaluatedClaim.rejectedOnEarlierWording !== true &&
+        claimHasReplicationGapExplanation(evaluatedClaim, checks, checkFreshness) && (
+          <p className="v2-wording-note" role="note">
+            {formatClaimWhySentence(evaluatedClaim, checks, checkFreshness, allClaims)}
+          </p>
+        )}
+
       {primaryFigure !== undefined && primaryFigure.figureUrl !== undefined && (() => {
-        const figTitle = resolveTextWithLiveValues(primaryFigure.checkTitle, checks, { checkFreshness });
+        const figTitle = resolveCleanProseText(primaryFigure.checkTitle, checks, checkFreshness);
         return (
           <figure className="v2-claim-figure" onClick={(event) => event.stopPropagation()}>
             <button
@@ -1681,13 +2036,14 @@ function FindingCard({
           checks={checks}
           checkFreshness={checkFreshness}
           isBusy={resolvingChangeIds.has(change.id)}
+          readOnly={readOnly}
           onAccept={onAcceptChange}
           onReject={onRejectChange}
         />
       ))}
     </article>
   );
-}
+});
 
 function buildInitialDirectionSelections(
   questions: readonly DirectionQuestion[],
@@ -1709,6 +2065,7 @@ interface DirectionGrillCardProps {
   checks: Record<string, Check>;
   checkFreshness: Readonly<Record<string, CheckFreshness>>;
   allowWebSearch: boolean;
+  readOnly?: boolean;
   onResolveDirectionGrill: (req: Omit<V2ResolveDirectionRequest, "choice">) => Promise<void>;
 }
 
@@ -1719,6 +2076,7 @@ function DirectionGrillCard({
   checks,
   checkFreshness,
   allowWebSearch,
+  readOnly = false,
   onResolveDirectionGrill,
 }: DirectionGrillCardProps) {
   const [selectedByQuestion, setSelectedByQuestion] = useState<Record<string, string>>(() =>
@@ -1737,8 +2095,7 @@ function DirectionGrillCard({
     setLocalError(undefined);
   }, [projectId, directionBrief.createdAt]);
 
-  const resolveInline = (raw: string): string =>
-    resolveTextWithLiveValues(raw, checks, { checkFreshness });
+  const resolveInline = (raw: string): string => resolveCleanProseText(raw, checks, checkFreshness);
 
   async function handlePickQuestionCard(questionId: string, optionId: string) {
     if (isApplying) return;
@@ -1810,7 +2167,7 @@ function DirectionGrillCard({
     });
   }
 
-  const isBusy = isApplying;
+  const isBusy = isApplying || readOnly;
   const isQuestionSelectionOnly =
     directionBrief.questions.length === 1 &&
     directionBrief.questions[0]!.effect === "sets-question";
@@ -2031,6 +2388,8 @@ function isSafeHttpUrl(url: string | undefined): url is string {
 interface RecommendationListProps {
   recommendations: readonly RecommendedSourceRecord[];
   busyRecIds: ReadonlySet<string>;
+  allowWebSearch: boolean;
+  readOnly?: boolean;
   onAddRecommendation?: (recId: string) => Promise<void>;
   onDismissRecommendation?: (recId: string) => Promise<void>;
   onMarkRecBusy: (recId: string, busy: boolean) => void;
@@ -2039,12 +2398,14 @@ interface RecommendationListProps {
 function RecommendationList({
   recommendations,
   busyRecIds,
+  allowWebSearch,
+  readOnly = false,
   onAddRecommendation,
   onDismissRecommendation,
   onMarkRecBusy,
 }: RecommendationListProps) {
   function runAdd(recId: string) {
-    if (onAddRecommendation === undefined) return;
+    if (onAddRecommendation === undefined || !allowWebSearch || readOnly) return;
     onMarkRecBusy(recId, true);
     void onAddRecommendation(recId)
       .catch(() => {})
@@ -2056,6 +2417,7 @@ function RecommendationList({
       {recommendations.map((rec) => {
         const isRecBusy = busyRecIds.has(rec.id);
         const canDirectAdd = rec.directFetchable !== false && onAddRecommendation !== undefined;
+        const isAddDisabled = isRecBusy || !allowWebSearch || readOnly;
         const safeUrl = isSafeHttpUrl(rec.url) ? rec.url : undefined;
         const metaParts = [
           rec.kind === "table" ? "Dataset" : "Paper",
@@ -2086,7 +2448,14 @@ function RecommendationList({
                 <button
                   type="button"
                   className="v2-btn v2-btn--primary v2-btn--xs"
-                  disabled={isRecBusy}
+                  disabled={isAddDisabled}
+                  title={
+                    readOnly
+                      ? "Read-only folder mismatch"
+                      : !allowWebSearch
+                        ? "Web search is off — turn on Web search to add online sources"
+                        : undefined
+                  }
                   onClick={() => runAdd(rec.id)}
                 >
                   {isRecBusy ? (
@@ -2125,7 +2494,7 @@ function RecommendationList({
                 <button
                   type="button"
                   className="v2-btn v2-btn--ghost v2-btn--xs"
-                  disabled={isRecBusy}
+                  disabled={isRecBusy || readOnly}
                   onClick={() => void onDismissRecommendation(rec.id)}
                 >
                   Dismiss
@@ -2150,11 +2519,11 @@ export function DraftDocument({
   allowWebSearch,
   answerSummary,
   questions,
-  staleQuestionAnswerIds = [],
+  staleQuestionAnswerIds = EMPTY_STRING_ARRAY,
   selectedQuestionId,
   questionSuggestion,
   previousQuestion,
-  recommendedSources = [],
+  recommendedSources = EMPTY_RECOMMENDED_SOURCES,
   selectedClaimId,
   activeDocTab,
   onChangeDocTab,
@@ -2175,6 +2544,9 @@ export function DraftDocument({
   onEditClaim,
   onPinClaim,
   onDismissClaim,
+  onRestoreClaim,
+  onConfirmClaimWording,
+  onRefreshAnswer,
   onAcceptChange,
   onRejectChange,
   onInspectClaim,
@@ -2187,6 +2559,7 @@ export function DraftDocument({
   onSearchForClaim,
   onOpenFigureLightbox,
   onStopRuns,
+  readOnly = false,
   onAddHypothesis,
 }: DraftDocumentProps) {
   const { project } = evaluated;
@@ -2208,6 +2581,7 @@ export function DraftDocument({
   const [isTogglingWeb, setIsTogglingWeb] = useState(false);
   const [isTestingAll, setIsTestingAll] = useState(false);
   const [isRerunningStaleAnswer, setIsRerunningStaleAnswer] = useState(false);
+  const [refreshingAnswerIds, setRefreshingAnswerIds] = useState<ReadonlySet<string>>(() => new Set());
   const [busyRecIds, setBusyRecIds] = useState<ReadonlySet<string>>(() => new Set());
   const [isAddingTopHypothesis, setIsAddingTopHypothesis] = useState(false);
   const [isResolvingQuestionSuggestion, setIsResolvingQuestionSuggestion] = useState(false);
@@ -2320,9 +2694,7 @@ export function DraftDocument({
       map.set(q.id, {
         id: q.id,
         label: `Q${idx + 1}`,
-        text: resolveTextWithLiveValues(q.text, project.checks, {
-          checkFreshness: evaluated.checkFreshness,
-        }),
+        text: resolveCleanProseText(q.text, project.checks, evaluated.checkFreshness),
       });
     });
     return map;
@@ -2370,19 +2742,25 @@ export function DraftDocument({
     [visibleEvaluatedClaims, project.checks, evaluated.checkFreshness],
   );
 
-  const getOtherQuestionLinks = (claim: Claim): OtherQuestionLink[] => {
-    if (!hasMultipleQuestions || effectiveSelectedQuestionId === "all") return [];
-    const linkedIds = getClaimQuestionIds(claim, primaryQuestionId);
-    const links: OtherQuestionLink[] = [];
-    for (const qid of linkedIds) {
-      if (qid === effectiveSelectedQuestionId) continue;
-      const info = questionInfoById.get(qid);
-      if (info !== undefined) {
-        links.push(info);
+  const otherQuestionLinksByClaimId = useMemo(() => {
+    const map = new Map<string, OtherQuestionLink[]>();
+    if (!hasMultipleQuestions || effectiveSelectedQuestionId === "all") return map;
+    for (const item of visibleEvaluatedClaims) {
+      const linkedIds = getClaimQuestionIds(item.claim, primaryQuestionId);
+      const links: OtherQuestionLink[] = [];
+      for (const qid of linkedIds) {
+        if (qid === effectiveSelectedQuestionId) continue;
+        const info = questionInfoById.get(qid);
+        if (info !== undefined) {
+          links.push(info);
+        }
+      }
+      if (links.length > 0) {
+        map.set(item.claim.id, links);
       }
     }
-    return links;
-  };
+    return map;
+  }, [hasMultipleQuestions, effectiveSelectedQuestionId, visibleEvaluatedClaims, primaryQuestionId, questionInfoById]);
 
   // Split pending changes into inline updates on active findings vs legacy add-claim proposals.
   const { pendingByClaimId, legacyAddClaimChanges } = useMemo(() => {
@@ -2405,9 +2783,7 @@ export function DraftDocument({
 
   const resolvedOverview = useMemo(() => {
     if (overviewSummary === undefined || overviewSummary.trim() === "") return undefined;
-    return resolveTextWithLiveValues(overviewSummary.trim(), project.checks, {
-      checkFreshness: evaluated.checkFreshness,
-    });
+    return resolveCleanProseText(overviewSummary.trim(), project.checks, evaluated.checkFreshness);
   }, [overviewSummary, project.checks, evaluated.checkFreshness]);
 
   const activeAnswerRaw = useMemo(() => {
@@ -2422,13 +2798,21 @@ export function DraftDocument({
 
   const resolvedAnswer = useMemo(() => {
     if (activeAnswerRaw === undefined) return undefined;
-    return resolveTextWithLiveValues(activeAnswerRaw, project.checks, {
-      checkFreshness: evaluated.checkFreshness,
-    });
+    return resolveCleanProseText(activeAnswerRaw, project.checks, evaluated.checkFreshness);
   }, [activeAnswerRaw, project.checks, evaluated.checkFreshness]);
 
-  const isActiveAnswerStale =
-    activeQuestion !== undefined && staleAnswerIdSet.has(activeQuestion.id);
+  const isQuestionAnswerStale = useCallback(
+    (question: ProjectQuestion | undefined): boolean => {
+      if (question === undefined) return false;
+      return staleAnswerIdSet.has(question.id) || isQuestionAnswerBasisStale(evaluated, question);
+    },
+    [staleAnswerIdSet, evaluated],
+  );
+
+  const isActiveAnswerStale = useMemo(
+    () => isQuestionAnswerStale(activeQuestion),
+    [isQuestionAnswerStale, activeQuestion],
+  );
 
   const allAnsweredQuestions = useMemo(() => {
     if (effectiveSelectedQuestionId !== "all") return [];
@@ -2439,9 +2823,7 @@ export function DraftDocument({
         results.push({
           question: q,
           index,
-          resolved: resolveTextWithLiveValues(raw.trim(), project.checks, {
-            checkFreshness: evaluated.checkFreshness,
-          }),
+          resolved: resolveCleanProseText(raw.trim(), project.checks, evaluated.checkFreshness),
         });
       }
     });
@@ -2449,27 +2831,20 @@ export function DraftDocument({
   }, [effectiveSelectedQuestionId, projectQuestions, answerSummary, project.checks, evaluated.checkFreshness]);
 
   const resolvedQuestion = useMemo(
-    () =>
-      resolveTextWithLiveValues(activeQuestionText, project.checks, {
-        checkFreshness: evaluated.checkFreshness,
-      }),
+    () => resolveCleanProseText(activeQuestionText, project.checks, evaluated.checkFreshness),
     [activeQuestionText, project.checks, evaluated.checkFreshness],
   );
 
   const resolvedQuestionSuggestionText = useMemo(() => {
     const raw = questionSuggestion?.text?.trim();
     if (raw === undefined || raw === "") return undefined;
-    return resolveTextWithLiveValues(raw, project.checks, {
-      checkFreshness: evaluated.checkFreshness,
-    }).trim();
+    return resolveCleanProseText(raw, project.checks, evaluated.checkFreshness).trim();
   }, [questionSuggestion?.text, project.checks, evaluated.checkFreshness]);
 
   const resolvedQuestionSuggestionRationale = useMemo(() => {
     const raw = questionSuggestion?.rationale?.trim();
     if (raw === undefined || raw === "") return undefined;
-    return resolveTextWithLiveValues(raw, project.checks, {
-      checkFreshness: evaluated.checkFreshness,
-    }).trim();
+    return resolveCleanProseText(raw, project.checks, evaluated.checkFreshness).trim();
   }, [questionSuggestion?.rationale, project.checks, evaluated.checkFreshness]);
 
   const activePreviousQuestionRaw =
@@ -2483,9 +2858,7 @@ export function DraftDocument({
   const resolvedPreviousQuestion = useMemo(() => {
     const raw = activePreviousQuestionRaw?.trim();
     if (raw === undefined || raw === "") return undefined;
-    return resolveTextWithLiveValues(raw, project.checks, {
-      checkFreshness: evaluated.checkFreshness,
-    }).trim();
+    return resolveCleanProseText(raw, project.checks, evaluated.checkFreshness).trim();
   }, [activePreviousQuestionRaw, project.checks, evaluated.checkFreshness]);
 
   const suggestionKind = questionSuggestion?.kind ?? "refine";
@@ -2494,11 +2867,7 @@ export function DraftDocument({
   const clickableSuggestedQuestions = useMemo(
     () =>
       (suggestedQuestions ?? [])
-        .map((q) =>
-          resolveTextWithLiveValues(q.trim(), project.checks, {
-            checkFreshness: evaluated.checkFreshness,
-          }).trim(),
-        )
+        .map((q) => resolveCleanProseText(q.trim(), project.checks, evaluated.checkFreshness).trim())
         .filter((q) => q !== "")
         .slice(0, 3),
     [suggestedQuestions, project.checks, evaluated.checkFreshness],
@@ -2609,7 +2978,7 @@ export function DraftDocument({
 
   async function handleChooseSuggestedQuestion(question: string) {
     const trimmed = question.trim();
-    if (trimmed === "" || selectingQuestion !== undefined) return;
+    if (readOnly || trimmed === "" || selectingQuestion !== undefined) return;
     setSelectingQuestion(trimmed);
     setMetaError(undefined);
     try {
@@ -2622,33 +2991,39 @@ export function DraftDocument({
     }
   }
 
-  async function handleAccept(changeId: string) {
-    setResolvingChangeIds((prev) => new Set(prev).add(changeId));
-    try {
-      await onAcceptChange(changeId);
-    } finally {
-      setResolvingChangeIds((prev) => {
-        const next = new Set(prev);
-        next.delete(changeId);
-        return next;
-      });
-    }
-  }
+  const handleAccept = useCallback(
+    async (changeId: string) => {
+      setResolvingChangeIds((prev) => new Set(prev).add(changeId));
+      try {
+        await onAcceptChange(changeId);
+      } finally {
+        setResolvingChangeIds((prev) => {
+          const next = new Set(prev);
+          next.delete(changeId);
+          return next;
+        });
+      }
+    },
+    [onAcceptChange],
+  );
 
-  async function handleReject(changeId: string) {
-    setResolvingChangeIds((prev) => new Set(prev).add(changeId));
-    try {
-      await onRejectChange(changeId);
-    } finally {
-      setResolvingChangeIds((prev) => {
-        const next = new Set(prev);
-        next.delete(changeId);
-        return next;
-      });
-    }
-  }
+  const handleReject = useCallback(
+    async (changeId: string) => {
+      setResolvingChangeIds((prev) => new Set(prev).add(changeId));
+      try {
+        await onRejectChange(changeId);
+      } finally {
+        setResolvingChangeIds((prev) => {
+          const next = new Set(prev);
+          next.delete(changeId);
+          return next;
+        });
+      }
+    },
+    [onRejectChange],
+  );
 
-  async function runBusyClaimAction(claimId: string, action: () => Promise<void>) {
+  const runBusyClaimAction = useCallback(async (claimId: string, action: () => Promise<void>) => {
     setBusyClaimIds((prev) => new Set(prev).add(claimId));
     try {
       await action();
@@ -2659,20 +3034,62 @@ export function DraftDocument({
         return next;
       });
     }
-  }
+  }, []);
 
-  async function handlePin(claimId: string, pinned: boolean) {
-    setPinBusyClaimIds((prev) => new Set(prev).add(claimId));
-    try {
-      await onPinClaim(claimId, pinned);
-    } finally {
-      setPinBusyClaimIds((prev) => {
-        const next = new Set(prev);
-        next.delete(claimId);
-        return next;
-      });
-    }
-  }
+  const handleChallengeClaim = useCallback(
+    (id: string) => runBusyClaimAction(id, () => onChallengeClaim(id)),
+    [runBusyClaimAction, onChallengeClaim],
+  );
+
+  const handleTestClaim = useCallback(
+    (id: string) => runBusyClaimAction(id, () => onTestClaim(id)),
+    [runBusyClaimAction, onTestClaim],
+  );
+
+  const handleRerunStaleChecksForClaim = useMemo(
+    () =>
+      onRerunStaleChecks !== undefined
+        ? (id: string) => runBusyClaimAction(id, () => onRerunStaleChecks(id))
+        : undefined,
+    [onRerunStaleChecks, runBusyClaimAction],
+  );
+
+  const handleConfirmClaimWordingForClaim = useMemo(
+    () =>
+      onConfirmClaimWording !== undefined
+        ? (id: string) => runBusyClaimAction(id, () => onConfirmClaimWording(id))
+        : undefined,
+    [onConfirmClaimWording, runBusyClaimAction],
+  );
+
+  const handlePlanTestsForClaim = useMemo(
+    () =>
+      onPlanTests !== undefined
+        ? (id: string) => runBusyClaimAction(id, () => onPlanTests(id))
+        : undefined,
+    [onPlanTests, runBusyClaimAction],
+  );
+
+  const handleFindDataOnlineForClaim = useCallback(
+    (id: string) => runBusyClaimAction(id, () => onSearchForClaim(id, "data")),
+    [runBusyClaimAction, onSearchForClaim],
+  );
+
+  const handlePin = useCallback(
+    async (claimId: string, pinned: boolean) => {
+      setPinBusyClaimIds((prev) => new Set(prev).add(claimId));
+      try {
+        await onPinClaim(claimId, pinned);
+      } finally {
+        setPinBusyClaimIds((prev) => {
+          const next = new Set(prev);
+          next.delete(claimId);
+          return next;
+        });
+      }
+    },
+    [onPinClaim],
+  );
 
   const isSearchRunActive = useMemo(
     () => activeRuns.some((run) => run.kind === "search"),
@@ -2733,6 +3150,37 @@ export function DraftDocument({
     }
   }
 
+  async function handleRefreshAnswerClick(questionId: string) {
+    if (onRefreshAnswer === undefined || readOnly || refreshingAnswerIds.has(questionId)) return;
+    setRefreshingAnswerIds((prev) => new Set(prev).add(questionId));
+    try {
+      await onRefreshAnswer(questionId);
+    } catch {
+      // Error surfaced via workspace action banner.
+    } finally {
+      setRefreshingAnswerIds((prev) => {
+        const next = new Set(prev);
+        next.delete(questionId);
+        return next;
+      });
+    }
+  }
+
+  function formatAnswerStaleReasonHint(reason: ProjectQuestion["answerStaleReason"]): string | undefined {
+    switch (reason) {
+      case "dismissed":
+        return "A linked finding was dismissed";
+      case "source-removed":
+        return "A source file was removed";
+      case "synthesis-failed":
+        return "Last refresh failed — showing previous answer";
+      case "edited":
+        return "Findings changed since this answer was written";
+      default:
+        return undefined;
+    }
+  }
+
   function renderRetiredCard(retired: EvaluatedClaim) {
     const retiredTone = resolvePlainOutcomeTone(
       retired,
@@ -2744,6 +3192,9 @@ export function DraftDocument({
       project.checks,
       evaluated.checkFreshness,
     );
+    const retiredKind = classifyRetiredKind(retired.claim, retired.predicates);
+    const canRestore = retiredKind === "dismissed" && onRestoreClaim !== undefined;
+    const isRestoring = busyClaimIds.has(retired.claim.id);
     return (
       <article
         key={retired.claim.id}
@@ -2765,11 +3216,26 @@ export function DraftDocument({
           <div className="v2-ruled-out-head">
             <StatusDot tone={retiredTone} label={retiredLabel} />
             <p className="v2-ruled-out-prose">
-              {formatClaimProsePlain(retired, project.checks, evaluated.checkFreshness)}
+              {renderCleanProseBadges(formatClaimProsePlain(retired, project.checks, evaluated.checkFreshness))}
             </p>
+            {canRestore && (
+              <div className="v2-ruled-out-actions" onClick={(event) => event.stopPropagation()}>
+                <button
+                  type="button"
+                  className="v2-row-action-btn"
+                  disabled={readOnly || isRestoring}
+                  onClick={() =>
+                    void runBusyClaimAction(retired.claim.id, () => onRestoreClaim!(retired.claim.id))
+                  }
+                >
+                  {isRestoring && <Loader2 size={11} className="v2-spin" aria-hidden="true" />}
+                  Restore
+                </button>
+              </div>
+            )}
           </div>
           <p className="v2-ruled-out-reason">
-            {formatClaimWhySentence(retired, project.checks, evaluated.checkFreshness)}
+            {formatClaimWhySentence(retired, project.checks, evaluated.checkFreshness, project.claims)}
           </p>
         </div>
       </article>
@@ -2816,7 +3282,7 @@ export function DraftDocument({
                     key={question}
                     type="button"
                     className="v2-suggested-card"
-                    disabled={selectingQuestion !== undefined}
+                    disabled={readOnly || selectingQuestion !== undefined}
                     onClick={() => void handleChooseSuggestedQuestion(question)}
                   >
                     <Sparkles size={14} strokeWidth={2} className="v2-accent-icon" aria-hidden="true" />
@@ -2837,6 +3303,7 @@ export function DraftDocument({
                 type="text"
                 className="v2-input"
                 value={customQuestionDraft}
+                disabled={readOnly || selectingQuestion !== undefined}
                 onChange={(event) => setCustomQuestionDraft(event.target.value)}
                 placeholder="Or type your own question…"
                 aria-label="Or type your own question"
@@ -2844,7 +3311,7 @@ export function DraftDocument({
               <button
                 type="submit"
                 className="v2-btn v2-btn--primary v2-btn--sm"
-                disabled={selectingQuestion !== undefined || customQuestionDraft.trim() === ""}
+                disabled={readOnly || selectingQuestion !== undefined || customQuestionDraft.trim() === ""}
               >
                 Investigate
               </button>
@@ -2858,9 +3325,7 @@ export function DraftDocument({
                   {projectQuestions.map((q, idx) => {
                     const label = `Q${idx + 1}`;
                     const isTabActive = effectiveSelectedQuestionId === q.id;
-                    const resolvedTabTitle = resolveTextWithLiveValues(q.text, project.checks, {
-                      checkFreshness: evaluated.checkFreshness,
-                    });
+                    const resolvedTabTitle = resolveCleanProseText(q.text, project.checks, evaluated.checkFreshness);
                     return (
                       <Fragment key={q.id}>
                         {idx > 0 && (
@@ -2928,7 +3393,7 @@ export function DraftDocument({
                     <button
                       type="button"
                       className="v2-question-revert-btn"
-                      disabled={isRunning || isResolvingQuestionSuggestion}
+                      disabled={readOnly || isRunning || isResolvingQuestionSuggestion}
                       title={`Revert to: ${resolvedPreviousQuestion}`}
                       onClick={() => void handleQuestionSuggestionAction("revert")}
                     >
@@ -2942,6 +3407,7 @@ export function DraftDocument({
                     <button
                       type="button"
                       className="v2-add-question-btn"
+                      disabled={readOnly}
                       aria-expanded={isAddingQuestion}
                       onClick={() => {
                         setIsAddingQuestion((open) => !open);
@@ -3025,9 +3491,7 @@ export function DraftDocument({
               {effectiveSelectedQuestionId === "all" && hasMultipleQuestions ? (
               <ul className="v2-all-questions-list" aria-label="All research questions">
                 {projectQuestions.map((q, idx) => {
-                  const resolvedQText = resolveTextWithLiveValues(q.text, project.checks, {
-                    checkFreshness: evaluated.checkFreshness,
-                  });
+                  const resolvedQText = resolveCleanProseText(q.text, project.checks, evaluated.checkFreshness);
                   return (
                     <li key={q.id} className="v2-all-question-item">
                       <button
@@ -3036,13 +3500,13 @@ export function DraftDocument({
                         onClick={() => onSelectQuestionTab?.(q.id)}
                       >
                         <span className="v2-all-question-tag">Q{idx + 1}</span>
-                        <span className="v2-all-question-text">{resolvedQText}</span>
+                        <span className="v2-all-question-text">{renderCleanProseBadges(resolvedQText)}</span>
                       </button>
                     </li>
                   );
                 })}
               </ul>
-            ) : editingQuestion && !isRunning ? (
+            ) : editingQuestion && !isRunning && !readOnly ? (
               <form
                 className="v2-inline-edit-form"
                 onSubmit={(event) => {
@@ -3078,10 +3542,12 @@ export function DraftDocument({
                   Cancel
                 </button>
               </form>
-            ) : isRunning ? (
+            ) : isRunning || readOnly ? (
               <div className="v2-doc-question-readonly">
                 <h1 className="v2-doc-question">
-                  {activeQuestionText.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
+                  {activeQuestionText.trim() !== ""
+                    ? renderCleanProseBadges(resolvedQuestion)
+                    : "Add a question to focus this project…"}
                 </h1>
               </div>
             ) : (
@@ -3101,7 +3567,9 @@ export function DraftDocument({
                       : "v2-doc-question"
                   }
                 >
-                  {activeQuestionText.trim() !== "" ? resolvedQuestion : "Add a question to focus this project…"}
+                  {activeQuestionText.trim() !== ""
+                    ? renderCleanProseBadges(resolvedQuestion)
+                    : "Add a question to focus this project…"}
                 </h1>
                 <Pencil size={14} strokeWidth={1.9} className="v2-edit-hint-icon" aria-hidden="true" />
               </button>
@@ -3122,7 +3590,7 @@ export function DraftDocument({
                     <button
                       type="button"
                       className="v2-question-suggestion-action v2-question-suggestion-action--apply"
-                      disabled={isRunning || isResolvingQuestionSuggestion}
+                      disabled={readOnly || isRunning || isResolvingQuestionSuggestion}
                       onClick={() => void handleQuestionSuggestionAction("add-and-run")}
                     >
                       Add &amp; run
@@ -3131,7 +3599,7 @@ export function DraftDocument({
                     <button
                       type="button"
                       className="v2-question-suggestion-action v2-question-suggestion-action--apply"
-                      disabled={isRunning || isResolvingQuestionSuggestion}
+                      disabled={readOnly || isRunning || isResolvingQuestionSuggestion}
                       onClick={() => void handleQuestionSuggestionAction("apply")}
                     >
                       Replace
@@ -3140,7 +3608,7 @@ export function DraftDocument({
                   <button
                     type="button"
                     className="v2-question-suggestion-action"
-                    disabled={isResolvingQuestionSuggestion}
+                    disabled={readOnly || isResolvingQuestionSuggestion}
                     onClick={() => void handleQuestionSuggestionAction("dismiss")}
                   >
                     Dismiss
@@ -3161,6 +3629,9 @@ export function DraftDocument({
           <div className="v2-all-answers-list">
             {allAnsweredQuestions.map(({ question, index, resolved }) => {
               const sanitized = sanitizeAnswerProse(resolved);
+              const isStale = isQuestionAnswerStale(question);
+              const staleHint = formatAnswerStaleReasonHint(question.answerStaleReason);
+              const isRefreshing = refreshingAnswerIds.has(question.id);
               return (
                 <div key={question.id} className="v2-all-answer-item">
                   <div className="v2-answer-kicker-row">
@@ -3171,8 +3642,30 @@ export function DraftDocument({
                     >
                       Q{index + 1}
                     </button>
-                    {staleAnswerIdSet.has(question.id) && (
-                      <span className="v2-answer-stale-note">Answer may be out of date</span>
+                    {isStale && (
+                      <>
+                        <span className="v2-answer-stale-badge" title={staleHint}>
+                          Out of date
+                        </span>
+                        {staleHint !== undefined && (
+                          <span className="v2-answer-stale-note">{staleHint}</span>
+                        )}
+                        {onRefreshAnswer !== undefined && (
+                          <button
+                            type="button"
+                            className="v2-row-action-btn v2-row-action-btn--primary-inline v2-refresh-answer-btn"
+                            disabled={readOnly || isRunning || isRefreshing}
+                            onClick={() => void handleRefreshAnswerClick(question.id)}
+                          >
+                            {isRefreshing ? (
+                              <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                            ) : (
+                              <RefreshCw size={11} strokeWidth={2} aria-hidden="true" />
+                            )}
+                            Refresh Answer
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                   <p className="v2-answer-text">{sanitized.text}</p>
@@ -3187,7 +3680,7 @@ export function DraftDocument({
                         <button
                           type="button"
                           className="v2-row-action-btn"
-                          disabled={isRerunningStaleAnswer}
+                          disabled={readOnly || isRerunningStaleAnswer}
                           onClick={() => {
                             setIsRerunningStaleAnswer(true);
                             void onRerunStaleChecks()
@@ -3211,12 +3704,37 @@ export function DraftDocument({
       ) : resolvedAnswer !== undefined ? (
         (() => {
           const sanitized = sanitizeAnswerProse(resolvedAnswer);
+          const targetQuestionId = activeQuestion?.id ?? primaryQuestionId;
+          const staleHint = formatAnswerStaleReasonHint(activeQuestion?.answerStaleReason);
+          const isRefreshing = refreshingAnswerIds.has(targetQuestionId);
           return (
             <section className="v2-answer-card" aria-label="Answer">
               <div className="v2-answer-kicker-row">
                 <span className="v2-doc-kicker">Answer</span>
                 {isActiveAnswerStale && (
-                  <span className="v2-answer-stale-note">Answer may be out of date</span>
+                  <>
+                    <span className="v2-answer-stale-badge" title={staleHint}>
+                      Out of date
+                    </span>
+                    {staleHint !== undefined && (
+                      <span className="v2-answer-stale-note">{staleHint}</span>
+                    )}
+                    {onRefreshAnswer !== undefined && (
+                      <button
+                        type="button"
+                        className="v2-row-action-btn v2-row-action-btn--primary-inline v2-refresh-answer-btn"
+                        disabled={readOnly || isRunning || isRefreshing}
+                        onClick={() => void handleRefreshAnswerClick(targetQuestionId)}
+                      >
+                        {isRefreshing ? (
+                          <Loader2 size={11} className="v2-spin" aria-hidden="true" />
+                        ) : (
+                          <RefreshCw size={11} strokeWidth={2} aria-hidden="true" />
+                        )}
+                        Refresh Answer
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
               <p className="v2-answer-text">{sanitized.text}</p>
@@ -3231,7 +3749,7 @@ export function DraftDocument({
                     <button
                       type="button"
                       className="v2-row-action-btn"
-                      disabled={isRerunningStaleAnswer}
+                      disabled={readOnly || isRerunningStaleAnswer}
                       onClick={() => {
                         setIsRerunningStaleAnswer(true);
                         void onRerunStaleChecks()
@@ -3284,6 +3802,7 @@ export function DraftDocument({
           checks={project.checks}
           checkFreshness={evaluated.checkFreshness}
           allowWebSearch={allowWebSearch}
+          readOnly={readOnly}
           onResolveDirectionGrill={onResolveDirectionGrill}
         />
       )}
@@ -3301,7 +3820,12 @@ export function DraftDocument({
                   </p>
                 </div>
                 <div className="v2-progress-row-actions">
-                  <button type="button" className="v2-btn v2-btn--secondary v2-btn--xs" onClick={onAddSources}>
+                  <button
+                    type="button"
+                    className="v2-btn v2-btn--secondary v2-btn--xs"
+                    disabled={readOnly}
+                    onClick={onAddSources}
+                  >
                     <Plus size={12} strokeWidth={2.2} aria-hidden="true" />
                     Add from my files
                   </button>
@@ -3326,6 +3850,8 @@ export function DraftDocument({
                   <RecommendationList
                     recommendations={recommendedSources}
                     busyRecIds={busyRecIds}
+                    allowWebSearch={allowWebSearch}
+                    readOnly={readOnly}
                     onAddRecommendation={onAddRecommendation}
                     onDismissRecommendation={onDismissRecommendation}
                     onMarkRecBusy={markRecBusy}
@@ -3385,7 +3911,7 @@ export function DraftDocument({
                   <button
                     type="button"
                     className="v2-btn v2-btn--primary"
-                    disabled={isStartingDirection}
+                    disabled={readOnly || isStartingDirection}
                     onClick={() => void handleContinueAnalysis()}
                   >
                     {isStartingDirection ? (
@@ -3397,7 +3923,12 @@ export function DraftDocument({
                   </button>
                 ) : (
                   <>
-                    <button type="button" className="v2-btn v2-btn--primary" onClick={onAddSources}>
+                    <button
+                      type="button"
+                      className="v2-btn v2-btn--primary"
+                      disabled={readOnly}
+                      onClick={onAddSources}
+                    >
                       <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
                       Add from my files
                     </button>
@@ -3405,7 +3936,7 @@ export function DraftDocument({
                       <button
                         type="button"
                         className="v2-btn v2-btn--secondary"
-                        disabled={isTogglingWeb}
+                        disabled={readOnly || isTogglingWeb}
                         onClick={() => void handleEnableWebSearch()}
                       >
                         {isTogglingWeb ? (
@@ -3428,6 +3959,8 @@ export function DraftDocument({
                   <RecommendationList
                     recommendations={recommendedSources}
                     busyRecIds={busyRecIds}
+                    allowWebSearch={allowWebSearch}
+                    readOnly={readOnly}
                     onAddRecommendation={onAddRecommendation}
                     onDismissRecommendation={onDismissRecommendation}
                     onMarkRecBusy={markRecBusy}
@@ -3459,27 +3992,29 @@ export function DraftDocument({
                   <FindingCard
                     key={claim.claim.id}
                     evaluatedClaim={claim}
+                    allClaims={project.claims}
                     checks={project.checks}
                     checkFreshness={evaluated.checkFreshness}
                     figureByCheckId={figureByCheckId}
-                    pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
-                    otherQuestionLinks={getOtherQuestionLinks(claim.claim)}
+                    pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? EMPTY_TRACKED_CHANGES}
+                    otherQuestionLinks={otherQuestionLinksByClaimId.get(claim.claim.id) ?? EMPTY_OTHER_QUESTION_LINKS}
                     onSelectQuestionTab={onSelectQuestionTab}
                     selectedClaimId={selectedClaimId}
                     busyClaimIds={busyClaimIds}
                     pinBusyClaimIds={pinBusyClaimIds}
                     resolvingChangeIds={resolvingChangeIds}
+                    readOnly={readOnly}
                     onInspectClaim={onInspectClaim}
                     onInspectLiveValue={onInspectLiveValue}
                     onOpenFigureLightbox={onOpenFigureLightbox}
                     onOpenSourcesForData={onOpenSourcesForData}
-                    onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
-                    onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
-                    {...(onRerunStaleChecks !== undefined
-                      ? {
-                          onRerunStaleChecks: (id: string) =>
-                            runBusyClaimAction(id, () => onRerunStaleChecks(id)),
-                        }
+                    onChallengeClaim={handleChallengeClaim}
+                    onTestClaim={handleTestClaim}
+                    {...(handleRerunStaleChecksForClaim !== undefined
+                      ? { onRerunStaleChecks: handleRerunStaleChecksForClaim }
+                      : {})}
+                    {...(handleConfirmClaimWordingForClaim !== undefined
+                      ? { onConfirmClaimWording: handleConfirmClaimWordingForClaim }
                       : {})}
                     onPinClaim={handlePin}
                     onEditClaim={onEditClaim}
@@ -3512,27 +4047,29 @@ export function DraftDocument({
                     <FindingCard
                       key={claim.claim.id}
                       evaluatedClaim={claim}
+                      allClaims={project.claims}
                       checks={project.checks}
                       checkFreshness={evaluated.checkFreshness}
                       figureByCheckId={figureByCheckId}
-                      pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? []}
-                      otherQuestionLinks={getOtherQuestionLinks(claim.claim)}
+                      pendingUpdates={pendingByClaimId.get(claim.claim.id) ?? EMPTY_TRACKED_CHANGES}
+                      otherQuestionLinks={otherQuestionLinksByClaimId.get(claim.claim.id) ?? EMPTY_OTHER_QUESTION_LINKS}
                       onSelectQuestionTab={onSelectQuestionTab}
                       selectedClaimId={selectedClaimId}
                       busyClaimIds={busyClaimIds}
                       pinBusyClaimIds={pinBusyClaimIds}
                       resolvingChangeIds={resolvingChangeIds}
+                      readOnly={readOnly}
                       onInspectClaim={onInspectClaim}
                       onInspectLiveValue={onInspectLiveValue}
                       onOpenFigureLightbox={onOpenFigureLightbox}
                       onOpenSourcesForData={onOpenSourcesForData}
-                      onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
-                      onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
-                      {...(onRerunStaleChecks !== undefined
-                        ? {
-                            onRerunStaleChecks: (id: string) =>
-                              runBusyClaimAction(id, () => onRerunStaleChecks(id)),
-                          }
+                      onChallengeClaim={handleChallengeClaim}
+                      onTestClaim={handleTestClaim}
+                      {...(handleRerunStaleChecksForClaim !== undefined
+                        ? { onRerunStaleChecks: handleRerunStaleChecksForClaim }
+                        : {})}
+                      {...(handleConfirmClaimWordingForClaim !== undefined
+                        ? { onConfirmClaimWording: handleConfirmClaimWordingForClaim }
                         : {})}
                       onPinClaim={handlePin}
                       onEditClaim={onEditClaim}
@@ -3566,13 +4103,13 @@ export function DraftDocument({
                   {legacyAddClaimChanges.map((change) => {
                     const isBusy = resolvingChangeIds.has(change.id);
                     const resolvedProposal = stripClaimProsePrefix(
-                      resolveTextWithLiveValues(change.proposedText ?? "", project.checks, {
-                        checkFreshness: evaluated.checkFreshness,
-                      }),
+                      resolveCleanProseText(change.proposedText ?? "", project.checks, evaluated.checkFreshness),
                     );
-                    const resolvedReason = resolveTextWithLiveValues(change.reason, project.checks, {
-                      checkFreshness: evaluated.checkFreshness,
-                    });
+                    const resolvedReason = resolveCleanProseText(
+                      change.reason,
+                      project.checks,
+                      evaluated.checkFreshness,
+                    );
                     const proposedFig = (change.proposedEvidence ?? [])
                       .map((link) => figureByCheckId.get(link.checkId))
                       .find((fig) => fig?.figureUrl !== undefined);
@@ -3599,7 +4136,7 @@ export function DraftDocument({
                           <button
                             type="button"
                             className="v2-btn v2-btn--accept v2-btn--xs"
-                            disabled={isBusy}
+                            disabled={readOnly || isBusy}
                             onClick={() => void handleAccept(change.id)}
                           >
                             <CheckIcon size={12} strokeWidth={2.3} aria-hidden="true" />
@@ -3608,7 +4145,7 @@ export function DraftDocument({
                           <button
                             type="button"
                             className="v2-btn v2-btn--ghost v2-btn--xs"
-                            disabled={isBusy}
+                            disabled={readOnly || isBusy}
                             onClick={() => void handleReject(change.id)}
                           >
                             <X size={12} strokeWidth={2.2} aria-hidden="true" />
@@ -3644,7 +4181,7 @@ export function DraftDocument({
                   <button
                     type="button"
                     className="v2-btn v2-btn--secondary v2-btn--xs"
-                    disabled={isTestingAll}
+                    disabled={readOnly || isTestingAll}
                     onClick={() => {
                       setIsTestingAll(true);
                       void onTestAllNextTests()
@@ -3663,6 +4200,7 @@ export function DraftDocument({
                 <button
                   type="button"
                   className="v2-row-action-btn"
+                  disabled={readOnly}
                   onClick={() => setIsAddingTopHypothesis((open) => !open)}
                 >
                   + Add hypothesis
@@ -3697,10 +4235,11 @@ export function DraftDocument({
                       evaluatedClaim={hyp}
                       checks={project.checks}
                       checkFreshness={evaluated.checkFreshness}
-                      pendingUpdates={pendingByClaimId.get(hyp.claim.id) ?? []}
+                      pendingUpdates={pendingByClaimId.get(hyp.claim.id) ?? EMPTY_TRACKED_CHANGES}
                       linkedFindingCount={linkedFindingCount}
                       selectedClaimId={selectedClaimId}
                       allowWebSearch={allowWebSearch}
+                      readOnly={readOnly}
                       activeRunForRow={activeRunByClaimId.get(hyp.claim.id)}
                       isBusy={busyClaimIds.has(hyp.claim.id)}
                       isPinBusy={pinBusyClaimIds.has(hyp.claim.id)}
@@ -3708,15 +4247,11 @@ export function DraftDocument({
                       onInspectClaim={onInspectClaim}
                       onInspectLiveValue={onInspectLiveValue}
                       onOpenSourcesForData={onOpenSourcesForData}
-                      onFindDataOnline={() =>
-                        runBusyClaimAction(hyp.claim.id, () => onSearchForClaim(hyp.claim.id, "data"))
-                      }
-                      onChallengeClaim={(id) => runBusyClaimAction(id, () => onChallengeClaim(id))}
-                      onTestClaim={(id) => runBusyClaimAction(id, () => onTestClaim(id))}
-                      {...(onPlanTests !== undefined
-                        ? {
-                            onPlanTests: (id: string) => runBusyClaimAction(id, () => onPlanTests(id)),
-                          }
+                      onFindDataOnline={handleFindDataOnlineForClaim}
+                      onChallengeClaim={handleChallengeClaim}
+                      onTestClaim={handleTestClaim}
+                      {...(handlePlanTestsForClaim !== undefined
+                        ? { onPlanTests: handlePlanTestsForClaim }
                         : {})}
                       onPinClaim={handlePin}
                       onEditClaim={onEditClaim}
@@ -3746,14 +4281,19 @@ export function DraftDocument({
                   <span className="v2-count-pill">{recommendedSources.length}</span>
                 )}
               </div>
-              {allowWebSearch && onRecommendSources !== undefined && (
+              {onRecommendSources !== undefined && (
                 <button
                   type="button"
                   className="v2-icon-btn v2-icon-btn--sm"
-                  disabled={isRefreshingRecs || isSearchRunActive}
+                  disabled={readOnly || !allowWebSearch || isRefreshingRecs || isSearchRunActive}
                   aria-label="Refresh recommendations"
-                  title="Refresh recommendations (uses only your question and open gaps)"
+                  title={
+                    !allowWebSearch
+                      ? "Web search is off — turn on Web search to refresh recommendations"
+                      : "Refresh recommendations (uses only your question and open gaps)"
+                  }
                   onClick={() => {
+                    if (!allowWebSearch || readOnly) return;
                     setIsRefreshingRecs(true);
                     void onRecommendSources()
                       .catch(() => {})
@@ -3778,20 +4318,37 @@ export function DraftDocument({
             )}
 
             {recommendedSources.length > 0 ? (
-              <RecommendationList
-                recommendations={recommendedSources}
-                busyRecIds={busyRecIds}
-                onAddRecommendation={onAddRecommendation}
-                onDismissRecommendation={onDismissRecommendation}
-                onMarkRecBusy={markRecBusy}
-              />
+              <>
+                {!allowWebSearch && (
+                  <p className="v2-rail-empty-note v2-rec-web-off-note">
+                    Web search is off — turn on Web search to download recommended sources.{" "}
+                    <button
+                      type="button"
+                      className="v2-inline-link-btn"
+                      disabled={readOnly || isTogglingWeb}
+                      onClick={() => void handleEnableWebSearch()}
+                    >
+                      Turn on
+                    </button>
+                  </p>
+                )}
+                <RecommendationList
+                  recommendations={recommendedSources}
+                  busyRecIds={busyRecIds}
+                  allowWebSearch={allowWebSearch}
+                  readOnly={readOnly}
+                  onAddRecommendation={onAddRecommendation}
+                  onDismissRecommendation={onDismissRecommendation}
+                  onMarkRecBusy={markRecBusy}
+                />
+              </>
             ) : !allowWebSearch ? (
               <p className="v2-rail-empty-note">
                 Web search is off.{" "}
                 <button
                   type="button"
                   className="v2-inline-link-btn"
-                  disabled={isTogglingWeb}
+                  disabled={readOnly || isTogglingWeb}
                   onClick={() => void handleEnableWebSearch()}
                 >
                   Turn on

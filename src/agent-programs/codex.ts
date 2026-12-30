@@ -6,6 +6,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { killGroup, killSnapshot, listDescendantSnapshot, oneLine, parseJson, runShortCommand, selectAgentProgramEnv, type LineParser } from "./agent-process.ts";
@@ -56,6 +57,98 @@ interface CodexItem {
 
 function findSkillsFolder(boardFolder: string): string | undefined {
   return SKILLS_FOLDER_NAMES.find((folderName) => existsSync(path.join(boardFolder, folderName)));
+}
+
+function isSameOrInsidePath(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
+function expandPathVariants(rawPath: string): string[] {
+  const trimmed = rawPath.trim();
+  if (trimmed === "" || !path.isAbsolute(trimmed)) return [];
+  const resolved = path.resolve(trimmed);
+  const out = new Set<string>([resolved]);
+  let cursor = resolved;
+  const suffix: string[] = [];
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    suffix.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  if (existsSync(cursor)) {
+    try {
+      const realBase = realpathSync(cursor);
+      out.add(suffix.length > 0 ? path.join(realBase, ...suffix) : realBase);
+    } catch {
+      // Keep resolved path when realpath fails.
+    }
+  }
+  return Array.from(out);
+}
+
+function resolveDenyReadFolders(
+  rawFolders: readonly string[] | undefined,
+  protectedPaths: readonly string[],
+): string[] {
+  if (!rawFolders || rawFolders.length === 0) return [];
+  const expanded = new Set<string>();
+  for (const raw of rawFolders) {
+    for (const variant of expandPathVariants(raw)) {
+      expanded.add(variant);
+    }
+  }
+  const filtered: string[] = [];
+  for (const candidate of expanded) {
+    if (candidate === "/") continue;
+    if (protectedPaths.some((protectedPath) => isSameOrInsidePath(protectedPath, candidate))) {
+      continue;
+    }
+    filtered.push(candidate);
+  }
+  return filtered.sort();
+}
+
+function formatCodexConfinedFilesystemToml(
+  writableRoots: readonly string[],
+  readOnlyRoots: readonly string[],
+  denyReadFolders: readonly string[],
+): string {
+  // Codex's macOS Seatbelt sandbox aborts (SIGABRT) when ":root" is omitted, so keep ":root"="read"
+  // for OS/system libraries while explicitly setting user home, /tmp/$TMPDIR, and every denyReadFolder
+  // to "none", then granting "read" only to required runtime tools and "write" only to run roots.
+  const entries = new Map<string, "read" | "write" | "none">([[":root", "read"]]);
+  const writableSet = new Set(writableRoots.flatMap((root) => expandPathVariants(root)));
+  const readOnlyCandidates = readOnlyRoots
+    .flatMap((root) => expandPathVariants(root))
+    .filter(
+      (candidate) =>
+        !Array.from(writableSet).some((writable) => isSameOrInsidePath(candidate, writable)) &&
+        !denyReadFolders.some((denied) => isSameOrInsidePath(candidate, denied)),
+    );
+  const defaultDeniedRoots = [
+    ...expandPathVariants(homedir()),
+    ...expandPathVariants("/tmp"),
+    ...expandPathVariants(tmpdir()),
+  ].filter((candidate) => candidate !== "/");
+
+  for (const denied of [...defaultDeniedRoots, ...denyReadFolders]) {
+    if (!writableSet.has(denied)) {
+      entries.set(denied, "none");
+    }
+  }
+  for (const ro of readOnlyCandidates) {
+    if (!writableSet.has(ro)) {
+      entries.set(ro, "read");
+    }
+  }
+  for (const root of writableRoots) {
+    entries.set(root, "write");
+  }
+  return `{${Array.from(entries.entries())
+    .map(([key, value]) => `${JSON.stringify(key)}=${JSON.stringify(value)}`)
+    .join(",")}}`;
 }
 
 export class CodexConnection implements AgentProgram {
@@ -228,6 +321,9 @@ export class CodexConnection implements AgentProgram {
       const packageCacheFolder = realpathSync(request.packageCacheFolder);
       const extraWritableFolders = (isSpare ? [] : (request.extraWritableFolders ?? [])).map((folder) => (existsSync(folder) ? realpathSync(folder) : folder));
       const webAccess = request.webAccess !== false;
+      const denyReadFolders = isSpare
+        ? []
+        : resolveDenyReadFolders(request.denyReadFolders, [boardFolder, packageCacheFolder, ...extraWritableFolders]);
       const sessionKey = JSON.stringify({
         boardFolder,
         model: request.model,
@@ -235,7 +331,37 @@ export class CodexConnection implements AgentProgram {
         packageCacheFolder,
         extraWritableFolders,
         webAccess,
+        ...(denyReadFolders.length > 0 ? { denyReadFolders } : {}),
       });
+      const readOnlyRoots = [
+        request.pythonsFolder,
+        ...(request.uvPath.trim() !== "" ? [request.uvPath] : []),
+        ...(request.pdfToolsFolder !== undefined ? [request.pdfToolsFolder] : []),
+      ];
+      const sandboxArgs =
+        denyReadFolders.length > 0
+          ? [
+              // When denyReadFolders is requested (e.g. webAccess: true discovery outside project storage),
+              // enforce OS-level read denial ("none") via Codex's permissions profile on user home, /tmp/$TMPDIR,
+              // and every denied folder while keeping writes confined strictly to boardFolder, packageCacheFolder,
+              // and extraWritableFolders.
+              "--config", 'default_permissions="deep_dive_confined"',
+              "--config", `permissions.deep_dive_confined.filesystem=${formatCodexConfinedFilesystemToml([boardFolder, packageCacheFolder, ...extraWritableFolders], readOnlyRoots, denyReadFolders)}`,
+              "--config", `permissions.deep_dive_confined.network={enabled=${webAccess ? "true" : "false"}}`,
+              "--config", 'approval_policy="never"',
+              "--config", webAccess ? 'web_search="live"' : 'web_search="disabled"',
+            ]
+          : [
+              // Writes only to the working folder and the package cache folder (not /tmp or $TMPDIR), network on only
+              // when webAccess is enabled, no approval asked. A JSON list of texts is also a TOML list of texts.
+              "--sandbox", "workspace-write",
+              "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([packageCacheFolder, ...extraWritableFolders])}`,
+              "--config", 'approval_policy="never"',
+              "--config", webAccess ? "sandbox_workspace_write.network_access=true" : "sandbox_workspace_write.network_access=false",
+              "--config", "sandbox_workspace_write.exclude_slash_tmp=true",
+              "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+              "--config", webAccess ? 'web_search="live"' : 'web_search="disabled"',
+            ];
       const args = [
         "exec",
         "--json",
@@ -255,15 +381,7 @@ export class CodexConnection implements AgentProgram {
         "--cd", boardFolder,
         "--model", request.model,
         ...(request.effort === undefined ? [] : ["--config", `model_reasoning_effort="${request.effort}"`]),
-        // Writes only to the working folder and the package cache folder (not /tmp or $TMPDIR), network on only
-        // when webAccess is enabled, no approval asked. A JSON list of texts is also a TOML list of texts.
-        "--sandbox", "workspace-write",
-        "--config", `sandbox_workspace_write.writable_roots=${JSON.stringify([packageCacheFolder, ...extraWritableFolders])}`,
-        "--config", 'approval_policy="never"',
-        "--config", webAccess ? "sandbox_workspace_write.network_access=true" : "sandbox_workspace_write.network_access=false",
-        "--config", "sandbox_workspace_write.exclude_slash_tmp=true",
-        "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-        "--config", webAccess ? 'web_search="live"' : 'web_search="disabled"',
+        ...sandboxArgs,
         // Read the run instruction from stdin until EOF so an idle hot spare waits cleanly until claimed.
         "-",
       ];
@@ -275,6 +393,7 @@ export class CodexConnection implements AgentProgram {
       name: this.name,
       boardFolder: initial.boardFolder,
       sessionKey: initial.sessionKey,
+      ...(request.disableHotSpare ? { disableHotSpare: true } : {}),
       createSession: ({ isSpare }) => {
         const launch = prepareLaunch(isSpare);
         const session: HotSpareSession = new HotSpareSession({

@@ -446,7 +446,7 @@ test("applyDirectRunPolicy: enforces Full-Auto trust boundary, blocks broken {{.
     // reviewState undefined -> pinned / scientist-protected
   });
   const unpinnedClaim = makeClaim("clm-unpinned", {
-    text: "Unpinned claim.",
+    text: "Unpinned delta {{chk-1:delta:.2f}}.",
     evidence: [{ checkId: "chk-1", role: "primary" }],
     needsData: "Needs follow-up assay",
     reviewState: "unreviewed",
@@ -557,16 +557,16 @@ test("applyDirectRunPolicy: enforces Full-Auto trust boundary, blocks broken {{.
     },
     "agent",
   );
-  // Valid reword on unpinned claim that also explicitly clears needsData via proposedNeedsData: "" (Astra M17)!
+  // Valid non-substantive update on unpinned claim that explicitly clears needsData via proposedNeedsData: "" (Astra M17)!
   project = proposeChange(
     project,
     {
       id: "chg-reword-unpinned-ok",
       kind: "reword-claim",
       claimId: "clm-unpinned",
-      proposedText: "Updated delta {{chk-1:delta:.2f}}.",
+      proposedText: "Unpinned delta {{chk-1:delta:.2f}}.",
       proposedNeedsData: "",
-      reason: "Valid reword clearing needsData",
+      reason: "Valid non-substantive update clearing needsData",
     },
     "agent",
   );
@@ -697,7 +697,7 @@ test("applyDirectRunPolicy: enforces Full-Auto trust boundary, blocks broken {{.
 
   // Unpinned claim updated in place, still unreviewed, evidence role unchanged, needsData cleared, not retired!
   const updatedUnpinned = res.project.claims.find((c) => c.id === "clm-unpinned");
-  assert.equal(updatedUnpinned?.text, "Updated delta {{chk-1:delta:.2f}}.");
+  assert.equal(updatedUnpinned?.text, "Unpinned delta {{chk-1:delta:.2f}}.");
   assert.equal(updatedUnpinned?.reviewState, "unreviewed");
   assert.equal(updatedUnpinned?.needsData, undefined);
   assert.equal(updatedUnpinned?.retiredAt, undefined);
@@ -934,25 +934,40 @@ test("independence.ts: fetched sources require tabular provenance or distinct pu
     "overlapping",
   );
 
-  // 5. Both checks have verified tabular sampling provenance + disjoint cohorts -> disjoint.
+  // 5. Bare cohortIds without scientist-confirmed SourceSamplingRecords or unitIds stay "unknown".
   const localTable = makeDataCheck("chk-local-csv", {
+    declaredInputs: ["clinic-a.csv"],
     dataUnit: {
-      unitIds: [],
+      unitIds: ["A1", "A2"],
+      unitKind: "global",
+      unitColumn: "patient_id",
+      unitColumnByInput: { "clinic-a.csv": "patient_id" },
       inputHashes: ["3".repeat(64)],
       derivedFromHashes: [],
       cohortIds: ["clinic-a"],
       rowFingerprintCounts: { ["r".repeat(64)]: 5 },
+    },
+    lastRun: {
+      ...makeDataCheck("chk-local-csv").lastRun!,
+      inputHashes: { "clinic-a.csv": "3".repeat(64) },
     },
   });
   const fetchedTable = makeDataCheck("chk-fetched-tsv", {
     origin: "fetched",
     declaredInputs: ["fetched/clinic-b.tsv"],
     dataUnit: {
-      unitIds: [],
+      unitIds: ["B1", "B2"],
+      unitKind: "global",
+      unitColumn: "patient_id",
+      unitColumnByInput: { "fetched/clinic-b.tsv": "patient_id" },
       inputHashes: ["4".repeat(64)],
       derivedFromHashes: [],
       cohortIds: ["clinic-b"],
       rowFingerprintCounts: { ["q".repeat(64)]: 4 },
+    },
+    lastRun: {
+      ...makeDataCheck("chk-fetched-tsv").lastRun!,
+      inputHashes: { "fetched/clinic-b.tsv": "4".repeat(64) },
     },
   });
   assert.equal(
@@ -961,6 +976,40 @@ test("independence.ts: fetched sources require tabular provenance or distinct pu
       fetchedTable.dataUnit,
       extractCheckRelationMeta(localTable),
       extractCheckRelationMeta(fetchedTable),
+    ).relation,
+    "unknown",
+  );
+  // With scientist-confirmed SourceSamplingRecords matching exact hashes + comparable non-overlapping unitIds -> disjoint.
+  assert.equal(
+    classifyDataRelation(
+      localTable.dataUnit,
+      fetchedTable.dataUnit,
+      extractCheckRelationMeta(localTable),
+      extractCheckRelationMeta(fetchedTable),
+      {
+        sourceSamplingRecords: {
+          "clinic-a.csv": {
+            sourceFile: "clinic-a.csv",
+            sourceHash: "3".repeat(64),
+            sampledPopulation: "Clinic A patients",
+            sampleIdSystem: "patient_id",
+            sampleIdColumn: "patient_id",
+            cohortId: "clinic-a",
+            confirmedBy: "scientist",
+            confirmedAt: "2026-12-18T00:00:00Z",
+          },
+          "fetched/clinic-b.tsv": {
+            sourceFile: "fetched/clinic-b.tsv",
+            sourceHash: "4".repeat(64),
+            sampledPopulation: "Clinic B patients",
+            sampleIdSystem: "patient_id",
+            sampleIdColumn: "patient_id",
+            cohortId: "clinic-b",
+            confirmedBy: "scientist",
+            confirmedAt: "2026-12-18T00:00:00Z",
+          },
+        },
+      },
     ).relation,
     "disjoint",
   );
@@ -1056,24 +1105,24 @@ test("evaluator.ts: passage disagreement requires >=2 distinct source files and 
     requireBreakItForReplication: true,
     claims: [
       makeClaim("clm-reported", {
-        evidence: [{ checkId: "chk-p-sup-a", role: "context" }],
+        evidence: [{ checkId: "chk-p-sup-a", role: "primary" }],
       }),
       makeClaim("clm-same-paper", {
         evidence: [
-          { checkId: "chk-p-sup-a", role: "context" },
-          { checkId: "chk-p-con-a", role: "context" },
+          { checkId: "chk-p-sup-a", role: "primary" },
+          { checkId: "chk-p-con-a", role: "primary" },
         ],
       }),
       makeClaim("clm-same-hash-copy", {
         evidence: [
-          { checkId: "chk-p-sup-a", role: "context" },
-          { checkId: "chk-p-con-dup", role: "context" },
+          { checkId: "chk-p-sup-a", role: "primary" },
+          { checkId: "chk-p-con-dup", role: "primary" },
         ],
       }),
       makeClaim("clm-disagree", {
         evidence: [
-          { checkId: "chk-p-sup-a", role: "context" },
-          { checkId: "chk-p-con-b", role: "context" },
+          { checkId: "chk-p-sup-a", role: "primary" },
+          { checkId: "chk-p-con-b", role: "primary" },
         ],
       }),
     ],
@@ -1094,7 +1143,8 @@ test("evaluator.ts: passage disagreement requires >=2 distinct source files and 
   const sameHashCopy = evaluated.claims.find((c) => c.claim.id === "clm-same-hash-copy")!;
   const disagree = evaluated.claims.find((c) => c.claim.id === "clm-disagree")!;
 
-  assert.equal(reported.primaryStatus, "untested");
+  assert.equal(reported.primaryStatus, "observed");
+  assert.equal(reported.supportMode, "reported");
   assert.equal(reported.hasPassageDisagreement, false);
   assert.deepEqual(reported.supportingPassageCheckIds, ["chk-p-sup-a"]);
   assert.equal(reported.contradictingPassageCheckIds, undefined);
@@ -1103,9 +1153,10 @@ test("evaluator.ts: passage disagreement requires >=2 distinct source files and 
   assert.equal(samePaper.hasPassageDisagreement, false);
   assert.equal(sameHashCopy.hasPassageDisagreement, false);
 
-  // Two distinct papers DO trigger hasPassageDisagreement while preserving primaryStatus.
+  // Two distinct papers DO trigger hasPassageDisagreement while preserving Papers disagree precedence.
   assert.equal(disagree.primaryStatus, "untested");
   assert.equal(disagree.hasPassageDisagreement, true);
+  assert.equal(disagree.hasPapersDisagree, true);
   assert.deepEqual(disagree.supportingPassageCheckIds, ["chk-p-sup-a"]);
   assert.deepEqual(disagree.contradictingPassageCheckIds, ["chk-p-con-b"]);
 });
@@ -1460,14 +1511,14 @@ test("R2-A tracked-changes.ts (Astra M10/M15/M17 + Fable M1): causal ordering, s
     },
     "agent",
   );
-  // Clear needsData on clm-gap (should record chk-1 in needsDataClearedCheckIds, not chk-2).
+  // Clear needsData on clm-gap without substantive text rewrite (should record chk-1 in needsDataClearedCheckIds, not chk-2).
   proj = proposeChange(
     proj,
     {
       id: "chg-clear-needs",
       kind: "reword-claim",
       claimId: "clm-gap",
-      proposedText: "Resolved gap claim with {{chk-1:delta:.1f}}.",
+      proposedText: "Initial gap claim.",
       proposedNeedsData: "",
       reason: "Gap resolved",
     },

@@ -1,11 +1,15 @@
 // Trust-asymmetric tracked changes, append-only agent evidence, and briefing diff computation.
 
 import { randomBytes } from "node:crypto";
-import { evaluateProject } from "./evaluator.ts";
+import { computeSupersededCheckIdsForClaim, evaluateProject } from "./evaluator.ts";
 import { parseValueRefs, resolveClaimText } from "./live-values.ts";
 import {
   assertValidId,
+  DEFAULT_QUESTION_ID,
+  getClaimQuestionIds,
+  getNormalizedProjectQuestions,
   isCorruptCheckPlaceholder,
+  syncPrimaryQuestionMirrors,
   validateCheck,
   validateClaim,
   validateMetricPrediction,
@@ -14,6 +18,7 @@ import type {
   ActorKind,
   BriefingDiff,
   Check,
+  CheckFreshness,
   CheckRole,
   Claim,
   ClaimEvidenceLink,
@@ -126,8 +131,11 @@ export function appendAgentCheck(
     throw new Error("check must be an object");
   }
   const clonedCheck = structuredClone(check);
+  // Agent-generated checks may never set refutesClaimOnFailure: true (scientist-only privilege).
+  const { refutesClaimOnFailure: rawRefutes, ...clonedWithoutRefutes } = clonedCheck;
   const stampedCheck: Check = {
-    ...clonedCheck,
+    ...clonedWithoutRefutes,
+    ...(rawRefutes === false ? { refutesClaimOnFailure: false } : {}),
     authoredBy:
       typeof clonedCheck.authoredBy === "object" && clonedCheck.authoredBy !== null && !Array.isArray(clonedCheck.authoredBy)
         ? { ...clonedCheck.authoredBy, actor: "agent" }
@@ -480,10 +488,340 @@ export function preservesExistingLiveRefs(
   return true;
 }
 
+export interface LiveRefMigrationOptions {
+  /**
+   * When provided (e.g. newly staged checks during Finding Detail Ask or newly added checks
+   * during a run), only replacement checks in this set count as migration targets.
+   */
+  replacementCheckIds?: ReadonlySet<string>;
+  /**
+   * Optional role map from `claim.evidence` so role compatibility is checked against how each check
+   * is linked on the claim (falling back to `check.role` when omitted).
+   */
+  linkedRolesByCheckId?: ReadonlyMap<string, Check["role"]>;
+}
+
+function isPrimaryOrReplicationRole(role: Check["role"] | undefined): boolean {
+  return role === "primary" || role === "replication";
+}
+
+/**
+ * Returns the set of dropped linked check IDs when `proposedText` validly migrates dropped live
+ * value reference(s) to newly cited healthy replacement check(s) of compatible role (dropped
+ * `primary`/`replication` checks may ONLY migrate to `primary`/`replication` replacement checks,
+ * never auxiliary `context`/`break-it`/`control` checks). Returns an empty set if invalid.
+ */
+export function getMigratedLiveRefCheckIds(
+  existingText: string,
+  proposedText: string,
+  linkedCheckIds: ReadonlySet<string>,
+  checks: Readonly<Record<string, Check>>,
+  options?: LiveRefMigrationOptions,
+): ReadonlySet<string> {
+  const empty = new Set<string>();
+  const existingRefs = parseValueRefs(existingText).refs;
+  const proposedRefs = parseValueRefs(proposedText).refs;
+  if (existingRefs.length === 0 || proposedRefs.length === 0) {
+    return empty;
+  }
+  const existingCheckIds = new Set(existingRefs.map((r) => r.checkId));
+  const proposedRefKeys = new Set(proposedRefs.map((r) => `${r.checkId}:${r.key}`));
+  const droppedCheckIds = new Set<string>();
+  const droppedPrimaryCheckIds = new Set<string>();
+  for (const ref of existingRefs) {
+    if (!linkedCheckIds.has(ref.checkId)) {
+      continue;
+    }
+    const check = Object.hasOwn(checks, ref.checkId) ? checks[ref.checkId] : undefined;
+    if (!check) {
+      continue;
+    }
+    if (isCorruptCheckPlaceholder(check)) {
+      if (!proposedRefKeys.has(`${ref.checkId}:${ref.key}`)) {
+        return empty;
+      }
+      continue;
+    }
+    if (!proposedRefKeys.has(`${ref.checkId}:${ref.key}`)) {
+      droppedCheckIds.add(ref.checkId);
+      const droppedRole = options?.linkedRolesByCheckId?.get(ref.checkId) ?? check.role;
+      if (isPrimaryOrReplicationRole(droppedRole)) {
+        droppedPrimaryCheckIds.add(ref.checkId);
+      }
+    }
+  }
+  if (droppedCheckIds.size === 0) {
+    return empty;
+  }
+  const newlyCitedReplacementCheckIds = new Set<string>();
+  const newlyCitedPrimaryReplacementCheckIds = new Set<string>();
+  for (const ref of proposedRefs) {
+    if (droppedCheckIds.has(ref.checkId)) continue;
+    // Pre-existing already-cited checks (e.g. sibling primary chk-b) never count as a replacement.
+    if (existingCheckIds.has(ref.checkId)) continue;
+    if (!linkedCheckIds.has(ref.checkId)) continue;
+    if (options?.replacementCheckIds !== undefined && !options.replacementCheckIds.has(ref.checkId)) {
+      continue;
+    }
+    const check = Object.hasOwn(checks, ref.checkId) ? checks[ref.checkId] : undefined;
+    if (
+      check !== undefined &&
+      check.verdict !== "failed" &&
+      check.verdict !== "stale" &&
+      !isCorruptCheckPlaceholder(check) &&
+      !(check.sourceRemovedFiles !== undefined && check.sourceRemovedFiles.length > 0)
+    ) {
+      newlyCitedReplacementCheckIds.add(ref.checkId);
+      const replacementRole = options?.linkedRolesByCheckId?.get(ref.checkId) ?? check.role;
+      if (isPrimaryOrReplicationRole(replacementRole)) {
+        newlyCitedPrimaryReplacementCheckIds.add(ref.checkId);
+      }
+    }
+  }
+  if (
+    newlyCitedReplacementCheckIds.size === 0 ||
+    newlyCitedReplacementCheckIds.size < droppedCheckIds.size ||
+    newlyCitedPrimaryReplacementCheckIds.size < droppedPrimaryCheckIds.size
+  ) {
+    return empty;
+  }
+  return droppedCheckIds;
+}
+
+/**
+ * Returns true when `proposedText` migrates dropped live value reference(s) from linked non-corrupt
+ * checks to live value reference(s) pointing to newly cited replacement linked healthy checks
+ * (not already cited in `existingText`) with compatible roles (primary/replication refs cannot
+ * migrate to auxiliary context/break-it/control checks).
+ */
+export function isLiveRefMigrationToReplacementCheck(
+  existingText: string,
+  proposedText: string,
+  linkedCheckIds: ReadonlySet<string>,
+  checks: Readonly<Record<string, Check>>,
+  options?: LiveRefMigrationOptions,
+): boolean {
+  return getMigratedLiveRefCheckIds(existingText, proposedText, linkedCheckIds, checks, options).size > 0;
+}
+
+/**
+ * Returns true when a `remove-evidence` proposal on an unpinned (`unreviewed`) finding is a
+ * legitimate recovery/cleanup removal that should remain `pending` for explicit scientist review
+ * (via Use this) rather than being auto-rejected:
+ * - removing a stale, failed, or source-removed check;
+ * - removing a `context` check (when `allowHealthyContextRemoval` is true, the default);
+ * - removing a primary/replication check ONLY when another healthy active primary/replication
+ *   check remains AND `targetCheckId` itself is specifically being replaced (either it lost its
+ *   structured design with stale/failed/source-removed dependents, OR a newly added/staged healthy
+ *   replacement primary/replication check explicitly supersedes `targetCheckId`, OR `targetCheckId`
+ *   was migrated away in a paired live-ref migration `reword-claim`, OR `targetCheckId` is a data
+ *   check that lost its structured design while a newly added healthy data replacement check carries
+ *   a structured design, OR `targetCheckId` is the sole pre-existing primary/replication check and
+ *   is not referenced via live value refs in `claim.text`) —
+ *   NEVER letting a replacement for check A also unlock removing an unrelated healthy sibling B; or
+ * - removing a break-it/control check whose target primary check is missing, inactive, stale,
+ *   failed, design-less, or also proposed for removal on this finding.
+ * Unilateral removal of an active unreplaced healthy primary/replication check remains policy-rejected.
+ */
+export function isReviewableEvidenceRemoval(
+  claim: Claim,
+  targetCheckId: string,
+  project: DraftProject,
+  staleCheckIds: ReadonlySet<string>,
+  pendingRemoveTargetIds: ReadonlySet<string>,
+  options?: {
+    allowHealthyContextRemoval?: boolean;
+    replacementCheckIds?: ReadonlySet<string>;
+    migratedCheckIds?: ReadonlySet<string>;
+  },
+): boolean {
+  const targetLink = claim.evidence.find((e) => e.checkId === targetCheckId);
+  if (!targetLink) {
+    return false;
+  }
+  const targetCheck = Object.hasOwn(project.checks, targetCheckId) ? project.checks[targetCheckId] : undefined;
+  if (!targetCheck || isCorruptCheckPlaceholder(targetCheck)) {
+    return false;
+  }
+  if (
+    staleCheckIds.has(targetCheckId) ||
+    targetCheck.verdict === "stale" ||
+    targetCheck.verdict === "failed" ||
+    (targetCheck.sourceRemovedFiles !== undefined && targetCheck.sourceRemovedFiles.length > 0)
+  ) {
+    return true;
+  }
+  if (targetLink.role === "context" && options?.allowHealthyContextRemoval !== false) {
+    return true;
+  }
+  if (targetLink.role === "primary" || targetLink.role === "replication") {
+    const targetLostDesignWithStaleDependents =
+      targetCheck.kind === "data" &&
+      targetCheck.design === undefined &&
+      claim.evidence.some((e) => {
+        if (e.checkId === targetCheckId) return false;
+        if (e.role !== "break-it" && e.role !== "control") return false;
+        const dep = Object.hasOwn(project.checks, e.checkId) ? project.checks[e.checkId] : undefined;
+        if (!dep || dep.targetCheckId !== targetCheckId) return false;
+        return (
+          staleCheckIds.has(dep.id) ||
+          dep.verdict === "stale" ||
+          dep.verdict === "failed" ||
+          (dep.sourceRemovedFiles !== undefined && dep.sourceRemovedFiles.length > 0)
+        );
+      });
+    const healthySurvivingPrimaries: Check[] = [];
+    for (const e of claim.evidence) {
+      if (e.checkId === targetCheckId) continue;
+      if (pendingRemoveTargetIds.has(e.checkId)) continue;
+      if (e.role !== "primary" && e.role !== "replication") continue;
+      const other = Object.hasOwn(project.checks, e.checkId) ? project.checks[e.checkId] : undefined;
+      if (!other || isCorruptCheckPlaceholder(other)) continue;
+      if (other.verdict === "failed" || other.verdict === "stale" || staleCheckIds.has(other.id)) continue;
+      if (other.sourceRemovedFiles !== undefined && other.sourceRemovedFiles.length > 0) continue;
+      healthySurvivingPrimaries.push(other);
+    }
+    if (healthySurvivingPrimaries.length === 0) {
+      return false;
+    }
+    if (targetLostDesignWithStaleDependents) {
+      return true;
+    }
+    const replacementIds = options?.replacementCheckIds;
+    if (replacementIds === undefined || replacementIds.size === 0) {
+      return false;
+    }
+    const healthyReplacementPrimaries = healthySurvivingPrimaries.filter((other) => replacementIds.has(other.id));
+    if (healthyReplacementPrimaries.length === 0) {
+      return false;
+    }
+    // Require `targetCheckId` itself to be specifically superseded or migrated to the replacement —
+    // never let a new primary C replacing A also unlock removing an unrelated healthy sibling B.
+    if (healthyReplacementPrimaries.some((other) => other.supersedesCheckId === targetCheckId)) {
+      return true;
+    }
+    if (options?.migratedCheckIds?.has(targetCheckId) === true) {
+      return true;
+    }
+    const freshnessFromStale: Record<string, CheckFreshness> = {};
+    for (const staleId of staleCheckIds) {
+      freshnessFromStale[staleId] = { checkId: staleId, isStale: true, reasons: [] };
+    }
+    const supersededIds = computeSupersededCheckIdsForClaim(claim, project.checks, freshnessFromStale);
+    // Allow replacing a design-less data primary/replication check without an explicit
+    // supersedesCheckId/live-ref link ONLY when it is the unique design-less active pre-existing
+    // primary/replication data check on the claim (excluding superseded failed/stale attempts,
+    // so two active design-less siblings A and B never ambiguously unlock removing both).
+    if (
+      targetCheck.kind === "data" &&
+      targetCheck.design === undefined &&
+      healthyReplacementPrimaries.some((other) => other.kind === "data" && other.design !== undefined)
+    ) {
+      const designlessActiveCoreCount = claim.evidence.filter((e) => {
+        if (e.role !== "primary" && e.role !== "replication") return false;
+        if (replacementIds.has(e.checkId)) return false;
+        if (supersededIds.has(e.checkId)) return false;
+        const other = Object.hasOwn(project.checks, e.checkId) ? project.checks[e.checkId] : undefined;
+        if (!other || isCorruptCheckPlaceholder(other)) return false;
+        return other.kind === "data" && other.design === undefined;
+      }).length;
+      if (designlessActiveCoreCount === 1) {
+        return true;
+      }
+    }
+    const preExistingPrimaries = claim.evidence.filter(
+      (e) =>
+        (e.role === "primary" || e.role === "replication") &&
+        !replacementIds.has(e.checkId) &&
+        !supersededIds.has(e.checkId),
+    );
+    const targetReferencedInClaimText = parseValueRefs(claim.text).refs.some((r) => r.checkId === targetCheckId);
+    return preExistingPrimaries.length === 1 && preExistingPrimaries[0]!.checkId === targetCheckId && !targetReferencedInClaimText;
+  }
+  if (targetLink.role === "break-it" || targetLink.role === "control") {
+    const parentId = targetCheck.targetCheckId;
+    if (parentId === undefined) return false;
+    if (pendingRemoveTargetIds.has(parentId)) return true;
+    const parentLink = claim.evidence.find(
+      (e) => e.checkId === parentId && (e.role === "primary" || e.role === "replication"),
+    );
+    if (!parentLink) return true;
+    const parentCheck = Object.hasOwn(project.checks, parentId) ? project.checks[parentId] : undefined;
+    if (!parentCheck) return true;
+    if (
+      staleCheckIds.has(parentId) ||
+      parentCheck.verdict === "stale" ||
+      parentCheck.verdict === "failed" ||
+      (parentCheck.sourceRemovedFiles !== undefined && parentCheck.sourceRemovedFiles.length > 0) ||
+      (parentCheck.kind === "data" && parentCheck.design === undefined)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Shared predicate for target-mode (`focusClaimId`) recovery proposals:
+ * allows ONLY:
+ * 1. `reword-claim` migrating dropped live value reference(s) to newly introduced healthy replacement check(s) of compatible role linked to `claim`, OR
+ * 2. `remove-evidence` for a stale/failed/source-removed check, a specifically replaced primary/replication check (or design-less primary with stale dependents) when a healthy replacement primary/replication check is linked, or an obsolete stress test targeting a missing, inactive, stale, failed, source-removed, design-less, or also-removed primary check.
+ * Rejects unrelated edits (arbitrary rewordings, dropping a live ref to an auxiliary check or pre-existing sibling check, removals of unrelated healthy non-replaced primaries, or healthy context removals).
+ */
+export function isRecoveryChangeForClaim(
+  change: {
+    kind: string;
+    claimId: string;
+    proposedText?: string;
+    targetCheckId?: string;
+  },
+  claim: Claim,
+  project: DraftProject,
+  staleCheckIds: ReadonlySet<string>,
+  pendingRemoveTargetIds: ReadonlySet<string>,
+  options?: { replacementCheckIds?: ReadonlySet<string>; migratedCheckIds?: ReadonlySet<string> },
+): boolean {
+  if (change.claimId !== claim.id) {
+    return false;
+  }
+  const linkedRolesByCheckId = new Map(claim.evidence.map((e) => [e.checkId, e.role] as const));
+  if (change.kind === "reword-claim") {
+    if (typeof change.proposedText !== "string") return false;
+    if (!isSubstantiveClaimTextChange(claim.text, change.proposedText)) return false;
+    const linkedCheckIds = new Set(claim.evidence.map((e) => e.checkId));
+    return isLiveRefMigrationToReplacementCheck(
+      claim.text,
+      change.proposedText,
+      linkedCheckIds,
+      project.checks,
+      {
+        linkedRolesByCheckId,
+        ...(options?.replacementCheckIds !== undefined ? { replacementCheckIds: options.replacementCheckIds } : {}),
+      },
+    );
+  }
+  if (change.kind === "remove-evidence") {
+    const targetCheckId = typeof change.targetCheckId === "string" ? change.targetCheckId.trim() : "";
+    if (targetCheckId.length === 0) return false;
+    return isReviewableEvidenceRemoval(claim, targetCheckId, project, staleCheckIds, pendingRemoveTargetIds, {
+      allowHealthyContextRemoval: false,
+      ...(options?.replacementCheckIds !== undefined ? { replacementCheckIds: options.replacementCheckIds } : {}),
+      ...(options?.migratedCheckIds !== undefined ? { migratedCheckIds: options.migratedCheckIds } : {}),
+    });
+  }
+  return false;
+}
+
+export function isSubstantiveClaimTextChange(previousText: string, nextText: string): boolean {
+  return previousText.trim() !== nextText.trim();
+}
+
 /**
  * Pure Full-Auto trust boundary: allows auto-accepting new claims (as unreviewed),
- * rewording active unreviewed claims, and retiring active unreviewed contradicted claims.
- * Never mutates scientist-confirmed claims and never removes or reclassifies evidence.
+ * metadata-only rewords (or rewords on untested claims without linked evidence),
+ * and retiring active unreviewed contradicted claims.
+ * Never silently auto-accepts substantive text rewrites on claims that already have linked evidence,
+ * never mutates scientist-confirmed claims, and never removes or reclassifies evidence.
  */
 export function isFullAutoAcceptable(change: TrackedChange, evaluated: EvaluatedProject): boolean {
   if (change.status !== "pending") {
@@ -497,10 +835,19 @@ export function isFullAutoAcceptable(change: TrackedChange, evaluated: Evaluated
       if (target === undefined || target.claim.retiredAt !== undefined || target.claim.reviewState !== "unreviewed") {
         return false;
       }
+      const proposedText = change.proposedText ?? "";
+      // Never auto-accept substantive text rewrites on a claim that already has linked evidence;
+      // the scientist must explicitly review and confirm wording changes against current evidence.
+      if (
+        target.claim.evidence.length > 0 &&
+        isSubstantiveClaimTextChange(target.claim.text, proposedText)
+      ) {
+        return false;
+      }
       const linkedCheckIds = new Set(target.claim.evidence.map((e) => e.checkId));
       return preservesExistingLiveRefs(
         target.claim.text,
-        change.proposedText ?? "",
+        proposedText,
         linkedCheckIds,
         evaluated.project.checks,
       );
@@ -670,8 +1017,13 @@ function applyAcceptedChange(
         needsDataClearedCheckIds: currentClearedCheckIds,
         needsDataClearedSnapshots: currentClearedSnapshots,
         relatedClaimIds: currentRelatedClaimIds,
+        textEditedAfterEvidenceAt: currentTextEditedAfterEvidenceAt,
+        wordingConfirmedBasis: currentWordingConfirmedBasis,
         ...baseClaim
       } = currentClaim;
+      const substantiveWordingChange = isSubstantiveClaimTextChange(currentClaim.text, change.proposedText);
+      const hasLinkedEvidence = currentClaim.evidence.length > 0;
+      const markWordingEditedAfterEvidence = substantiveWordingChange && hasLinkedEvidence;
       const effectiveExplainsId = change.proposedExplainsClaimId ?? currentClaim.explainsClaimId;
       const nextRelatedClaimIds =
         change.proposedRelatedClaimIds !== undefined
@@ -700,20 +1052,9 @@ function applyAcceptedChange(
       let nextNeedsDataClearedCheckIds = currentClearedCheckIds;
       let nextNeedsDataClearedSnapshots = currentClearedSnapshots;
       if (clearingNeedsData) {
-        const linkedNeedsDataIds: string[] = [];
-        const mergedSnapshots: Record<string, string> = { ...(currentClearedSnapshots ?? {}) };
-        for (const link of currentClaim.evidence) {
-          const checkId = link.checkId;
-          const linkedCheck = Object.hasOwn(project.checks, checkId) ? project.checks[checkId] : undefined;
-          const checkNeedsData = linkedCheck?.result?.needsData;
-          if (typeof checkNeedsData === "string" && checkNeedsData.trim().length > 0) {
-            linkedNeedsDataIds.push(checkId);
-            mergedSnapshots[checkId] = `${linkedCheck?.lastRun?.resultHash ?? ""}|${checkNeedsData.trim()}`;
-          }
-        }
-        const mergedCleared = Array.from(new Set([...(currentClearedCheckIds ?? []), ...linkedNeedsDataIds]));
-        nextNeedsDataClearedCheckIds = mergedCleared.length > 0 ? mergedCleared : undefined;
-        nextNeedsDataClearedSnapshots = Object.keys(mergedSnapshots).length > 0 ? mergedSnapshots : undefined;
+        const cleared = computeClearedNeedsDataSnapshots(currentClaim, project.checks);
+        nextNeedsDataClearedCheckIds = cleared.needsDataClearedCheckIds;
+        nextNeedsDataClearedSnapshots = cleared.needsDataClearedSnapshots;
       }
       const updatedClaim: Claim = {
         ...baseClaim,
@@ -740,6 +1081,16 @@ function applyAcceptedChange(
           : {}),
         ...(change.proposedRelevanceRole !== undefined ? { relevanceRole: change.proposedRelevanceRole } : {}),
         ...(change.proposedRelevanceNote !== undefined ? { relevanceNote: change.proposedRelevanceNote } : {}),
+        ...(markWordingEditedAfterEvidence
+          ? { textEditedAfterEvidenceAt: now }
+          : {
+              ...(currentTextEditedAfterEvidenceAt !== undefined
+                ? { textEditedAfterEvidenceAt: currentTextEditedAfterEvidenceAt }
+                : {}),
+              ...(currentWordingConfirmedBasis !== undefined
+                ? { wordingConfirmedBasis: currentWordingConfirmedBasis }
+                : {}),
+            }),
         updatedAt: now,
       };
       validateClaim(updatedClaim);
@@ -973,7 +1324,34 @@ export function rejectChange(
 
 export interface ApplyDirectRunPolicyOptions {
   onlyChangeIds?: ReadonlySet<string>;
+  /** Checks newly added during this run that qualify as recovery replacements. */
+  newlyAddedCheckIds?: ReadonlySet<string>;
   nowIso?: string;
+}
+
+function computeClearedNeedsDataSnapshots(
+  claim: Claim,
+  checks: Readonly<Record<string, Check>>,
+): {
+  needsDataClearedCheckIds?: string[];
+  needsDataClearedSnapshots?: Record<string, string>;
+} {
+  const linkedNeedsDataIds: string[] = [];
+  const mergedSnapshots: Record<string, string> = { ...(claim.needsDataClearedSnapshots ?? {}) };
+  for (const link of claim.evidence) {
+    const checkId = link.checkId;
+    const linkedCheck = Object.hasOwn(checks, checkId) ? checks[checkId] : undefined;
+    const checkNeedsData = linkedCheck?.result?.needsData;
+    if (typeof checkNeedsData === "string" && checkNeedsData.trim().length > 0) {
+      linkedNeedsDataIds.push(checkId);
+      mergedSnapshots[checkId] = `${linkedCheck?.lastRun?.resultHash ?? ""}|${checkNeedsData.trim()}`;
+    }
+  }
+  const mergedCleared = Array.from(new Set([...(claim.needsDataClearedCheckIds ?? []), ...linkedNeedsDataIds]));
+  return {
+    ...(mergedCleared.length > 0 ? { needsDataClearedCheckIds: mergedCleared } : {}),
+    ...(Object.keys(mergedSnapshots).length > 0 ? { needsDataClearedSnapshots: mergedSnapshots } : {}),
+  };
 }
 
 export interface ApplyDirectRunPolicyResult {
@@ -982,6 +1360,7 @@ export interface ApplyDirectRunPolicyResult {
   rejectedUnresolvedIds: string[];
   rejectedPolicyIds: string[];
   keptPendingForPinnedIds: string[];
+  keptPendingForReviewIds: string[];
 }
 
 function rejectChangeWithNote(
@@ -1117,6 +1496,7 @@ export function applyDirectRunPolicy(
   const rejectedUnresolvedIds: string[] = [];
   const rejectedPolicyIds: string[] = [];
   const keptPendingForPinnedIds: string[] = [];
+  const keptPendingForReviewIds: string[] = [];
 
   for (const changeId of candidateIds) {
     const changeIndex = currentProject.trackedChanges.findIndex((c) => c.id === changeId);
@@ -1175,6 +1555,19 @@ export function applyDirectRunPolicy(
       continue;
     }
 
+    if (change.kind === "reword-claim") {
+      const candidateClaim: Claim = {
+        ...targetClaim,
+        text: change.proposedText ?? "",
+      };
+      const resolved = resolveClaimText(candidateClaim, currentProject.checks, staleCheckIds);
+      if (resolved.brokenRefs.length > 0) {
+        currentProject = rejectChangeWithNote(currentProject, changeIndex, now, "Unresolved value reference");
+        rejectedUnresolvedIds.push(change.id);
+        continue;
+      }
+    }
+
     const evalForPolicy = evaluated.claims.some((c) => c.claim.id === change.claimId)
       ? evaluated
       : evaluateProject(currentProject);
@@ -1186,17 +1579,6 @@ export function applyDirectRunPolicy(
         new Set(targetClaim.evidence.map((e) => e.checkId)),
         currentProject.checks,
       );
-    if (dropsLiveRefs || !isFullAutoAcceptable(change, evalForPolicy)) {
-      currentProject = rejectChangeWithNote(
-        currentProject,
-        changeIndex,
-        now,
-        "Requires explicit scientist decision",
-      );
-      rejectedPolicyIds.push(change.id);
-      continue;
-    }
-
     if (change.kind === "reword-claim") {
       if (
         change.proposedExplainsClaimId !== undefined &&
@@ -1212,16 +1594,99 @@ export function applyDirectRunPolicy(
         rejectedPolicyIds.push(change.id);
         continue;
       }
-      const candidateClaim: Claim = {
-        ...targetClaim,
-        text: change.proposedText ?? "",
-      };
-      const resolved = resolveClaimText(candidateClaim, currentProject.checks, staleCheckIds);
-      if (resolved.brokenRefs.length > 0) {
-        currentProject = rejectChangeWithNote(currentProject, changeIndex, now, "Unresolved value reference");
-        rejectedUnresolvedIds.push(change.id);
+      const linkedCheckIds = new Set(targetClaim.evidence.map((e) => e.checkId));
+      const linkedRolesByCheckId = new Map(targetClaim.evidence.map((e) => [e.checkId, e.role] as const));
+      const migratesLiveRefs =
+        dropsLiveRefs &&
+        isLiveRefMigrationToReplacementCheck(
+          targetClaim.text,
+          change.proposedText ?? "",
+          linkedCheckIds,
+          currentProject.checks,
+          {
+            linkedRolesByCheckId,
+            ...(options?.newlyAddedCheckIds !== undefined
+              ? { replacementCheckIds: options.newlyAddedCheckIds }
+              : {}),
+          },
+        );
+      const isSubstantiveEvidenceReword =
+        targetClaim.evidence.length > 0 &&
+        isSubstantiveClaimTextChange(targetClaim.text, change.proposedText ?? "");
+      if ((!dropsLiveRefs || migratesLiveRefs) && isSubstantiveEvidenceReword) {
+        // Keep valid substantive rewordings (including live-ref migrations to a replacement check)
+        // on unpinned evidence-backed claims pending for explicit scientist review rather than
+        // auto-rejecting them; preserve claim.needsData until accepted.
+        keptPendingForReviewIds.push(change.id);
         continue;
       }
+    }
+
+    if (change.kind === "remove-evidence" && change.targetCheckId !== undefined) {
+      const pendingRemoveTargetIds = new Set<string>();
+      const migratedCheckIds = new Set<string>();
+      const linkedCheckIds = new Set(targetClaim.evidence.map((e) => e.checkId));
+      const linkedRolesByCheckId = new Map(targetClaim.evidence.map((e) => [e.checkId, e.role] as const));
+      for (const item of currentProject.trackedChanges) {
+        if (item.status !== "pending" || item.claimId !== targetClaim.id) {
+          continue;
+        }
+        if (item.kind === "remove-evidence" && item.targetCheckId !== undefined) {
+          pendingRemoveTargetIds.add(item.targetCheckId);
+        } else if (item.kind === "reword-claim" && typeof item.proposedText === "string") {
+          const invalidExplains =
+            item.proposedExplainsClaimId !== undefined &&
+            (!currentProject.claims.some((c) => c.id === item.proposedExplainsClaimId) ||
+              wouldFormExplainsCycle(currentProject.claims, targetClaim.id, item.proposedExplainsClaimId));
+          if (!invalidExplains) {
+            for (const migratedId of getMigratedLiveRefCheckIds(
+              targetClaim.text,
+              item.proposedText,
+              linkedCheckIds,
+              currentProject.checks,
+              {
+                linkedRolesByCheckId,
+                ...(options?.newlyAddedCheckIds !== undefined
+                  ? { replacementCheckIds: options.newlyAddedCheckIds }
+                  : {}),
+              },
+            )) {
+              migratedCheckIds.add(migratedId);
+            }
+          }
+        }
+      }
+      if (
+        isReviewableEvidenceRemoval(
+          targetClaim,
+          change.targetCheckId,
+          currentProject,
+          staleCheckIds,
+          pendingRemoveTargetIds,
+          {
+            ...(options?.newlyAddedCheckIds !== undefined
+              ? { replacementCheckIds: options.newlyAddedCheckIds }
+              : {}),
+            ...(migratedCheckIds.size > 0 ? { migratedCheckIds } : {}),
+          },
+        )
+      ) {
+        // Keep legitimate recovery/cleanup evidence removals pending for explicit scientist review
+        // (Use this) rather than auto-rejecting them on default unpinned findings.
+        keptPendingForReviewIds.push(change.id);
+        continue;
+      }
+    }
+
+    if (dropsLiveRefs || !isFullAutoAcceptable(change, evalForPolicy)) {
+      currentProject = rejectChangeWithNote(
+        currentProject,
+        changeIndex,
+        now,
+        "Requires explicit scientist decision",
+      );
+      rejectedPolicyIds.push(change.id);
+      continue;
     }
 
     currentProject = applyAcceptedChange(currentProject, changeIndex, now, {
@@ -1239,6 +1704,7 @@ export function applyDirectRunPolicy(
     rejectedUnresolvedIds,
     rejectedPolicyIds,
     keptPendingForPinnedIds,
+    keptPendingForReviewIds,
   };
 }
 
@@ -1372,6 +1838,157 @@ export function dismissClaim(
     trackedChanges: nextTrackedChanges,
     ...(nextGuidance !== undefined ? { guidance: nextGuidance } : {}),
     updatedAt: now,
+  };
+}
+
+export interface RestoreDismissedClaimOptions {
+  /** Optional set of relative source paths currently present in sources/ on disk. */
+  existingSourceFiles?: ReadonlySet<string>;
+}
+
+export interface RestoreDismissedClaimResult {
+  project: DraftProject;
+  restoredClaim: Claim;
+  removedGuidanceIds: string[];
+  removedSourceCheckIds: string[];
+  removedSourceFiles: string[];
+}
+
+/**
+ * Restores a claim retired with `retiredKind === "dismissed"`:
+ * - Rejects claims that are active or retired for any other reason (`contradicted`, `source-removed`, or legacy unknown).
+ * - Preserves `refinedFromCheckIds` on the claim and all descendants.
+ * - Never resurrects rejected `trackedChanges`.
+ * - Removes dismissal-created Focus guidance items linked to this claim.
+ * - Marks existing `answerSummary` on affected questions stale (`answerStaleReason: "edited"`).
+ * - Reports linked checks whose sources were removed since dismissal.
+ */
+export function restoreDismissedClaim(
+  project: DraftProject,
+  claimId: string,
+  actor: ActorKind = "scientist",
+  nowIso?: string,
+  options?: RestoreDismissedClaimOptions,
+): RestoreDismissedClaimResult {
+  assertScientistActor(actor, "restore a dismissed claim");
+  const targetClaim = project.claims.find((c) => c.id === claimId);
+  if (!targetClaim) {
+    throw new Error(`Claim "${claimId}" not found`);
+  }
+  if (targetClaim.retiredAt === undefined) {
+    throw new TrackedChangeConflictError(`Cannot restore claim "${claimId}": claim is not retired`);
+  }
+  if (targetClaim.retiredKind !== "dismissed") {
+    throw new TrackedChangeConflictError(
+      `Cannot restore claim "${claimId}": only dismissed claims can be restored (retiredKind is "${targetClaim.retiredKind ?? "unknown"}")`,
+    );
+  }
+
+  const now = nowIso ?? new Date().toISOString();
+  const dismissalAt = targetClaim.retiredAt;
+  const dismissalReason = (targetClaim.retiredReason ?? "").trim();
+
+  const {
+    retiredAt: _clearedRetiredAt,
+    retiredReason: _clearedRetiredReason,
+    retiredKind: _clearedRetiredKind,
+    ...restClaim
+  } = targetClaim;
+  const restoredClaim: Claim = {
+    ...restClaim,
+    updatedAt: now,
+  };
+
+  // Preserve refinedFromCheckIds on all claims and never resurrect rejected trackedChanges.
+  const nextClaims = project.claims.map((c) => (c.id === targetClaim.id ? restoredClaim : c));
+
+  // Remove dismissal-created Focus notes linked to this claim while keeping unrelated guidance.
+  const removedGuidanceIds: string[] = [];
+  let nextGuidance = project.guidance;
+  if (project.guidance !== undefined && project.guidance.length > 0) {
+    const keptGuidance: ProjectGuidanceItem[] = [];
+    for (const item of project.guidance) {
+      const isDismissalNote =
+        item.claimId === targetClaim.id &&
+        (item.createdAt === dismissalAt ||
+          (dismissalReason.length > 0 && item.text.trim() === dismissalReason));
+      if (isDismissalNote) {
+        removedGuidanceIds.push(item.id);
+      } else {
+        keptGuidance.push(item);
+      }
+    }
+    nextGuidance = keptGuidance;
+  }
+
+  // Report linked checks whose source files were removed since dismissal.
+  const removedSourceCheckIds: string[] = [];
+  const removedSourceFilesSet = new Set<string>();
+  const existingSourceFiles = options?.existingSourceFiles;
+  for (const link of targetClaim.evidence) {
+    const linkedCheck = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+    if (!linkedCheck) continue;
+    let checkHasRemovedSource = false;
+    if (linkedCheck.sourceRemovedFiles !== undefined && linkedCheck.sourceRemovedFiles.length > 0) {
+      checkHasRemovedSource = true;
+      for (const rel of linkedCheck.sourceRemovedFiles) {
+        removedSourceFilesSet.add(rel);
+      }
+    }
+    if (existingSourceFiles !== undefined) {
+      for (const inp of linkedCheck.declaredInputs) {
+        if (!existingSourceFiles.has(inp)) {
+          checkHasRemovedSource = true;
+          removedSourceFilesSet.add(inp);
+        }
+      }
+      if (linkedCheck.passage?.sourceFile !== undefined && !existingSourceFiles.has(linkedCheck.passage.sourceFile)) {
+        checkHasRemovedSource = true;
+        removedSourceFilesSet.add(linkedCheck.passage.sourceFile);
+      }
+    }
+    if (checkHasRemovedSource) {
+      removedSourceCheckIds.push(linkedCheck.id);
+    }
+  }
+
+  // Mark existing Answers on affected questions stale without clearing answerSummary or recomputing answerBasis.
+  let nextProject: DraftProject = {
+    ...project,
+    claims: nextClaims,
+    ...(nextGuidance !== undefined ? { guidance: nextGuidance } : {}),
+    updatedAt: now,
+  };
+  const normalizedQuestions = getNormalizedProjectQuestions(nextProject);
+  if (normalizedQuestions.length > 0) {
+    const primaryQuestionId = normalizedQuestions[0]!.id ?? DEFAULT_QUESTION_ID;
+    const affectedQuestionIds = new Set(getClaimQuestionIds(restoredClaim, primaryQuestionId));
+    let anyQuestionMarked = false;
+    const nextQuestions = normalizedQuestions.map((q) => {
+      if (!affectedQuestionIds.has(q.id)) return q;
+      if (q.answerSummary === undefined || q.answerSummary.trim().length === 0) return q;
+      anyQuestionMarked = true;
+      return {
+        ...q,
+        answerStaleReason: "edited" as const,
+        updatedAt: now,
+      };
+    });
+    if (anyQuestionMarked) {
+      nextProject = syncPrimaryQuestionMirrors({
+        ...nextProject,
+        questions: nextQuestions,
+        updatedAt: now,
+      });
+    }
+  }
+
+  return {
+    project: nextProject,
+    restoredClaim,
+    removedGuidanceIds,
+    removedSourceCheckIds,
+    removedSourceFiles: Array.from(removedSourceFilesSet),
   };
 }
 

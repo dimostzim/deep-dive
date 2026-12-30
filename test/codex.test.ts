@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -476,5 +476,49 @@ test("deferred replacement spawn re-validates .agents after tearing down an old 
     assert.equal(sparesAfter.length, 2);
   } finally {
     await slowConn.close();
+  }
+});
+
+test("a run with denyReadFolders uses Codex permissions profile denying home, tmp, boardsFolder, private analysis scratch, and check-run scratch roots while isolating hot spares", async () => {
+  const deniedProjectsDir = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-codex-denied-")));
+  const privateScratchParent = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-codex-scratch-")));
+  const privateAnalysisRoot = path.join(privateScratchParent, "v2-analysis-workspaces");
+  const checkRunsRoot = path.join(privateScratchParent, "v2-check-runs");
+  const externalPythons = await realpath(await mkdtemp(path.join(tmpdir(), "deep-dive-codex-pythons-")));
+  try {
+    await startRun("finish", {
+      runLogFile: path.join(boardFolder, "run-denied.jsonl"),
+      webAccess: true,
+      pythonsFolder: externalPythons,
+      denyReadFolders: [deniedProjectsDir, privateAnalysisRoot, checkRunsRoot, boardFolder, packageCacheFolder],
+    }).done;
+    const args = await readCallArgs();
+    const configs = args.flatMap((arg, index) => (arg === "--config" ? [args[index + 1]!] : []));
+    assert.ok(!args.includes("--sandbox"), "Confined permissions profile replaces legacy --sandbox workspace-write");
+    assert.ok(configs.includes('default_permissions="deep_dive_confined"'));
+    assert.ok(configs.includes("permissions.deep_dive_confined.network={enabled=true}"));
+    const fsConfig = configs.find((c) => c.startsWith("permissions.deep_dive_confined.filesystem="));
+    assert.ok(fsConfig !== undefined, "Expected permissions.deep_dive_confined.filesystem config");
+    assert.ok(fsConfig.includes(`":root"="read"`));
+    assert.ok(fsConfig.includes(`${JSON.stringify(homedir())}="none"`), "Home directory must be denied");
+    assert.ok(fsConfig.includes(`"/tmp"="none"`), "/tmp must be denied");
+    assert.ok(fsConfig.includes(`${JSON.stringify(boardFolder)}="write"`));
+    assert.ok(fsConfig.includes(`${JSON.stringify(packageCacheFolder)}="write"`));
+    assert.ok(fsConfig.includes(`${JSON.stringify(externalPythons)}="read"`));
+    assert.ok(fsConfig.includes(`${JSON.stringify(deniedProjectsDir)}="none"`));
+    assert.ok(fsConfig.includes(`${JSON.stringify(privateAnalysisRoot)}="none"`));
+    assert.ok(fsConfig.includes(`${JSON.stringify(checkRunsRoot)}="none"`));
+    assert.ok(!fsConfig.includes(`${JSON.stringify(boardFolder)}="none"`));
+    assert.ok(!fsConfig.includes(`${JSON.stringify(packageCacheFolder)}="none"`));
+
+    const spares = await waitForSpares(2);
+    const spareArgs = spares[1]!.args;
+    assert.ok(spareArgs.includes("--sandbox"), "Pre-warmed spare must not inherit per-run denyReadFolders");
+  } finally {
+    await Promise.all([
+      rm(deniedProjectsDir, { recursive: true, force: true }),
+      rm(privateScratchParent, { recursive: true, force: true }),
+      rm(externalPythons, { recursive: true, force: true }),
+    ]);
   }
 });

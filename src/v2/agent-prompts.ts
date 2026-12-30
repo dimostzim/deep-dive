@@ -2,12 +2,16 @@
 
 import type { V2SourceInfo } from "./api-types.ts";
 import type { CsvProfile } from "./csv-profile.ts";
-import { effectiveVerdict } from "./evaluator.ts";
+import { resolveEffectiveCheckVerdictForClaim } from "./draft-renderer.ts";
+import { computeSupersededCheckIdsForClaim, effectiveVerdict } from "./evaluator.ts";
 import type { V2WorkstreamSpec } from "./orchestrator.ts";
 import type {
   AuthorStamp,
   Check,
   CheckDesign,
+  CheckRole,
+  Claim,
+  ClaimEvidenceLink,
   DraftProject,
   EvaluatedClaim,
   EvaluatedProject,
@@ -408,6 +412,12 @@ const MAX_PROMPT_CSV_COLUMNS = 60;
 const ANSWER_SUMMARY_STYLE_RULE =
   "2 short plain-English takeaway sentences (~40–50 words max) directly answering the project question and noting the single biggest caveat or gap—NO parenthetical number dumps, confidence intervals, p-values, or raw column names (exact metrics and figures belong in the Findings below)";
 
+const PASSAGE_QUOTE_STYLE_RULE =
+  "Quote complete sentences verbatim from the cited PDF page whenever a sentence contains any contrast, caveat, negation, uncertainty, or qualification (and by default for prose whenever they fit; partial excerpts are allowed only for tables, figure captions, and long sentences without surrounding negation, uncertainty, or contrast cues—any omitted cue in the same sentence marks the passage Inconclusive); never paraphrase inside `passage.quote`, trim away surrounding negation or qualification, or guess page numbers.";
+
+const DESIGN_METADATA_GUIDANCE =
+  "declare `design` (`input_csv`, `value_column`, `comparison`, optional `unit_column`, `group_columns` max 3) and populate optional fields only when applicable: `estimand` (`\"mean-difference\" | \"adjusted\" | \"equivalence\" | \"non-parametric\"` matching the estimator), `claimAssertion` (`\"effect\" | \"no-difference\" | \"equivalence\"` matching the claim), `visit_column` (repeated-measures timepoint column when units recur across visits), `block_column` (randomization block column for blocked permutations, not general subgroup columns), and on `comparison.kind: \"threshold\"` designs only: `comparison.cutoff_param` (exact numeric key in `params`, if not `\"cutoff\"`) and `low_operator` (`\"lt\"` for `< cutoff` or `\"le\"` for `<= cutoff`)";
+
 /**
  * Formats profiled CSV columns into a compact JSON-serializable summary for prompts,
  * capping wide tables so genomics matrices do not overflow prompt budgets.
@@ -459,6 +469,12 @@ function collectDesignColumns(design: CheckDesign | undefined): string[] {
   }
   if (design.unit_column !== undefined) {
     cols.add(design.unit_column);
+  }
+  if (design.visit_column !== undefined) {
+    cols.add(design.visit_column);
+  }
+  if (design.block_column !== undefined) {
+    cols.add(design.block_column);
   }
   for (const groupCol of design.group_columns ?? []) {
     cols.add(groupCol);
@@ -688,6 +704,7 @@ export function createIntakePrompt(
           ]),
       "",
       "Rules:",
+      `- ${PASSAGE_QUOTE_STYLE_RULE}`,
       "- Report only what is directly supported by the source files; never invent synthetic statistics.",
       "- Respect all scientist `guidance` notes and do not repeat proposals already rejected in `rejectedChangeNotes`.",
     ].join("\n");
@@ -710,7 +727,7 @@ export function createIntakePrompt(
       `6. Set \`answerSummary\` in \`proposal.json\` to ${ANSWER_SUMMARY_STYLE_RULE}.`,
       "",
       "Rules:",
-      "- Quote passages verbatim from the PDF page cited; never paraphrase inside `passage.quote` or guess page numbers.",
+      `- ${PASSAGE_QUOTE_STYLE_RULE}`,
       "- Report only what is directly supported by the files; mark gaps as unknown rather than guessing.",
       "- Respect all scientist `guidance` notes and do not repeat proposals already rejected in `rejectedChangeNotes`.",
     ].join("\n");
@@ -725,8 +742,9 @@ export function createIntakePrompt(
     "",
     "Tasks:",
     "1. Inspect each source file factually: experimental design or provenance, columns/variables, units, sample or cohort identifiers, and obvious caveats or missingness.",
-    "2. Propose 2 to 3 concise, falsifiable factual observation claims directly addressing the project question, each backed by a primary data check (and cited passage checks where papers add context or cross-checks). Keep each claim's `proposedText` to ONE short, plain-language sentence (ideally under 25 words) with NO parenthetical metric dumps, CI lists, or table references—put detailed numbers in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a finding already supported by a check. Align `result.verdict` (and any `predicts`) strictly with the linked claim's own wording (not the research question): for null/descriptive findings, state what the data showed with `verdict: \"supports\"` rather than pairing `verdict: \"contradicts\"` with null-result prose.",
-    "   - Whenever a primary data check compares two groups or a numeric threshold on a source CSV or TSV, declare a valid `design` object on the check (`input_csv`, `value_column`, `comparison`, optional `unit_column` and `group_columns`) so deterministic robustness checks can run automatically.",
+    "2. Propose 2 to 3 concise, falsifiable factual observation claims directly addressing the project question, each backed by at least one `role: \"primary\"` (or `\"replication\"`) data check (never link a direct measurement finding with only auxiliary `\"context\"`/`\"control\"`/`\"break-it\"` roles; use cited passage checks where papers add context or cross-checks). Keep each claim's `proposedText` to ONE short, plain-language sentence (ideally under 25 words) with NO parenthetical metric dumps, CI lists, or table references—put detailed numbers in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a finding already supported by a check. Align `result.verdict` (and any `predicts`) strictly with the linked claim's own wording (not the research question): for null/descriptive findings, state what the data showed with `verdict: \"supports\"` rather than pairing `verdict: \"contradicts\"` with null-result prose.",
+    `   - Whenever a primary data check compares two groups or a numeric threshold on a source CSV or TSV, ${DESIGN_METADATA_GUIDANCE} so deterministic robustness checks can run accurately.`,
+    "   - Set `evidenceSourceKind` to `\"simulation\"` or `\"published-values\"` for scripts without measured data file inputs (or calculations on transcribed published values); leave `\"measured\"` (default) strictly for empirical analyses of measured data tables. Never set `refutesClaimOnFailure: true` on agent checks.",
     "   - Report finite `metrics`, confidence `intervals` where applicable, and render a figure to `out/figure.svg` (or `out/figure.png`).",
     "3. Where the question benefits from mechanistic explanations, propose a coherent rival set (`proposedCompetingGroupId`) of at least 2 competing hypotheses (`proposedExplainsClaimId`) explaining the SAME observation under the SAME conditions:",
     "   - Every causal explanation MUST specify EITHER `proposedMechanismColumn` OR `proposedNeedsData` (never both, never neither).",
@@ -737,6 +755,7 @@ export function createIntakePrompt(
     `5. Set \`answerSummary\` in \`proposal.json\` to ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "",
     "Rules:",
+    `- ${PASSAGE_QUOTE_STYLE_RULE}`,
     "- Report only what is directly supported by the files; mark gaps as unknown rather than guessing.",
     "- Every quantitative claim must bind its reported numbers to check metrics via live value references rather than unlinked prose numbers.",
     "- Respect all scientist `guidance` notes and do not repeat proposals already rejected in `rejectedChangeNotes`.",
@@ -848,7 +867,8 @@ export function createBreakItPrompt(
     "5. Alternative explanations or contradicting evidence in the declared project sources or cited literature.",
     "",
     "Output expectations:",
-    "- Propose concrete, reproducible Break-It checks (data checks with explicit parameters or verified verbatim passage checks) targeting the sharpest failure mode.",
+    `- Propose concrete, reproducible Break-It checks (data checks with explicit parameters or verified verbatim passage checks) targeting the sharpest failure mode. ${PASSAGE_QUOTE_STYLE_RULE}`,
+    "- For `role: \"break-it\"` or `role: \"control\"` checks auditing a specific primary/replication check, set `targetCheckId` to that audited primary's ID and run on at least one of its verified measured data files (untargeted stress tests remain valid when they share a verified measured input file with an active supporting primary).",
     "- If the current project files do NOT contain the measurements needed to test this hypothesis or challenge this finding, do NOT fake a test or invent a weak proxy — instead propose a `reword-claim` (or `add-claim`) setting `proposedNeedsData` (10 to 300 characters) to the exact missing measurement.",
     ...(isPapersOnly
       ? [
@@ -953,8 +973,61 @@ export function createRivalsPrompt(
     "4. If two or more rivals in the same competing group predict on the same check, their `predicts` ranges on the same metric must NOT overlap (including against existing claims in that group).",
     "5. Set `proposedRelevanceRole` (`\"direct\" | \"alternative\" | \"limitation\" | \"background\"`) and `proposedRelevanceNote` (1 concise line) on each proposed hypothesis.",
     "6. Report confidence `intervals` on signature checks and render a figure to `out/figure.svg` (or `out/figure.png`).",
-    "7. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
+    `7. Whenever citing a paper via a \`kind: "passage"\` check: ${PASSAGE_QUOTE_STYLE_RULE}`,
+    "8. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
+}
+
+export interface TargetClaimEvidenceSummary {
+  checkId: string;
+  role: Check["role"];
+  kind?: Check["kind"];
+  verdict?: Check["verdict"];
+  direction?: ClaimEvidenceLink["direction"];
+  predicts?: ClaimEvidenceLink["predicts"];
+  hasDesign?: boolean;
+  isStale?: boolean;
+  sourceRemoved?: boolean;
+  targetCheckId?: string;
+  supersedesCheckId?: string;
+}
+
+export function summarizeTargetClaimEvidence(
+  targetClaim: EvaluatedClaim | Claim,
+  project: DraftProject,
+  evaluated?: EvaluatedProject,
+): TargetClaimEvidenceSummary[] {
+  const claim = "claim" in targetClaim ? targetClaim.claim : targetClaim;
+  const supersededIds =
+    evaluated !== undefined
+      ? computeSupersededCheckIdsForClaim(claim, project.checks, evaluated.checkFreshness)
+      : "supersededCheckIds" in targetClaim && Array.isArray(targetClaim.supersededCheckIds)
+        ? new Set(targetClaim.supersededCheckIds)
+        : computeSupersededCheckIdsForClaim(claim, project.checks, {});
+  return claim.evidence
+    .filter((link) => !supersededIds.has(link.checkId))
+    .map((link) => {
+      const check = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+      const isStale =
+        evaluated?.checkFreshness[link.checkId]?.isStale === true || check?.verdict === "stale";
+      const sourceRemoved = (check?.sourceRemovedFiles?.length ?? 0) > 0;
+      const claimEffectiveVerdict =
+        check !== undefined
+          ? resolveEffectiveCheckVerdictForClaim(claim, check, project.claims, link)
+          : undefined;
+      return {
+        checkId: link.checkId,
+        role: link.role,
+        ...(check !== undefined ? { kind: check.kind, verdict: claimEffectiveVerdict } : {}),
+        ...(link.direction !== undefined ? { direction: link.direction } : {}),
+        ...(link.predicts !== undefined ? { predicts: link.predicts } : {}),
+        ...(check?.kind === "data" ? { hasDesign: check.design !== undefined } : {}),
+        ...(isStale ? { isStale: true } : {}),
+        ...(sourceRemoved ? { sourceRemoved: true } : {}),
+        ...(check?.targetCheckId !== undefined ? { targetCheckId: check.targetCheckId } : {}),
+        ...(check?.supersedesCheckId !== undefined ? { supersedesCheckId: check.supersedesCheckId } : {}),
+      };
+    });
 }
 
 function buildCompactProjectContextPayload(
@@ -1010,16 +1083,74 @@ function buildCompactProjectContextPayload(
     payload.reusableChecks = context.reusableChecks;
   }
 
+  const failedOrStaleById = new Map<
+    string,
+    {
+      id: string;
+      kind: Check["kind"];
+      verdict: Check["verdict"];
+      isStale: boolean;
+      targetCheckId?: string;
+      links: Array<{ claimId: string; role: CheckRole }>;
+    }
+  >();
+  for (const evalClaim of evaluated.claims) {
+    if (evalClaim.claim.retiredAt !== undefined) continue;
+    const superseded = computeSupersededCheckIdsForClaim(
+      evalClaim.claim,
+      project.checks,
+      evaluated.checkFreshness,
+    );
+    for (const link of evalClaim.claim.evidence) {
+      if (superseded.has(link.checkId)) continue;
+      const check = Object.hasOwn(project.checks, link.checkId) ? project.checks[link.checkId] : undefined;
+      if (!check) continue;
+      const freshness = Object.hasOwn(evaluated.checkFreshness, check.id)
+        ? evaluated.checkFreshness[check.id]
+        : undefined;
+      const isStale = freshness ? freshness.isStale : check.verdict === "stale";
+      const isFailed = check.verdict === "failed";
+      const isSourceRemoved = check.sourceRemovedFiles !== undefined && check.sourceRemovedFiles.length > 0;
+      if (!isFailed && !isStale && !isSourceRemoved) continue;
+      let entry = failedOrStaleById.get(check.id);
+      if (!entry) {
+        entry = {
+          id: check.id,
+          kind: check.kind,
+          verdict: check.verdict,
+          isStale,
+          ...(check.targetCheckId !== undefined ? { targetCheckId: check.targetCheckId } : {}),
+          links: [],
+        };
+        failedOrStaleById.set(check.id, entry);
+      }
+      if (!entry.links.some((l) => l.claimId === evalClaim.claim.id && l.role === link.role)) {
+        entry.links.push({ claimId: evalClaim.claim.id, role: link.role });
+      }
+    }
+  }
+  if (failedOrStaleById.size > 0) {
+    payload.failedOrStaleChecks = Array.from(failedOrStaleById.values()).map((entry) => ({
+      id: entry.id,
+      kind: entry.kind,
+      verdict: entry.verdict,
+      ...(entry.isStale ? { isStale: true } : {}),
+      ...(entry.targetCheckId !== undefined ? { targetCheckId: entry.targetCheckId } : {}),
+      links: entry.links,
+    }));
+  }
+
   if (targetClaim !== undefined) {
     payload.targetClaim = {
       id: targetClaim.claim.id,
-      text: targetClaim.renderedText,
+      text: targetClaim.claim.text,
+      ...(targetClaim.renderedText !== targetClaim.claim.text ? { renderedText: targetClaim.renderedText } : {}),
       primaryStatus: targetClaim.primaryStatus,
       predicates: targetClaim.predicates,
       isCompeting: targetClaim.isCompeting,
       hasUnknownIndependence: targetClaim.hasUnknownIndependence,
       ...(targetClaim.claim.needsData !== undefined ? { needsData: targetClaim.claim.needsData } : {}),
-      evidence: targetClaim.claim.evidence,
+      evidence: summarizeTargetClaimEvidence(targetClaim, project, evaluated),
     };
   }
   if (csvProfiles.length > 0) {
@@ -1071,13 +1202,17 @@ export function createAskPrompt(
     JSON.stringify(contextPayload, null, 2),
     "",
     "Guidelines:",
-    "- Keep each proposed finding concise (1 plain sentence, at most 3 numbers, bound via live value references for data checks) and set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) plus `proposedRelevanceNote` (1 line).",
+    "- Keep each proposed finding concise (1 plain sentence, at most 3 numbers, bound via live value references for data checks), link every direct measurement finding with at least one `role: \"primary\"` (or `\"replication\"`) check, tag zero-input simulations or published-value scripts with `evidenceSourceKind: \"simulation\" | \"published-values\"`, and set `proposedRelevanceRole` (`\"direct\" | \"limitation\" | \"alternative\" | \"background\"`) plus `proposedRelevanceNote` (1 line).",
     "- If the current project files do NOT contain the measurements needed to test a hypothesis or answer this request quantitatively, do NOT fake a test — propose a `reword-claim` or `add-claim` setting `proposedNeedsData` (10 to 300 characters) to the exact missing measurement.",
     ...(isPapersOnly
       ? [
-          "- Because there are no CSV/TSV data files, do NOT write Python scripts over hand-transcribed numbers from PDF tables unless the scientist explicitly requested a quantitative comparison of published values. Use verified verbatim `kind: \"passage\"` checks.",
+          `- Because there are no CSV/TSV data files, do NOT write Python scripts over hand-transcribed numbers from PDF tables unless the scientist explicitly requested a quantitative comparison of published values. Use verified verbatim \`kind: "passage"\` checks. ${PASSAGE_QUOTE_STYLE_RULE}`,
         ]
-      : []),
+      : [
+          `- Whenever citing a paper via a \`kind: "passage"\` check: ${PASSAGE_QUOTE_STYLE_RULE}`,
+        ]),
+    "- When retrying or replacing a failed or stale check (listed in `failedOrStaleChecks` with its claim IDs and roles) with a new check of the same kind and role, set `supersedesCheckId` to the replaced check's ID so the old failure/staleness is superseded without deleting history. When an agent script replaces a failed or stale built-in deterministic stress test, its `result.json` must also emit `details.break_it_kind` matching the superseded test (`\"label-permutation\"`, `\"leave-one-group-out\"`, `\"subgroup-reversal\"`, `\"cutoff-sweep\"`, `\"duplicate-rows\"`, or `\"negative-control\"`).",
+    "- When a primary or replication check has lost its structured `design` (for example after an unknown parameter edit) or linked stress tests are stuck stale against an obsolete target that cannot be rerun in place, add a replacement primary/replication check with a complete `design`, propose a `reword-claim` updating every live value reference from the obsolete check to the replacement check, and propose `remove-evidence` tracked changes for the obsolete primary/replication check and every obsolete stress test targeting it so the scientist can accept the wording update and removals via **Use this** (wording update first, then removals) and run fresh stress tests.",
     `- Update \`answerSummary\` in \`proposal.json\` if the new evidence sharpens the direct answer: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
     "- Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
@@ -1121,11 +1256,12 @@ export function createHypothesisPrompt(
     "3. Test the hypothesis honestly against the current project sources:",
     ...(isPapersOnly
       ? [
-          "   - Because there are no local CSV/TSV data tables, do NOT write Python scripts over hand-copied PDF numbers; use verified verbatim `kind: \"passage\"` checks where papers address the hypothesis, and set `proposedNeedsData` (10 to 300 characters) naming the exact missing measurement whenever the papers cannot decide between the competing hypotheses.",
+          `   - Because there are no local CSV/TSV data tables, do NOT write Python scripts over hand-copied PDF numbers; use verified verbatim \`kind: "passage"\` checks where papers address the hypothesis, and set \`proposedNeedsData\` (10 to 300 characters) naming the exact missing measurement whenever the papers cannot decide between the competing hypotheses. ${PASSAGE_QUOTE_STYLE_RULE}`,
         ]
       : [
           "   - If the current CSV/TSV tables contain the required measurements, write a reproducible Python check reporting confidence `intervals` and non-overlapping `predicts` ranges for the competing hypotheses, plus a figure (`out/figure.svg`).",
           "   - If the current project files do NOT contain the measurements needed to test the hypothesis, do NOT fake a test — set `proposedNeedsData` (10 to 300 characters) to the exact missing measurement.",
+          `   - Whenever citing a paper via a \`kind: "passage"\` check: ${PASSAGE_QUOTE_STYLE_RULE}`,
         ]),
     "4. Respect all scientist `guidance` notes and avoid repeating proposals rejected in `rejectedChangeNotes`.",
   ].join("\n");
@@ -1150,7 +1286,7 @@ export function createPapersComparisonPrompt(
     JSON.stringify(contextPayload, null, 2),
     "",
     "Tasks:",
-    "1. Do NOT write Python scripts over hand-transcribed numbers from PDF tables. Use `kind: \"passage\"` checks with exact verbatim quotes and accurate page numbers.",
+    `1. Do NOT write Python scripts over hand-transcribed numbers from PDF tables. Use \`kind: "passage"\` checks with exact verbatim quotes and accurate page numbers. ${PASSAGE_QUOTE_STYLE_RULE}`,
     "2. For each active claim, inspect other papers that have not yet been cited on that claim:",
     "   - Attach verified `kind: \"passage\"` checks with `verdict: \"supports\"` when another paper independently corroborates the claim, or `verdict: \"contradicts\"` when another paper reports conflicting results, null effects, or opposite direction.",
     "   - If papers disagree because of differing assays, cohorts, or conditions, explain the methodological conflict clearly and propose a `reword-claim` or competing hypothesis with `proposedNeedsData` naming the exact experiment or dataset needed to resolve the disagreement.",
@@ -1194,10 +1330,10 @@ export function createReadNewSourcesPrompt(
     "1. Prioritize testing open hypotheses — especially claims with `needsData`, competing hypotheses, or `untested`/`observed` claims — against `newlyAddedSources`. Whenever `newlyAddedSources` corroborate, refine, or challenge an existing claim in `activeClaims`, attach your check directly to that existing claim ID via `targetLinks` / `targetClaimIds` rather than creating a duplicate Finding.",
     ...(hasNewTabular
       ? [
-          "2. For newly added CSV/TSV files, write runnable Python checks (`declaredInputs` referencing the new table) with finite `metrics`, confidence `intervals`, `design` metadata where applicable, and figures (`out/figure.svg`). If a new table supplies measurements previously listed in `needsData`, link the check and propose a `reword-claim` with `proposedNeedsData: \"\"` to clear the resolved requirement.",
+          `2. For newly added CSV/TSV files, write runnable Python checks (\`declaredInputs\` referencing the new table) with finite \`metrics\`, confidence \`intervals\`, figures (\`out/figure.svg\`), and where comparing two groups or a numeric threshold ${DESIGN_METADATA_GUIDANCE}. If a new table supplies measurements previously listed in \`needsData\`, link the check and propose a \`reword-claim\` with \`proposedNeedsData: ""\` to clear the resolved requirement. For any cited PDF \`kind: "passage"\` checks: ${PASSAGE_QUOTE_STYLE_RULE}`,
         ]
       : [
-          "2. For newly added PDF papers, extract verified verbatim `kind: \"passage\"` checks (`sourceFile`, `page`, exact verbatim `quote`) and do NOT write Python scripts over hand-copied PDF numbers.",
+          `2. For newly added PDF papers, extract verified verbatim \`kind: "passage"\` checks (\`sourceFile\`, \`page\`, exact verbatim \`quote\`) and do NOT write Python scripts over hand-copied PDF numbers. ${PASSAGE_QUOTE_STYLE_RULE}`,
         ]),
     "3. Propose new concise 1-sentence findings (at most 3 numbers, with `proposedRelevanceRole` and `proposedRelevanceNote`) only where the new source(s) contribute distinct, question-relevant evidence not already captured by existing claims.",
     `4. Update \`answerSummary\` in \`proposal.json\` if the new source(s) change the answer: write ${ANSWER_SUMMARY_STYLE_RULE}.`,
@@ -1387,12 +1523,12 @@ export function createSearchAnalysisPrompt(
     "Tasks:",
     ...(hasFetchedPaper
       ? [
-          "- For fetched PDF papers (`kind: \"paper\"`): extract verified `kind: \"passage\"` checks with exact verbatim quotes copied from the PDF text and accurate `page` numbers (`passage.sourceFile: \"fetched/<name>\"`). Unverified quotes from fetched PDFs are strictly rejected. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
+          `- For fetched PDF papers (\`kind: "paper"\`): extract verified \`kind: "passage"\` checks with exact verbatim quotes copied from the PDF text and accurate \`page\` numbers (\`passage.sourceFile: "fetched/<name>"\`). ${PASSAGE_QUOTE_STYLE_RULE} Unverified quotes from fetched PDFs are strictly rejected. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.`,
         ]
       : []),
     ...(hasFetchedTable
       ? [
-          "- For fetched CSV/TSV tables (`kind: \"table\"`): write reproducible Python `kind: \"data\"` checks reading `sources/fetched/<name>` (`declaredInputs: [\"fetched/<name>\"]`) with finite `metrics`, confidence `intervals`, `design` metadata where applicable, and a figure (`out/figure.svg`). If a fetched table resolves a claim's `needsData`, propose a `reword-claim` with `proposedNeedsData: \"\"` to clear it.",
+          `- For fetched CSV/TSV tables (\`kind: "table"\`): write reproducible Python \`kind: "data"\` checks reading \`sources/fetched/<name>\` (\`declaredInputs: ["fetched/<name>"]\`) with finite \`metrics\`, confidence \`intervals\`, a figure (\`out/figure.svg\`), and where comparing two groups or a numeric threshold ${DESIGN_METADATA_GUIDANCE}. If a fetched table resolves a claim's \`needsData\`, propose a \`reword-claim\` with \`proposedNeedsData: ""\` to clear it.`,
         ]
       : []),
     "- Keep-only-if-used rule: only cite a newly fetched file if it genuinely provides relevant evidence for the question or target claim. If a downloaded file turns out to be off-topic or unhelpful, leave it uncited (return `checks: []`, `changes: []` if none are useful) so it is discarded automatically.",
@@ -1524,6 +1660,8 @@ export function createWorkerTaskPrompt(
   context: PromptContextOptions & {
     targetClaimId?: string;
     targetClaimText?: string;
+    targetClaimRawText?: string;
+    targetClaimEvidence?: readonly TargetClaimEvidenceSummary[];
     targetTestRole?: PlannedTestRole;
     isStressTest?: boolean;
   } = {},
@@ -1534,6 +1672,12 @@ export function createWorkerTaskPrompt(
   const isPapersOnlyWorker =
     workstream.kind === "papers" || (csvProfiles.length === 0 && !hasNonPdfSourceFiles(sourceFiles));
   const targetClaimId = context.targetClaimId;
+  const projectTargetClaim =
+    targetClaimId !== undefined ? project.claims.find((c) => c.id === targetClaimId) : undefined;
+  const resolvedTargetRawText = context.targetClaimRawText ?? projectTargetClaim?.text;
+  const resolvedTargetEvidence =
+    context.targetClaimEvidence ??
+    (projectTargetClaim !== undefined ? summarizeTargetClaimEvidence(projectTargetClaim, project) : undefined);
   const explicitTargetRole: PlannedTestRole | undefined = context.targetTestRole ?? workstream.role;
   const runtimeNote = formatRuntimeNote(context.runtimeDescription);
 
@@ -1555,8 +1699,20 @@ export function createWorkerTaskPrompt(
       ? {
           targetClaim: {
             id: targetClaimId,
-            ...(context.targetClaimText !== undefined ? { text: context.targetClaimText } : {}),
+            ...(resolvedTargetRawText !== undefined
+              ? {
+                  text: resolvedTargetRawText,
+                  ...(context.targetClaimText !== undefined && context.targetClaimText !== resolvedTargetRawText
+                    ? { renderedText: context.targetClaimText }
+                    : {}),
+                }
+              : context.targetClaimText !== undefined
+                ? { text: context.targetClaimText }
+                : {}),
             ...(explicitTargetRole !== undefined ? { role: explicitTargetRole } : {}),
+            ...(resolvedTargetEvidence !== undefined && resolvedTargetEvidence.length > 0
+              ? { evidence: resolvedTargetEvidence }
+              : {}),
           },
         }
       : {}),
@@ -1592,10 +1748,10 @@ export function createWorkerTaskPrompt(
             ? `TARGET MODE (strictly enforced): You are testing existing claim \`"${targetClaimId}"\` with assigned evidence role \`"${explicitTargetRole}"\`.`
             : `TARGET MODE (strictly enforced): You are testing existing claim \`"${targetClaimId}"\`. Choose the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates.`,
           explicitTargetRole !== undefined
-            ? `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${explicitTargetRole}" }]\` (use \`"primary"\` for the main test, or \`"break-it"\` / \`"control"\` for subgroup, ablation, sensitivity, or control tests so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it).`
-            : `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "<primary|control|break-it>" }]\` (choose \`"primary"\` for the main test, \`"control"\` for positive/negative controls, or \`"break-it"\` for subgroup, ablation, or sensitivity checks so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it).`,
-          `- Do NOT create duplicate \`add-claim\` cards restating \`"${targetClaimId}"\`, and do NOT propose \`reword-claim\` or \`retire-claim\` on \`"${targetClaimId}"\` (a final synthesis pass updates wording/summary once all parallel tests land).`,
-          `- Leave \`changes: []\` unless you uncover a genuinely separate side discovery, in which case emit AT MOST ONE \`add-claim\` linked via \`proposedExplainsClaimId: "${targetClaimId}"\`.`,
+            ? `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${explicitTargetRole}" }]\` (use \`"primary"\` for the main test, or \`"break-it"\` / \`"control"\` for subgroup, ablation, sensitivity, or control tests so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it). For \`"break-it"\` / \`"control"\` checks auditing a specific primary check, set \`targetCheckId\` to that primary's ID and run on at least one of its verified measured input files (untargeted tests remain valid when they share a verified measured input with an active primary).`
+            : `- Attach EVERY check directly to \`"${targetClaimId}"\` using \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "<primary|control|break-it>" }]\` (choose \`"primary"\` for the main test, \`"control"\` for positive/negative controls, or \`"break-it"\` for subgroup, ablation, or sensitivity checks so subgroup fragility downgrades the Finding to Fragile instead of falsely rejecting it). For \`"break-it"\` / \`"control"\` checks auditing a specific primary check, set \`targetCheckId\` to that primary's ID and run on at least one of its verified measured input files (untargeted tests remain valid when they share a verified measured input with an active primary).`,
+          `- Do NOT create duplicate \`add-claim\` cards restating \`"${targetClaimId}"\`, and do NOT propose unrelated \`reword-claim\` or \`retire-claim\` edits on \`"${targetClaimId}"\`.`,
+          `- Leave \`changes: []\` except for: (a) recovery \`reword-claim\` (migrating live value references to a newly introduced replacement check) or \`remove-evidence\` (removing a stale, obsolete, design-less, or replaced check) on \`"${targetClaimId}"\`, or (b) at most one genuinely separate side discovery (\`add-claim\` linked via \`proposedExplainsClaimId: "${targetClaimId}"\`).`,
           ...(context.isStressTest === true
             ? [
                 "- Adversarial stress-test: try to falsify or expose hidden fragility in the target claim. If the claim genuinely withstands rigorous scrutiny, report verdict `\"supports\"` honestly.",
@@ -1616,7 +1772,7 @@ export function createWorkerTaskPrompt(
     "Tasks:",
     ...(isPapersOnlyWorker
       ? [
-          "1. Produce 1 to 2 verified `kind: \"passage\"` checks with exact verbatim quotes copied from the PDF text and accurate `page` numbers addressing your assigned workstream.",
+          `1. Produce 1 to 2 verified \`kind: "passage"\` checks with exact verbatim quotes copied from the PDF text and accurate \`page\` numbers addressing your assigned workstream. ${PASSAGE_QUOTE_STYLE_RULE}`,
           "2. Do NOT write Python scripts over hand-transcribed numbers from PDF tables.",
           ...(targetClaimId !== undefined
             ? [
@@ -1631,20 +1787,20 @@ export function createWorkerTaskPrompt(
       : [
           targetClaimId !== undefined
             ? explicitTargetRole !== undefined
-              ? `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "${explicitTargetRole}"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`
-              : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role\` to the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates (reserve \`role: "context"\` strictly for auxiliary background excerpts).`
-            : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "primary"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts).`,
+              ? `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "${explicitTargetRole}"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts). ${PASSAGE_QUOTE_STYLE_RULE}`
+              : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role\` to the appropriate evidence role (\`"primary"\`, \`"control"\`, or \`"break-it"\`) matching what this test evaluates (reserve \`role: "context"\` strictly for auxiliary background excerpts). ${PASSAGE_QUOTE_STYLE_RULE}`
+            : `1. Produce 1 to 2 focused, reproducible Python \`kind: "data"\` checks (plus verified PDF \`passage\` checks only if directly needed for comparison) addressing ONLY your assigned workstream. Set \`role: "primary"\` on your main check (reserve \`role: "context"\` strictly for auxiliary background excerpts). ${PASSAGE_QUOTE_STYLE_RULE}`,
           targetClaimId !== undefined || context.isFollowUp === true
             ? "2. RUNTIME BUDGET & CLEAN PLOTS: Use fast interpretable checks (`n_jobs=1`, <45 s) when sufficient, OR when this targeted or follow-up test requires a deeper model or specialized library, deeper follow-up models and external tools are explicitly allowed within the 300 s hard timeout—for example, a PyTorch CNN using `mps`/`cuda`/`cpu` device fallback via `environment: { pipPackages: [\"torch\"], verifyTolerance: 0.02 }`, or alignment/specialized bioinformatics tools via `environment: { condaPackages: [\"bioconda::...\"] }`. Emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips."
             : "2. RUNTIME BUDGET & CLEAN PLOTS: Keep each first-pass Python script fast and interpretable—target under 45 seconds on CPU with `n_jobs=1`. Focus on data audits, confounders, leakage checks, stratified ablations, and fast interpretable baselines using the base scientific stack (`numpy`, `pandas`, `scipy`, `matplotlib`, `scikit-learn`, `statsmodels`, `biopython`); do NOT train neural networks, CNNs, or run huge grid searches on the first pass. Emit `<out>/figure.svg`, finite `metrics`, and keyed `table` summaries. Keep plots publication-clean: NO suptitles, subtitles, footnotes, or caption paragraphs baked inside the figure; use short panel labels, clear axis titles, and `bbox_inches=\"tight\"` so text never clips.",
           ...(targetClaimId !== undefined
             ? [
                 explicitTargetRole !== undefined
-                  ? `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${explicitTargetRole}" }]\` rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` unless emitting at most 1 genuinely separate side discovery.`
-                  : `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "<primary|control|break-it>" }]\` choosing the role matching what this test evaluates, rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` unless emitting at most 1 genuinely separate side discovery.`,
+                  ? `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "${explicitTargetRole}" }]\` rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` except for side discoveries (at most 1) and recovery \`reword-claim\` / \`remove-evidence\` proposals replacing a stale, obsolete, or design-less check on \`"${targetClaimId}"\`.`
+                  : `3. Attach every check directly to \`"${targetClaimId}"\` via \`targetLinks: [{ "claimId": "${targetClaimId}", "role": "<primary|control|break-it>" }]\` choosing the role matching what this test evaluates, rather than creating duplicate \`add-claim\` cards. Leave \`changes: []\` except for side discoveries (at most 1) and recovery \`reword-claim\` / \`remove-evidence\` proposals replacing a stale, obsolete, or design-less check on \`"${targetClaimId}"\`.`,
               ]
             : [
-                "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) backed by your checks. Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no parenthetical CI dumps or table citations) binding any headline number with a live value reference (`{{checkId:metric}}`) and putting full breakdowns in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a supported finding. Align `result.verdict` (and any `predicts`) strictly with the linked claim's own wording (not the overarching question): for confirmed null/negative findings, state what the data showed with `verdict: \"supports\"` (and matching `predicts` or none); use `verdict: \"contradicts\"` ONLY when the claim's prose states the positive hypothesis being refuted.",
+                "3. Propose 1 to 2 crisp, question-relevant findings (`add-claim`) backed by at least one `role: \"primary\"` (or `\"replication\"`) check for every direct measurement finding (never auxiliary-only `\"context\"`/`\"control\"`/`\"break-it\"` links). Write each `proposedText` as ONE short plain-language sentence (under ~25 words, no parenthetical CI dumps or table citations) binding any headline number with a live value reference (`{{checkId:metric}}`) and putting full breakdowns in check `metrics` and `table`. NEVER attach `proposedNeedsData` to a supported finding. Align `result.verdict` (and any `predicts`) strictly with the linked claim's own wording (not the overarching question): for confirmed null/negative findings, state what the data showed with `verdict: \"supports\"` (and matching `predicts` or none); use `verdict: \"contradicts\"` ONLY when the claim's prose states the positive hypothesis being refuted.",
               ]),
         ]),
     `- Use unique check IDs prefixed with your workstream slug (for example, \`chk-${workstream.id}-...\`) so they never collide with sibling workers.`,
@@ -1741,7 +1897,7 @@ export function createWaveSynthesisPrompt(
   if (options.targetClaim !== undefined && options.allowTargetReword !== false) {
     stepNum += 1;
     extraSteps.push(
-      `${stepNum}. OPTIONAL \`refinedTargetClaimText\`: if target claim \`"${options.targetClaim.claim.id}"\` was phrased as a rough hypothesis and should be tightened once into a crisp 1-sentence finding grounded in its landed checks, provide \`refinedTargetClaimText\`; otherwise omit it.`,
+      `${stepNum}. OPTIONAL \`refinedTargetClaimText\`: if target claim \`"${options.targetClaim.claim.id}"\` was phrased as a rough hypothesis and should be tightened into a crisp 1-sentence finding grounded in its landed checks, provide \`refinedTargetClaimText\` (queued as a pending suggestion for scientist review); otherwise omit it.`,
     );
   }
 

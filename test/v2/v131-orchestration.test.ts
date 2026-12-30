@@ -234,7 +234,7 @@ test("briefing.ts scrubs all {{...}} placeholders, produces scientific oneSenten
     const emptyUnit = {
       unitKind: "global" as const,
       unitIds: ["S1"],
-      inputHashes: [],
+      inputHashes: ["h-assay"],
       derivedFromHashes: [],
       cohortIds: [],
       rowFingerprintCounts: {},
@@ -245,7 +245,8 @@ test("briefing.ts scrubs all {{...}} placeholders, produces scientific oneSenten
       pythonVersion: "Python 3.12.0",
       scriptHash: "s1",
       paramsHash: "p1",
-      inputHashes: {},
+      inputHashes: { "assay.csv": "h-assay" },
+      inputFileKinds: { "assay.csv": "tabular" as const },
       resultHash: "r1",
       exitCode: 0,
       durationMs: 10,
@@ -259,7 +260,7 @@ test("briefing.ts scrubs all {{...}} placeholders, produces scientific oneSenten
       verdict: "supports",
       summary: "Mean diff is {{chk-ok:mean_diff:.1f}} (missing: {{chk-missing:foo}}).",
       dataUnit: emptyUnit,
-      declaredInputs: [],
+      declaredInputs: ["assay.csv"],
       result: {
         verdict: "supports",
         summary: "Mean diff is {{chk-ok:mean_diff:.1f}}.",
@@ -569,7 +570,6 @@ test("HTTP routes: blank question -> overview/suggestions -> question/select -> 
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [mockClaude],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -1462,17 +1462,30 @@ test("F3 regressions: strict detectAskWebSearchIntent, briefing grammar & {{ scr
       summary: "Needs additional cohort {{chk-missing:x}}.",
       dataUnit: {
         unitIds: [],
-        inputHashes: [],
+        inputHashes: ["h-needs"],
         derivedFromHashes: [],
         cohortIds: [],
         rowFingerprintCounts: {},
       },
-      declaredInputs: [],
+      declaredInputs: ["cohort.csv"],
       result: {
         verdict: "inconclusive",
         summary: "Insufficient sample size.",
         metrics: {},
         needsData: "Requires replication table {{chk-missing:n",
+      },
+      lastRun: {
+        command: "python3",
+        args: ["script.py"],
+        pythonVersion: "Python 3.12.0",
+        scriptHash: "s-needs",
+        paramsHash: "p-needs",
+        inputHashes: { "cohort.csv": "h-needs" },
+        inputFileKinds: { "cohort.csv": "tabular" },
+        resultHash: "r-needs",
+        exitCode: 0,
+        durationMs: 10,
+        ranAt: now,
       },
       authoredBy: { actor: "agent" },
       createdAt: now,
@@ -1484,8 +1497,9 @@ test("F3 regressions: strict detectAskWebSearchIntent, briefing grammar & {{ scr
       claims: [
         {
           id: "claim-n1",
-          text: "Mechanism A holds with {{chk-missing:val",
-          evidence: [{ checkId: "chk-needs", role: "primary" }],
+          text: "Mechanism A holds once replication cohort is collected.",
+          needsData: "Requires replication table {{chk-missing:n",
+          evidence: [{ checkId: "chk-needs", role: "context" }],
           authoredBy: { actor: "agent" },
           createdAt: now,
           updatedAt: now,
@@ -1591,7 +1605,6 @@ test("F3 regressions: strict detectAskWebSearchIntent, briefing grammar & {{ scr
       settingsFile: path.join(dataFolder, "settings.json"),
       rendererFolder,
       agentPrograms: [mockAgent],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -1744,21 +1757,32 @@ test("F3 regressions: strict detectAskWebSearchIntent, briefing grammar & {{ scr
     assert.equal(qSelect.status, 200);
     assert.equal(qSelect.body.answerSummary, undefined, "POST /question/select must clear answerSummary");
 
-    // Re-seed answerSummary -> POST /claims/:id/dismiss clears answerSummary!
+    // Re-seed answerSummary -> POST /claims/:id/dismiss keeps answerSummary visibly marked out of date (answerStaleReason: "dismissed")!
     await writeProject(projectDir, { ...(await readProject(projectDir)), answerSummary: "Stale answer #3" });
     const dismissed = await api<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/claims/claim-unrev/dismiss`, "POST", {
       reason: "Out of scope",
     });
     assert.equal(dismissed.status, 200);
-    assert.equal(dismissed.body.answerSummary, undefined, "Dismissing a finding must clear answerSummary");
+    assert.equal(dismissed.body.answerSummary, "Stale answer #3", "Dismissing a finding must preserve answerSummary");
+    assert.equal(dismissed.body.questions?.[0]?.answerStaleReason, "dismissed");
+    assert.ok(dismissed.body.staleQuestionAnswerIds?.includes("q-1"));
 
-    // Re-seed answerSummary -> DELETE /sources clears answerSummary and removes file cleanly!
-    await writeProject(projectDir, { ...(await readProject(projectDir)), answerSummary: "Stale answer #4" });
+    // Re-seed answerSummary -> DELETE /sources keeps answerSummary marked stale (answerStaleReason: "source-removed") and removes file cleanly!
+    const beforeSourceRemove = await readProject(projectDir);
+    await writeProject(projectDir, {
+      ...beforeSourceRemove,
+      answerSummary: "Stale answer #4",
+      questions: (beforeSourceRemove.questions ?? []).map((q, idx) =>
+        idx === 0 ? { ...q, answerSummary: "Stale answer #4", answerStaleReason: undefined } : q,
+      ),
+    });
     const removed = await api<V2ProjectStateResponse>(`/api/v2/projects/${projectId}/sources`, "DELETE", {
       sourceName: "assay.csv",
     });
     assert.equal(removed.status, 200);
-    assert.equal(removed.body.answerSummary, undefined, "Removing a source must clear answerSummary");
+    assert.equal(removed.body.answerSummary, "Stale answer #4", "Removing a source must preserve answerSummary while marking it stale");
+    assert.equal(removed.body.questions?.[0]?.answerStaleReason, "source-removed");
+    assert.ok(removed.body.staleQuestionAnswerIds?.includes("q-1"));
     assert.equal(
       await stat(path.join(projectDir, "sources", "assay.csv")).then(() => true, () => false),
       false,

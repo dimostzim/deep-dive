@@ -341,7 +341,12 @@ export class AntigravityConnection implements AgentProgram {
       }
       let settings;
       try {
-        settings = createAntigravitySettings(isSpare ? { ...request, extraWritableFolders: [] } : request, { profileHome: this.profileHome });
+        settings = createAntigravitySettings(
+          isSpare
+            ? { ...request, boardFolder, extraWritableFolders: [], denyReadFolders: [] }
+            : { ...request, boardFolder },
+          { profileHome: this.profileHome },
+        );
       } catch (error) {
         void this.pool.retireBoardSpare(boardFolder);
         throw error;
@@ -376,6 +381,7 @@ export class AntigravityConnection implements AgentProgram {
       name: this.name,
       boardFolder: initial.boardFolder,
       sessionKey: initial.sessionKey,
+      ...(request.disableHotSpare ? { disableHotSpare: true } : {}),
       createSession: ({ isSpare }) => {
         const launch = prepareLaunch(isSpare);
         const session: HotSpareSession = new HotSpareSession({
@@ -461,7 +467,10 @@ function profileEnvironment(home: string) {
  * folder read-only (Antigravity 1.5.15); the line parser refuses a run that does not start in the expected mode.
  */
 export function createAntigravitySettings(
-  request: Pick<RunRequest, "packageCacheFolder" | "pythonsFolder" | "uvPath" | "pdfToolsFolder" | "extraWritableFolders" | "webAccess">,
+  request: Pick<
+    RunRequest,
+    "packageCacheFolder" | "pythonsFolder" | "uvPath" | "pdfToolsFolder" | "extraWritableFolders" | "webAccess" | "denyReadFolders"
+  > & { boardFolder?: string },
   options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string; profileHome?: string } = {},
 ) {
   const platform = options.platform ?? process.platform;
@@ -504,6 +513,20 @@ export function createAntigravitySettings(
     );
   }
   const webAccess = request.webAccess !== false;
+  const protectedReadPaths = [
+    ...allWritablePlaces,
+    ...readOnlyPlaces,
+    ...(request.boardFolder !== undefined ? resolvePlaces([request.boardFolder]) : []),
+    ...(options.profileHome !== undefined ? resolvePlaces([options.profileHome]) : []),
+  ];
+  const deniedReadPlaces = resolvePlaces([...(request.denyReadFolders ?? [])])
+    .filter(
+      (place) =>
+        place !== "/" &&
+        path.isAbsolute(place) &&
+        !protectedReadPaths.some((protectedPath) => isSameOrInside(protectedPath, place)),
+    )
+    .sort();
   return {
     permissions: {
       allow: [
@@ -515,21 +538,46 @@ export function createAntigravitySettings(
       deny: [
         ...(webAccess ? [] : ["read_url(*)", "execute_url(*)", "search_web", "search_web(*)"]),
         ...denied.map((place) => `write_file(${place})`),
+        ...deniedReadPlaces.map((place) => `read_file(${place})`),
       ],
     },
   };
 }
 
-/** Each non-empty path with its resolved real path when it exists, without duplicates. */
+/** Each non-empty path with its resolved real path (or nearest existing ancestor's real path), without duplicates. */
 function resolvePlaces(places: string[]): string[] {
-  return [
-    ...new Set(
-      places
-        .map((place) => place.trim())
-        .filter((place) => place !== "")
-        .flatMap((place) => (existsSync(place) ? [place, realpathSync(place)] : [place])),
-    ),
-  ];
+  const out = new Set<string>();
+  for (const raw of places) {
+    const place = raw.trim();
+    if (place === "") continue;
+    out.add(place);
+    if (existsSync(place)) {
+      try {
+        out.add(realpathSync(place));
+      } catch {
+        // Keep raw path when realpath fails.
+      }
+      continue;
+    }
+    if (!path.isAbsolute(place)) continue;
+    let cursor = path.resolve(place);
+    const suffix: string[] = [];
+    while (!existsSync(cursor)) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      suffix.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+    if (existsSync(cursor)) {
+      try {
+        const realBase = realpathSync(cursor);
+        out.add(suffix.length > 0 ? path.join(realBase, ...suffix) : realBase);
+      } catch {
+        // Keep raw path when realpath fails.
+      }
+    }
+  }
+  return [...out];
 }
 
 /** Says whether `child` is the same path as `parent` or lies inside it. */

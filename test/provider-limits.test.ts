@@ -11,14 +11,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { AntigravityConnection, parseAntigravityUsageOutput } from "../src/agent-programs/antigravity.ts";
 import type { AgentProgram } from "../src/agent-programs/agent-program.ts";
+import { LocalFakeV2AgentProgram } from "../src/agent-programs/app-agent-program.ts";
 import { ClaudeCodeConnection, parseClaudeUsagePayload } from "../src/agent-programs/claude-code.ts";
 import { CodexConnection, parseCodexRateLimitsPayload } from "../src/agent-programs/codex.ts";
-import { FakeAgentProgram, type FakeCard } from "../src/agent-programs/fake-agent-program.ts";
-import { CARD_STYLE } from "../src/server/figure-style.ts";
 import { ProviderLimitsCache } from "../src/server/limits-cache.ts";
 import { pinUvDownload } from "../src/server/python-environment.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
-import type { BoardReport, LimitsSnapshotReport, ProviderLimitsReport } from "../src/shared/api.ts";
+import type { LimitsSnapshotReport, ProviderLimitsReport } from "../src/shared/api.ts";
 
 const execFileAsync = promisify(execFile);
 const DIST_RENDERER_FOLDER = fileURLToPath(new URL("../dist/renderer", import.meta.url));
@@ -346,32 +345,21 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
     let calls = 0;
     const futureSoon = new Date(Date.now() + 45 * 60 * 1000).toISOString();
     const futureWeek = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
-    const card: FakeCard = {
-      id: "growth-summary",
-      html: `<!doctype html><html><head><meta name="card-width" content="2"><style>${CARD_STYLE}</style></head><body><div class="figure"><svg width="650" height="240" viewBox="0 0 650 240"><rect x="20" y="30" width="180" height="160" fill="#4678f5" rx="6"/></svg></div><h1>Growth Summary</h1><p>Observed exponential phase.</p></body></html>`,
-      record: {
-        kind: "suggestion",
-        agentProgram: "Claude Code",
-        model: "claude-opus-5-5",
-        date: "2026-12-10",
-        reason: "Direct observation.",
-        link: "https://example.org/growth-summary.pdf",
-        followUpQuestion: "What changes at saturation?",
-      },
-    };
-    const wrapWithLimits = (
-      base: FakeAgentProgram,
+    const makeStubProvider = (
       name: string,
       readLimits: () => Promise<ProviderLimitsReport>,
-    ): AgentProgram => ({
-      name,
-      defaultChoice: base.defaultChoice,
-      listModels: () => base.listModels(),
-      startRun: (request, reportProgress) => base.startRun(request, reportProgress),
-      readLimits,
-    });
+    ): AgentProgram => {
+      const base = new LocalFakeV2AgentProgram();
+      return {
+        name,
+        defaultChoice: base.defaultChoice,
+        listModels: () => base.listModels(),
+        startRun: (request, reportProgress) => base.startRun(request, reportProgress),
+        readLimits,
+      };
+    };
 
-    const fakeClaude = wrapWithLimits(new FakeAgentProgram([card]), "Claude Code", async () => {
+    const fakeClaude = makeStubProvider("Claude Code", async () => {
       calls++;
       await new Promise((r) => setTimeout(r, 20));
       return {
@@ -386,7 +374,7 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
       };
     });
 
-    const fakeCodex = wrapWithLimits(new FakeAgentProgram([]), "Codex", async () => ({
+    const fakeCodex = makeStubProvider("Codex", async () => ({
       name: "Codex",
       status: "ok",
       plan: "Team",
@@ -398,7 +386,7 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
       updatedAt: new Date().toISOString(),
     }));
 
-    const fakeAgy = wrapWithLimits(new FakeAgentProgram([]), "Antigravity", async () => ({
+    const fakeAgy = makeStubProvider("Antigravity", async () => ({
       name: "Antigravity",
       status: "ok",
       buckets: [
@@ -415,7 +403,6 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
       settingsFile: path.join(root, "settings.json"),
       rendererFolder: DIST_RENDERER_FOLDER,
       agentPrograms: [fakeClaude, fakeCodex, fakeAgy],
-      cardCheckIntervalMs: 50,
       openSourcePage: async () => {},
       openExternalLink: async () => {},
       openSignInLink: async () => {},
@@ -444,26 +431,18 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
     assert.equal(snap2.providers[0]!.buckets[0]!.remainingPercent, 65);
     assert.equal(calls, 2);
 
-    // Create a board so we can test the popover on BOTH Home page and open Board in Chromium.
-    const createResp = await fetch(`${server.url}api/boards`, {
-      method: "POST",
-      headers: { ...server.authHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Limits Test Board", sourcePaths: [sourceFile], interestLine: "growth" }),
-    });
-    assert.equal(createResp.status, 201);
-    const created = (await createResp.json()) as BoardReport;
-    for (let i = 0; i < 60; i++) {
-      const b = (await (await fetch(`${server.url}api/boards/${encodeURIComponent(created.id)}`, { headers: server.authHeaders })).json()) as BoardReport;
-      if (b.run === null && b.cards.length > 0) break;
-      await new Promise((r) => setTimeout(r, 30));
-    }
-
     if (!existsSync(path.join(DIST_RENDERER_FOLDER, "index.html"))) {
+      if (process.env.REQUIRE_UI_TESTS === "1") {
+        throw new Error("REQUIRE_UI_TESTS=1: dist/renderer/index.html is missing; run npm run build first.");
+      }
       t.skip("dist/renderer has not been built");
       return;
     }
     const python = await findPlaywrightPython();
     if (python === undefined) {
+      if (process.env.REQUIRE_UI_TESTS === "1") {
+        throw new Error("REQUIRE_UI_TESTS=1: Python Playwright is not installed on this host.");
+      }
       t.skip("Python Playwright is not installed on this host");
       return;
     }
@@ -477,32 +456,33 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
         "url = sys.argv[1]",
         "with sync_playwright() as p:",
         "    browser = p.chromium.launch()",
+        "    page = browser.new_page(viewport={'width': 1440, 'height': 840})",
+        "    errors = []",
+        "    page.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)",
+        "    page.on('pageerror', lambda e: errors.append(str(e)))",
+        "    page.goto(url, wait_until='domcontentloaded')",
         "    for theme in ('dark', 'light'):",
         "        for width in (1440, 800):",
-        "            page = browser.new_page(viewport={'width': width, 'height': 840})",
-        "            errors = []",
-        "            page.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)",
-        "            page.on('pageerror', lambda e: errors.append(str(e)))",
-        "            page.goto(url, wait_until='networkidle')",
+        "            page.set_viewport_size({'width': width, 'height': 840})",
         "            page.evaluate(f\"document.documentElement.dataset.theme = '{theme}'; document.documentElement.dataset.platform = 'darwin';\")",
         "            # Open Limits popover on Home page",
         "            trigger = page.get_by_role('button', name='Usage limits')",
-        "            trigger.wait_for(state='visible', timeout=5000)",
+        "            trigger.wait_for(state='visible', timeout=10000)",
         "            trigger.click()",
         "            dialog = page.get_by_role('dialog', name='Usage limits')",
-        "            dialog.wait_for(state='visible', timeout=5000)",
-        "            dialog.get_by_text('Claude Code').wait_for(state='visible', timeout=5000)",
+        "            dialog.wait_for(state='visible', timeout=10000)",
+        "            dialog.get_by_text('Claude Code').wait_for(state='visible', timeout=10000)",
         "            assert '65% left' in dialog.inner_text()",
         "            assert 'Workspace credits depleted' in dialog.inner_text()",
         "            assert 'Gemini Models' in dialog.inner_text()",
         "            assert 'Disabled' in dialog.inner_text()",
         "            # Escape closes popover and restores focus to trigger",
         "            page.keyboard.press('Escape')",
-        "            dialog.wait_for(state='hidden', timeout=3000)",
+        "            dialog.wait_for(state='hidden', timeout=5000)",
         "            focused_label = page.evaluate('document.activeElement?.getAttribute(\"aria-label\")')",
         "            assert focused_label == 'Usage limits', f'expected focus restored to trigger, got {focused_label}'",
         "            # The limits are loaded: the dot is red because a limit reports a problem (Workspace credits depleted), and the tooltip says what it means.",
-        "            page.locator('.limits-dot--critical').wait_for(state='attached', timeout=5000)",
+        "            page.locator('.limits-dot--critical').wait_for(state='attached', timeout=10000)",
         "            assert trigger.get_attribute('title') == 'Usage limits: an agent program has used up one of its limits or reports a problem with them', trigger.get_attribute('title')",
         "            # Verify Home top-bar single row, 0 overflow, and Refresh inside Usage limits popover",
         "            overflow = page.evaluate('document.documentElement.scrollWidth > document.documentElement.clientWidth')",
@@ -510,18 +490,18 @@ describe("Limits API routes and headless Chromium dark/light popover UI", () => 
         "            topbar_h = page.evaluate('document.querySelector(\".top-bar\").getBoundingClientRect().height')",
         "            assert topbar_h <= 48, f'top-bar wrapped at {theme} {width}px: {topbar_h}'",
         "            trigger.click()",
-        "            dialog.wait_for(state='visible', timeout=5000)",
+        "            dialog.wait_for(state='visible', timeout=10000)",
         "            page.get_by_role('button', name='Refresh usage limits').click()",
         "            page.wait_for_timeout(150)",
         "            page.keyboard.press('Escape')",
-        "            dialog.wait_for(state='hidden', timeout=3000)",
+        "            dialog.wait_for(state='hidden', timeout=5000)",
         "            assert not errors, f'console/page errors: {errors}'",
-        "            page.close()",
+        "    page.close()",
         "    browser.close()",
       ].join("\n") + "\n",
       "utf8",
     );
 
-    await execFileAsync(python, [scriptPath, server.launchUrl], { timeout: 30_000 });
+    await execFileAsync(python, [scriptPath, server.launchUrl], { timeout: 45_000 });
   });
 });

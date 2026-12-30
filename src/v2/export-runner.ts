@@ -1,6 +1,7 @@
 // Reproducible bundle exporter and standalone zero-dependency run_all.py generator for Deep Dive v2.
 
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { V2ExportReferenceSource } from "./api-types.ts";
 import {
@@ -9,8 +10,16 @@ import {
   RESOLVED_REQUIREMENTS_LOCK_FILE,
   resolvePlotStylePath,
 } from "./check-runner.ts";
-import { renderDraftHtml, renderDraftMarkdown } from "./draft-renderer.ts";
-import { evaluateProject } from "./evaluator.ts";
+import {
+  computeClaimWordingBasis,
+  computeQuestionAnswerBasisBrowser,
+  isQuestionAnswerBasisStale,
+  QUESTION_ANSWER_BASIS_PREFIX,
+  renderDraftHtml,
+  renderDraftMarkdown,
+} from "./draft-renderer.ts";
+import { computeSupersededCheckIdsForClaim, evaluateProject } from "./evaluator.ts";
+import { hashNormalizedSampleId } from "./independence.ts";
 import { parseValueRefs } from "./live-values.ts";
 import { hasExtraEnvPackages, REQUIREMENTS_LOCK_FILE, resolveRequirementsLockPath } from "./python-env.ts";
 import {
@@ -23,21 +32,39 @@ import {
   resolveSafeProjectFileNoSymlink,
   resolveSafeProjectPath,
   sha256File,
+  sha256Text,
   syncPrimaryQuestionMirrors,
+  validateProject,
   withProjectLock,
 } from "./store.ts";
-import type { Check, CheckEnvironmentSpec, DraftProject, FetchedSourceRecord, OnDiskCheckHashes } from "./types.ts";
+import type {
+  Check,
+  CheckEnvironmentSpec,
+  CheckRunRecord,
+  DataUnit,
+  DraftProject,
+  FetchedSourceRecord,
+  OnDiskCheckHashes,
+  ProjectQuestion,
+  SourceSamplingRecord,
+} from "./types.ts";
 
 const DEFAULT_TOLERANCE = 1e-6;
+const EXPORT_IO_CONCURRENCY = 8;
+const MAX_EMBEDDED_FIGURE_BYTES = 20 * 1024 * 1024;
 const PROJECT_FILE = "project.json";
 const CLAIMS_FILE = "claims.json";
 const DRAFT_MD_FILE = "DRAFT.md";
 const DRAFT_HTML_FILE = "DRAFT.html";
+const README_FILE = "README.md";
+const ANCESTRY_PROVENANCE_NOTE =
+  "For unbundled ancestry files, project.json retains minimal provenance only. Derivation-link intermediates (transitive A -> B -> C checks not directly referenced by refinedFrom/refinedFromCheckIds) retain ONLY id, authoredBy.actor, createdAt, placeholder kind/role/verdict (\"data\"/\"context\"/\"inconclusive\"), dataUnit.inputHashes, and dataUnit.derivedFromHashes (declaredInputs, studyId, cohortIds, unitColumn, unitColumnByInput, unitIds, unitIdHashes, rowFingerprintCounts, lastRun, passage metadata, and original verdicts/roles are stripped). Retired or superseded refinedFrom ancestor checks retain only the provenance fields needed to verify disjointness: id, kind, role, verdict, createdAt, authoredBy.actor, origin (when present), evidenceSourceKind (when present), declaredInputs, dataUnit.inputHashes, dataUnit.derivedFromHashes, dataUnit.cohortIds, dataUnit.unitKind, dataUnit.studyId, dataUnit.unitColumn, dataUnit.unitColumnByInput, dataUnit.rowFingerprintCounts, dataUnit.rowFingerprintsTruncated/rowFingerprintsMissing/hasMissingUnitIds (when true), dataUnit.unitIdHashes (with empty unitIds), minimal lastRun.inputHashes/inputFileKinds (for data checks), passage.sourceFile/sourceHash/page with empty quote (for passage checks), and redacted sourceSamplingRecords (sampledPopulation replaced with \"Unbundled ancestry source\") matched on exact sourceFile AND sourceHash. unitIdHashes are SHA-256 pseudonymous hashes of normalized sample IDs (not anonymous if the sample ID space is small or known). No raw sample IDs, population notes, passage quotes/crops, data rows, check results, scripts, parameters, or log tails are retained for unbundled ancestry checks.";
 const SOURCES_DIR = "sources";
 const CHECKS_DIR = "checks";
 const EXPECTED_DIR = "expected";
 const MANIFEST_FILE = "manifest.json";
 const CHECK_FILE = "check.json";
+const ROW_FINGERPRINTS_FILE = "row-fingerprints.json";
 const DEFAULT_SCRIPT_FILE = "script.py";
 const DEFAULT_PARAMS_FILE = "params.json";
 const DEFAULT_OUT_DIR = "out";
@@ -67,6 +94,53 @@ export interface ExportBundleResult {
 
 function isErrnoWithCode(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      const idx = nextIndex;
+      if (idx >= items.length) return;
+      nextIndex = idx + 1;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
+async function copyFileCoW(sourcePath: string, targetPath: string): Promise<void> {
+  if (typeof fsConstants.COPYFILE_FICLONE === "number" && fsConstants.COPYFILE_FICLONE !== 0) {
+    try {
+      await copyFile(sourcePath, targetPath, fsConstants.COPYFILE_FICLONE);
+      return;
+    } catch (err) {
+      if (
+        isErrnoWithCode(err, "EXDEV") ||
+        isErrnoWithCode(err, "ENOTSUP") ||
+        isErrnoWithCode(err, "EOPNOTSUPP") ||
+        isErrnoWithCode(err, "EINVAL") ||
+        isErrnoWithCode(err, "ENOSYS") ||
+        isErrnoWithCode(err, "EPERM") ||
+        isErrnoWithCode(err, "EACCES")
+      ) {
+        await copyFile(sourcePath, targetPath);
+        return;
+      }
+      throw err;
+    }
+  }
+  await copyFile(sourcePath, targetPath);
 }
 
 function resolveCheckScopedRelPath(
@@ -154,79 +228,11 @@ async function validateDestinationDir(projectDir: string, destDir: string): Prom
   return path.resolve(destDir);
 }
 
-/**
- * Walks projectDir/sources/ safely (skipping symlinks escaping sources/) and returns relative paths
- * for regular files whose SHA-256 matches targetHashes.
- */
-async function findSourcesMatchingHashes(
-  projectDir: string,
-  targetHashes: ReadonlySet<string>,
-  alreadySelected: ReadonlySet<string>,
-): Promise<Array<{ relPath: string; hash: string }>> {
-  if (targetHashes.size === 0) {
-    return [];
-  }
-
-  const sourcesDir = path.join(projectDir, SOURCES_DIR);
-  let sourcesRootReal: string;
-  try {
-    sourcesRootReal = await realpath(sourcesDir);
-  } catch (err) {
-    if (isErrnoWithCode(err, "ENOENT")) {
-      return [];
-    }
-    throw err;
-  }
-
-  const matched: Array<{ relPath: string; hash: string }> = [];
-
-  async function walk(currentDir: string, relPrefix: string): Promise<void> {
-    const entries = await readdir(currentDir);
-    for (const entry of entries.sort()) {
-      const fullPath = path.join(currentDir, entry);
-      const relPath = relPrefix.length > 0 ? `${relPrefix}/${entry}` : entry;
-      const entryStat = await lstat(fullPath);
-
-      if (entryStat.isSymbolicLink()) {
-        let targetReal: string;
-        try {
-          targetReal = await realpath(fullPath);
-        } catch {
-          continue;
-        }
-        if (targetReal !== sourcesRootReal && !targetReal.startsWith(sourcesRootReal + path.sep)) {
-          continue;
-        }
-        const targetInfo = await stat(targetReal);
-        if (targetInfo.isFile() && !alreadySelected.has(relPath)) {
-          const hash = await sha256File(targetReal);
-          if (targetHashes.has(hash)) {
-            matched.push({ relPath, hash });
-          }
-        }
-        continue;
-      }
-
-      if (entryStat.isDirectory()) {
-        await walk(fullPath, relPath);
-      } else if (entryStat.isFile() && !alreadySelected.has(relPath)) {
-        const hash = await sha256File(fullPath);
-        if (targetHashes.has(hash)) {
-          matched.push({ relPath, hash });
-        }
-      }
-    }
-  }
-
-  await walk(sourcesRootReal, "");
-  return matched;
-}
-
 async function copyFileIntoDest(sourcePath: string, destRoot: string, relPath: string): Promise<void> {
   const safeRel = assertSafeRelativePath(relPath, "export destination relative path");
   const targetPath = path.join(destRoot, ...safeRel.split("/"));
   await mkdir(path.dirname(targetPath), { recursive: true });
-  await copyFile(sourcePath, targetPath);
+  await copyFileCoW(sourcePath, targetPath);
 }
 
 function sanitizeExportLogTail(raw: string): string {
@@ -241,9 +247,160 @@ function sanitizeExportLogTail(raw: string): string {
     .replace(/[^\s"'`]*\.sb\b/g, "[sandbox-profile]");
 }
 
-function sanitizeCheckForExport(check: Check): Check {
+const SHA256_LOWERCASE_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
+ * Minimizes a non-exported ancestry check for storage in exportedProject.ancestryChecks:
+ * - "derivation-link": transitive derivation intermediate (e.g. B in A -> B -> C) NOT directly referenced
+ *   by refinedFrom/refinedFromCheckIds — retains ONLY dataUnit.inputHashes and dataUnit.derivedFromHashes.
+ * - "refined-ancestor": refinedFrom ancestor — retains only the provenance fields required by
+ *   isDisjointFromAllAncestors, replacing raw unitIds with SHA-256 unitIdHashes and stripping results/logs/scripts/params.
+ */
+function minimizeAncestryCheckForExport(
+  check: Check,
+  mode: "refined-ancestor" | "derivation-link",
+): Check {
+  if (mode === "derivation-link") {
+    const inputHashesSet = new Set<string>();
+    for (const h of check.dataUnit.inputHashes) {
+      const trimmed = h.trim();
+      if (trimmed.length > 0) inputHashesSet.add(trimmed);
+    }
+    if (check.kind === "passage" && check.passage?.sourceHash) {
+      const trimmed = check.passage.sourceHash.trim();
+      if (trimmed.length > 0) inputHashesSet.add(trimmed);
+    }
+    return {
+      id: check.id,
+      kind: "data",
+      title: "Derivation link",
+      role: "context",
+      verdict: "inconclusive",
+      summary: "Derivation hash link",
+      dataUnit: {
+        unitIds: [],
+        inputHashes: Array.from(inputHashesSet),
+        derivedFromHashes: check.dataUnit.derivedFromHashes.map((h) => h.trim()).filter(Boolean),
+        cohortIds: [],
+        rowFingerprintCounts: {},
+      },
+      declaredInputs: [],
+      authoredBy: { actor: check.authoredBy.actor },
+      createdAt: check.createdAt,
+    };
+  }
+
+  const hashedIds = new Set<string>();
+  for (const h of check.dataUnit.unitIdHashes ?? []) {
+    const trimmed = h.trim().toLowerCase();
+    if (SHA256_LOWERCASE_HEX_PATTERN.test(trimmed)) hashedIds.add(trimmed);
+  }
+  for (const rawId of check.dataUnit.unitIds) {
+    const trimmed = rawId.trim();
+    if (trimmed.length > 0) {
+      hashedIds.add(hashNormalizedSampleId(trimmed));
+    }
+  }
+  const sortedUnitIdHashes = Array.from(hashedIds).sort();
+
+  const minimizedDataUnit: DataUnit = {
+    ...(check.dataUnit.unitKind !== undefined ? { unitKind: check.dataUnit.unitKind } : {}),
+    ...(check.dataUnit.unitColumn !== undefined ? { unitColumn: check.dataUnit.unitColumn } : {}),
+    ...(check.dataUnit.unitColumnByInput !== undefined
+      ? { unitColumnByInput: { ...check.dataUnit.unitColumnByInput } }
+      : {}),
+    ...(check.dataUnit.studyId !== undefined ? { studyId: check.dataUnit.studyId } : {}),
+    unitIds: [],
+    ...(sortedUnitIdHashes.length > 0 ? { unitIdHashes: sortedUnitIdHashes } : {}),
+    inputHashes: [...check.dataUnit.inputHashes],
+    derivedFromHashes: [...check.dataUnit.derivedFromHashes],
+    cohortIds: [...check.dataUnit.cohortIds],
+    rowFingerprintCounts: { ...check.dataUnit.rowFingerprintCounts },
+    ...(check.dataUnit.rowFingerprintsTruncated === true ? { rowFingerprintsTruncated: true } : {}),
+    ...(check.dataUnit.rowFingerprintsMissing === true ? { rowFingerprintsMissing: true } : {}),
+    ...(check.dataUnit.hasMissingUnitIds === true ? { hasMissingUnitIds: true } : {}),
+  };
+
+  let minimalLastRun: CheckRunRecord | undefined;
+  if (check.kind === "data" && check.lastRun !== undefined) {
+    const minimalInputHashes: Record<string, string> = {};
+    for (const [k, v] of Object.entries(check.lastRun.inputHashes)) {
+      if (typeof v === "string" && v.trim().length > 0) {
+        minimalInputHashes[k] = v.trim();
+      }
+    }
+    if (Object.keys(minimalInputHashes).length > 0) {
+      minimalLastRun = {
+        command: "python3",
+        args: [],
+        pythonVersion: "0",
+        scriptHash: "ancestry",
+        paramsHash: "ancestry",
+        inputHashes: minimalInputHashes,
+        ...(check.lastRun.inputFileKinds !== undefined
+          ? { inputFileKinds: { ...check.lastRun.inputFileKinds } }
+          : {}),
+        resultHash: "",
+        exitCode: check.verdict === "failed" ? 1 : 0,
+        durationMs: 0,
+        ranAt: check.createdAt,
+      };
+    }
+  }
+
+  return {
+    id: check.id,
+    kind: check.kind,
+    title: "Ancestry provenance record",
+    role: check.role,
+    verdict: check.verdict,
+    summary: "Ancestry provenance record",
+    dataUnit: minimizedDataUnit,
+    declaredInputs: [...check.declaredInputs],
+    ...(check.origin !== undefined ? { origin: check.origin } : {}),
+    ...(check.evidenceSourceKind !== undefined ? { evidenceSourceKind: check.evidenceSourceKind } : {}),
+    ...(check.kind === "passage" && check.passage !== undefined
+      ? {
+          passage: {
+            sourceFile: check.passage.sourceFile,
+            sourceHash: check.passage.sourceHash,
+            page: check.passage.page,
+            quote: "",
+          },
+        }
+      : {}),
+    ...(minimalLastRun !== undefined ? { lastRun: minimalLastRun } : {}),
+    authoredBy: { actor: check.authoredBy.actor },
+    createdAt: check.createdAt,
+  };
+}
+
+function buildBundleReadme(projectTitle: string, hasAncestryChecks: boolean): string {
+  const lines = [
+    `# ${projectTitle} — Reproducible Bundle`,
+    "",
+    "## Reproduce and verify",
+    "",
+    "```bash",
+    "python3 run_all.py",
+    "```",
+    "",
+    "This runs every bundled data check from scratch, verifies SHA-256 input hashes, live claim values, prediction-graded verdicts, and Replicated provenance requirements against `expected/manifest.json`.",
+    "",
+    "## Provenance & unbundled ancestry metadata",
+    "",
+    ANCESTRY_PROVENANCE_NOTE,
+    ...(hasAncestryChecks
+      ? ["", "This bundle includes minimized `ancestryChecks` entries in `project.json` for anti-HARKing and transitive lineage verification."]
+      : []),
+    "",
+  ];
+  return lines.join("\n");
+}
+
+function sanitizeCheckForExport(check: Check, preserveInlineFingerprints = false): Check {
   const sanitizedDataUnit =
-    Object.keys(check.dataUnit.rowFingerprintCounts).length > 0
+    !preserveInlineFingerprints && Object.keys(check.dataUnit.rowFingerprintCounts).length > 0
       ? { ...check.dataUnit, rowFingerprintCounts: {} }
       : check.dataUnit;
   if (!check.lastRun) {
@@ -295,6 +452,13 @@ function serializeExportedProjectMeta(exportProject: DraftProject): string {
     ...(exportProject.fetchedSources !== undefined && exportProject.fetchedSources.length > 0
       ? { fetchedSources: exportProject.fetchedSources }
       : {}),
+    ...(exportProject.sourceSamplingRecords !== undefined &&
+    Object.keys(exportProject.sourceSamplingRecords).length > 0
+      ? { sourceSamplingRecords: exportProject.sourceSamplingRecords }
+      : {}),
+    ...(exportProject.ancestryChecks !== undefined && Object.keys(exportProject.ancestryChecks).length > 0
+      ? { ancestryChecks: exportProject.ancestryChecks }
+      : {}),
     createdAt: exportProject.createdAt,
     updatedAt: exportProject.updatedAt,
   };
@@ -320,11 +484,32 @@ async function copyFileIntoDestAndVerifyHash(
   const safeRel = assertSafeRelativePath(relPath, "export destination relative path");
   const targetPath = path.join(destRoot, ...safeRel.split("/"));
   await mkdir(path.dirname(targetPath), { recursive: true });
-  await copyFile(sourcePath, targetPath);
+  await copyFileCoW(sourcePath, targetPath);
   const actualHash = await sha256File(targetPath);
   if (actualHash !== expectedHash) {
     throw new Error(`Cannot export bundle: ${label} changed during export`);
   }
+}
+
+function encodeFigureDataUri(figureRel: string, bytes: Buffer): string | undefined {
+  if (bytes.length === 0 || bytes.length > MAX_EMBEDDED_FIGURE_BYTES) {
+    return undefined;
+  }
+  const lower = figureRel.toLowerCase();
+  let mime: string | undefined;
+  if (lower.endsWith(".svg")) {
+    mime = "image/svg+xml";
+  } else if (lower.endsWith(".png")) {
+    mime = "image/png";
+  } else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+    mime = "image/jpeg";
+  } else if (lower.endsWith(".webp")) {
+    mime = "image/webp";
+  }
+  if (mime === undefined) {
+    return undefined;
+  }
+  return `data:${mime};base64,${bytes.toString("base64")}`;
 }
 
 async function writeTextIntoDest(content: string, destRoot: string, relPath: string): Promise<void> {
@@ -356,8 +541,23 @@ import tempfile
 from typing import Any
 
 DEFAULT_TOLERANCE = ${toleranceLiteral}
-VALID_RESULT_VERDICTS = frozenset({"supports", "contradicts", "fragile", "inconclusive", "failed"})
+DEFAULT_TIMEOUT_SECONDS = 300.0
+VALID_RESULT_VERDICTS = frozenset({"supports", "contradicts", "fragile", "inconclusive"})
+PRESERVED_ENV_PYTHON_VARS = (
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "SSL_CERT_FILE",
+    "CUDA_VISIBLE_DEVICES",
+)
+REPLAY_LIMITATION_NOTICES = (
+    "Replay runs Python checks directly on the host outside the Deep Dive desktop sandbox.",
+    "Passage checks verify source file hashes (when bundled) and manifest metadata only; run_all.py does not re-verify PDF passage quotes or page text.",
+)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+PKG_NAME_NORM_RE = re.compile(r"[-_.]+")
+LOCK_PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9._+!-]+)(?:\\s*;(.*))?(?:\\s*\\\\)?\\s*$")
 TABLE_EXPR_RE = re.compile(r"^table\\[([^\\]]+)\\]\\.([A-Za-z0-9_.-]+)(?::(.*))?$")
 METRIC_EXPR_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?::(.*))?$")
 FIXED_OR_PERCENT_RE = re.compile(r"^(\\+)?(,)?(?:\\.(\\d+))?(f|%)$")
@@ -416,37 +616,46 @@ def _is_exact_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+_MAX_JS_SAFE_INT = 9007199254740991
+
+
+def _format_js_number(val: int | float) -> str:
+    if isinstance(val, bool):
+        raise TypeError("bool is not a JSON number")
+    val_f = float(val)
+    if not math.isfinite(val_f):
+        raise ValueError(f"Cannot serialize non-finite number: {val!r}")
+    if val_f == 0.0:
+        return "0"
+    if isinstance(val, int) and abs(val) <= _MAX_JS_SAFE_INT:
+        return str(val)
+    sign = "-" if val_f < 0.0 else ""
+    with localcontext() as ctx:
+        ctx.prec = 60
+        dec = Decimal(repr(abs(val_f))).normalize()
+        tup = dec.as_tuple()
+        digits = "".join(str(d) for d in tup.digits)
+        k = len(digits)
+        n = k + int(tup.exponent)
+        if k <= n <= 21:
+            return sign + digits + ("0" * (n - k))
+        if 0 < n <= 21:
+            return f"{sign}{digits[:n]}.{digits[n:]}"
+        if -6 < n <= 0:
+            return f"{sign}0.{'0' * (-n)}{digits}"
+        mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+        exp_val = n - 1
+        exp_sign = "+" if exp_val >= 0 else "-"
+        return f"{sign}{mantissa}e{exp_sign}{abs(exp_val)}"
+
+
 def _serialize_scalar(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, str):
         return val
     if _is_number(val):
-        val_f = float(val)
-        if not math.isfinite(val_f):
-            raise ValueError(f"Cannot serialize non-finite number: {val!r}")
-        if val_f == 0.0:
-            return "0"
-        if isinstance(val, int) and abs(val) < 10**21:
-            return str(val)
-        sign = "-" if val_f < 0.0 else ""
-        with localcontext() as ctx:
-            ctx.prec = 60
-            dec = Decimal(str(abs(val_f))).normalize()
-            tup = dec.as_tuple()
-            digits = "".join(str(d) for d in tup.digits)
-            k = len(digits)
-            n = k + int(tup.exponent)
-            if k <= n <= 21:
-                return sign + digits + ("0" * (n - k))
-            if 0 < n <= 21:
-                return f"{sign}{digits[:n]}.{digits[n:]}"
-            if -6 < n <= 0:
-                return f"{sign}0.{'0' * (-n)}{digits}"
-            mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
-            exp_val = n - 1
-            exp_sign = "+" if exp_val >= 0 else "-"
-            return f"{sign}{mantissa}e{exp_sign}{abs(exp_val)}"
+        return _format_js_number(val)
     raise ValueError(f"Unsupported scalar value: {val!r}")
 
 
@@ -555,6 +764,8 @@ def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("out/result.json must be a JSON object")
     verdict = payload.get("verdict")
+    if verdict == "failed":
+        raise ValueError('Invalid result.verdict: "failed" is not permitted on an exit-0 check run')
     if not isinstance(verdict, str) or verdict not in VALID_RESULT_VERDICTS:
         raise ValueError(f"Invalid result.verdict: {verdict!r}")
     summary = payload.get("summary")
@@ -616,6 +827,129 @@ def _validate_result_payload(payload: Any, out_dir: Path) -> dict[str, Any]:
         payload.pop("details", None)
 
     return payload
+
+
+def _canonicalize_json_numbers(value: Any) -> Any:
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        if abs(value) > _MAX_JS_SAFE_INT:
+            return float(value)
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            if value == 0.0:
+                return 0
+            if value.is_integer() and abs(value) <= _MAX_JS_SAFE_INT:
+                return int(value)
+        return value
+    if isinstance(value, list):
+        return [_canonicalize_json_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _canonicalize_json_numbers(v) for k, v in value.items()}
+    return value
+
+
+def _normalize_payload_for_disk(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {
+        "verdict": payload["verdict"],
+        "summary": payload["summary"],
+        "metrics": _canonicalize_json_numbers(payload["metrics"]),
+    }
+    if payload.get("intervals") is not None and isinstance(payload["intervals"], dict):
+        cleaned_intervals: dict[str, Any] = {}
+        for k, v in payload["intervals"].items():
+            if isinstance(v, dict) and "low" in v and "high" in v:
+                cleaned_intervals[k] = {
+                    "low": _canonicalize_json_numbers(v["low"]),
+                    "high": _canonicalize_json_numbers(v["high"]),
+                }
+            else:
+                cleaned_intervals[k] = _canonicalize_json_numbers(v)
+        normalized["intervals"] = cleaned_intervals
+    if payload.get("table") is not None and isinstance(payload["table"], dict):
+        tbl = payload["table"]
+        normalized["table"] = {
+            "keyColumn": tbl["keyColumn"],
+            "columns": tbl["columns"],
+            "rows": _canonicalize_json_numbers(tbl["rows"]),
+        }
+    if payload.get("figurePath") is not None:
+        normalized["figurePath"] = payload["figurePath"]
+    if payload.get("needsData") is not None:
+        normalized["needsData"] = payload["needsData"]
+    if isinstance(payload.get("details"), dict):
+        normalized["details"] = _canonicalize_json_numbers(payload["details"])
+    return normalized
+
+
+_MAX_JS_ARRAY_INDEX = 4294967294  # 2**32 - 2
+
+
+def _js_array_index(key: str) -> int | None:
+    if not key or not key.isascii() or not key.isdigit():
+        return None
+    if len(key) > 1 and key[0] == "0":
+        return None
+    val = int(key)
+    return val if 0 <= val <= _MAX_JS_ARRAY_INDEX else None
+
+
+def _js_ordered_items(mapping: dict[Any, Any]) -> list[tuple[str, Any]]:
+    indexed: list[tuple[int, str, Any]] = []
+    others: list[tuple[str, Any]] = []
+    for raw_k, v in mapping.items():
+        k = str(raw_k)
+        idx = _js_array_index(k)
+        if idx is not None:
+            indexed.append((idx, k, v))
+        else:
+            others.append((k, v))
+    indexed.sort(key=lambda item: item[0])
+    return [(k, v) for _, k, v in indexed] + others
+
+
+def _serialize_js_json(value: Any, indent: int | None, depth: int) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _format_js_number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        if not value:
+            return "[]"
+        if indent is None:
+            return "[" + ",".join(_serialize_js_json(item, None, 0) for item in value) + "]"
+        pad = " " * (indent * depth)
+        child_pad = " " * (indent * (depth + 1))
+        items = ",\\n".join(f"{child_pad}{_serialize_js_json(item, indent, depth + 1)}" for item in value)
+        return f"[\\n{items}\\n{pad}]"
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        ordered = _js_ordered_items(value)
+        if indent is None:
+            return "{" + ",".join(
+                f"{json.dumps(k, ensure_ascii=False)}:{_serialize_js_json(v, None, 0)}"
+                for k, v in ordered
+            ) + "}"
+        pad = " " * (indent * depth)
+        child_pad = " " * (indent * (depth + 1))
+        entries = ",\\n".join(
+            f"{child_pad}{json.dumps(k, ensure_ascii=False)}: {_serialize_js_json(v, indent, depth + 1)}"
+            for k, v in ordered
+        )
+        return f"{{\\n{entries}\\n{pad}}}"
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _canonical_json(value: Any, indent: int | None = 2) -> str:
+    canonical = _canonicalize_json_numbers(value)
+    rendered = _serialize_js_json(canonical, indent, 0)
+    return rendered if indent is None else rendered + "\\n"
 
 
 def _compare_scalar(
@@ -806,6 +1140,13 @@ def _compare_results(
                     )
                     if err:
                         mismatches.append(err)
+
+    actual_figure_path = actual.get("figurePath")
+    expected_figure_path = expected.get("figurePath")
+    if actual_figure_path != expected_figure_path:
+        mismatches.append(
+            f"{check_id}: figurePath mismatch (expected {expected_figure_path!r}, got {actual_figure_path!r})"
+        )
 
     actual_needs_data = actual.get("needsData")
     expected_needs_data = expected.get("needsData")
@@ -1193,12 +1534,115 @@ def _grade_interval_prediction(
     return "inconclusive"
 
 
+def _effective_verdict(
+    check_kind: str,
+    payload: dict[str, Any],
+    link: dict[str, Any],
+    shared_boundaries: set[float] | None = None,
+) -> str:
+    verdict = payload.get("verdict")
+    if verdict in ("failed", "stale"):
+        return str(verdict)
+    pred = link.get("predicts")
+    if check_kind == "data" and isinstance(pred, dict):
+        metric = pred.get("metric")
+        intervals = payload.get("intervals")
+        if (
+            not isinstance(metric, str)
+            or not isinstance(intervals, dict)
+            or metric not in intervals
+            or not isinstance(intervals[metric], dict)
+        ):
+            return "inconclusive"
+        return _grade_interval_prediction(intervals[metric], pred, shared_boundaries)
+    if link.get("direction") == "opposite":
+        if verdict == "supports":
+            return "contradicts"
+        if verdict == "contradicts":
+            return "supports"
+    return str(verdict)
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return PKG_NAME_NORM_RE.sub("-", name.strip()).lower()
+
+
+def _marker_applies_to_platform(marker_expr: str) -> bool:
+    marker = marker_expr.strip()
+    if not marker:
+        return True
+    plat_match = re.search(r"sys_platform\\s*==\\s*['\\\"]([^'\\\"]+)['\\\"]", marker)
+    if plat_match and sys.platform != plat_match.group(1):
+        return False
+    not_plat_match = re.search(r"sys_platform\\s*!=\\s*['\\\"]([^'\\\"]+)['\\\"]", marker)
+    if not_plat_match and sys.platform == not_plat_match.group(1):
+        return False
+    os_match = re.search(r"os_name\\s*==\\s*['\\\"]([^'\\\"]+)['\\\"]", marker)
+    if os_match and os.name != os_match.group(1):
+        return False
+    return True
+
+
+def _parse_lockfile_pins(lock_path: Path) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    for raw_line in lock_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("-"):
+            continue
+        match = LOCK_PIN_RE.match(line)
+        if not match:
+            continue
+        marker = match.group(3)
+        if marker is not None and not _marker_applies_to_platform(marker):
+            continue
+        pkg = _normalize_pkg_name(match.group(1))
+        ver = match.group(2).strip()
+        if pkg and ver:
+            pins[pkg] = ver
+    return pins
+
+
+def _query_interpreter_packages(
+    python_cmd: str,
+    env: dict[str, str],
+    timeout_s: float,
+) -> tuple[dict[str, str] | None, str | None]:
+    probe_code = (
+        "import importlib.metadata as m, json, re; "
+        "print(json.dumps({re.sub(r'[-_.]+', '-', (d.metadata.get('Name') or '')).lower(): d.version "
+        "for d in m.distributions() if d.metadata.get('Name')}))"
+    )
+    try:
+        proc = subprocess.run(
+            [python_cmd, "-c", probe_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, min(timeout_s, 30.0)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"package inspection timed out for interpreter {python_cmd!r}"
+    except OSError as exc:
+        return None, f"failed to inspect packages for interpreter {python_cmd!r}: {exc}"
+    if proc.returncode != 0:
+        return None, f"package inspection exited {proc.returncode} for {python_cmd!r}: {proc.stderr.strip()[:300]}"
+    try:
+        parsed = json.loads(proc.stdout)
+        if not isinstance(parsed, dict):
+            return None, f"unexpected package inspection output from {python_cmd!r}"
+        return {str(k): str(v) for k, v in parsed.items()}, None
+    except Exception as exc:
+        return None, f"invalid package inspection JSON from {python_cmd!r}: {exc}"
+
+
 def _verify_prediction_graded_verdicts(
     claims: list[dict[str, Any]],
     reproduced_results: dict[str, dict[str, Any]],
     expected_results: dict[str, dict[str, Any]],
     skipped_failed_ids: set[str],
-) -> list[str]:
+) -> tuple[list[dict[str, Any]], list[str]]:
+    verdicts_summary: list[dict[str, Any]] = []
     errors: list[str] = []
     for claim in claims:
         if not isinstance(claim, dict):
@@ -1225,24 +1669,23 @@ def _verify_prediction_graded_verdicts(
                 errors.append(f"claim {claim_id}: evidence link for {cid!r} has invalid predicts.metric {metric!r}")
                 continue
             shared_boundaries = _collect_shared_competing_boundaries(claim, metric, claims)
-
-            def _grade_payload(payload: dict[str, Any]) -> str:
-                verdict = payload.get("verdict")
-                if verdict in ("failed", "stale"):
-                    return str(verdict)
-                intervals = payload.get("intervals")
-                if not isinstance(intervals, dict) or metric not in intervals or not isinstance(intervals[metric], dict):
-                    return "inconclusive"
-                return _grade_interval_prediction(intervals[metric], pred, shared_boundaries)
-
-            expected_graded = _grade_payload(expected_res)
-            actual_graded = _grade_payload(actual_res)
+            expected_graded = _effective_verdict("data", expected_res, link, shared_boundaries)
+            actual_graded = _effective_verdict("data", actual_res, link, shared_boundaries)
+            verdicts_summary.append(
+                {
+                    "claimId": claim_id,
+                    "checkId": cid,
+                    "metric": metric,
+                    "rawVerdict": actual_res.get("verdict"),
+                    "effectiveVerdict": actual_graded,
+                }
+            )
             if actual_graded != expected_graded:
                 errors.append(
                     f"claim {claim_id}: prediction-graded verdict mismatch for check {cid!r} metric {metric!r} "
                     f"(expected {expected_graded!r}, got {actual_graded!r})"
                 )
-    return errors
+    return verdicts_summary, errors
 
 
 def _verify_claim_live_values(
@@ -1552,17 +1995,874 @@ def _verify_claim_live_values(
     return resolved, errors
 
 
-def _publish_check_output(out_dest: Path, tmp_out: Path, actual_payload: dict[str, Any]) -> None:
+def _publish_check_output(
+    cid: str,
+    out_dest: Path,
+    tmp_out: Path,
+    actual_payload: dict[str, Any],
+    expected_result_path: Path,
+    recorded_result_hash: str,
+    expected_fig_rel: str | None,
+    expected_fig_path: Path | None,
+    recorded_fig_hash: str,
+    replay_result_dest: Path,
+    replay_out_dest: Path,
+) -> tuple[str, str, bool, bool, bool, str | None, str | None, str | None]:
+    actual_result_path = tmp_out / "result.json"
+    actual_hash = _sha256_file(actual_result_path)
+    expected_hash = _sha256_file(expected_result_path)
+    existing_result = out_dest / "result.json"
+    preserved_existing_bytes: bytes | None = None
+    if (
+        recorded_result_hash
+        and existing_result.is_file()
+        and not existing_result.is_symlink()
+        and _sha256_file(existing_result) == recorded_result_hash
+    ):
+        preserved_existing_bytes = existing_result.read_bytes()
+
+    result_differs = (
+        actual_hash != expected_hash
+        or (bool(recorded_result_hash) and actual_hash != recorded_result_hash)
+    )
+
+    fig_rel = actual_payload.get("figurePath")
+    if not isinstance(fig_rel, str) or not fig_rel.strip():
+        fig_rel = expected_fig_rel if isinstance(expected_fig_rel, str) and expected_fig_rel.strip() else None
+
+    actual_fig_src: Path | None = None
+    actual_fig_hash: str | None = None
+    expected_fig_hash: str | None = None
+    preserved_existing_fig_bytes: bytes | None = None
+    figure_differs = False
+
+    if isinstance(fig_rel, str):
+        actual_fig_src = _resolve_inside(tmp_out, fig_rel, "figurePath")
+        actual_fig_hash = _sha256_file(actual_fig_src)
+        if expected_fig_path is not None and expected_fig_path.is_file() and not expected_fig_path.is_symlink():
+            expected_fig_hash = _sha256_file(expected_fig_path)
+        existing_fig = out_dest / Path(*fig_rel.split("/"))
+        target_fig_hash = recorded_fig_hash or (expected_fig_hash or "")
+        if (
+            target_fig_hash
+            and existing_fig.is_file()
+            and not existing_fig.is_symlink()
+            and _sha256_file(existing_fig) == target_fig_hash
+        ):
+            preserved_existing_fig_bytes = existing_fig.read_bytes()
+        if expected_fig_hash is not None:
+            figure_differs = (
+                actual_fig_hash != expected_fig_hash
+                or (bool(recorded_fig_hash) and actual_fig_hash != recorded_fig_hash)
+            )
+        elif recorded_fig_hash:
+            figure_differs = actual_fig_hash != recorded_fig_hash
+
+    differs_from_verified = result_differs or figure_differs
+
+    if recorded_result_hash and expected_hash != recorded_result_hash:
+        raise ValueError(
+            f"{cid}: expected/{cid}/result.json SHA-256 ({expected_hash}) does not match "
+            f"lastRun.resultHash ({recorded_result_hash}); refusing to publish mismatched result.json"
+        )
+    if (
+        isinstance(fig_rel, str)
+        and recorded_fig_hash
+        and (expected_fig_hash is None or expected_fig_hash != recorded_fig_hash)
+    ):
+        raise ValueError(
+            f"{cid}: expected/{cid}/{fig_rel} SHA-256 ({expected_fig_hash!r}) does not match "
+            f"manifest expectedFigureHash ({recorded_fig_hash}); refusing to publish mismatched figure"
+        )
+
     if out_dest.exists():
         shutil.rmtree(out_dest)
     out_dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(tmp_out / "result.json", out_dest / "result.json")
-    fig_rel = actual_payload.get("figurePath")
-    if isinstance(fig_rel, str):
-        fig_src = _resolve_inside(tmp_out, fig_rel, "figurePath")
-        fig_dst = out_dest / Path(*fig_rel.split("/"))
-        fig_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(fig_src, fig_dst)
+
+    published_fig_hash: str | None = None
+    if differs_from_verified:
+        if preserved_existing_bytes is not None:
+            (out_dest / "result.json").write_bytes(preserved_existing_bytes)
+            published_hash = recorded_result_hash
+        else:
+            shutil.copy2(expected_result_path, out_dest / "result.json")
+            published_hash = expected_hash
+
+        if replay_out_dest.exists():
+            shutil.rmtree(replay_out_dest)
+        replay_out_dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(actual_result_path, replay_out_dest / "result.json")
+        replay_result_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(actual_result_path, replay_result_dest)
+
+        if isinstance(fig_rel, str) and actual_fig_src is not None:
+            fig_dst = out_dest / Path(*fig_rel.split("/"))
+            fig_dst.parent.mkdir(parents=True, exist_ok=True)
+            if preserved_existing_fig_bytes is not None:
+                fig_dst.write_bytes(preserved_existing_fig_bytes)
+                published_fig_hash = recorded_fig_hash or expected_fig_hash
+            elif expected_fig_path is not None and expected_fig_path.is_file() and not expected_fig_path.is_symlink():
+                shutil.copy2(expected_fig_path, fig_dst)
+                published_fig_hash = expected_fig_hash
+            else:
+                raise ValueError(
+                    f"{cid}: missing verified expected/{cid}/{fig_rel}; refusing to publish drifted figure beside original result.json"
+                )
+
+            replay_fig_dst = replay_out_dest / Path(*fig_rel.split("/"))
+            replay_fig_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(actual_fig_src, replay_fig_dst)
+    else:
+        shutil.copy2(actual_result_path, out_dest / "result.json")
+        published_hash = actual_hash
+        if isinstance(fig_rel, str) and actual_fig_src is not None:
+            fig_dst = out_dest / Path(*fig_rel.split("/"))
+            fig_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(actual_fig_src, fig_dst)
+            published_fig_hash = actual_fig_hash
+        if replay_result_dest.is_file() and not replay_result_dest.is_symlink():
+            replay_result_dest.unlink()
+        if replay_out_dest.exists():
+            shutil.rmtree(replay_out_dest)
+
+    return (
+        published_hash,
+        actual_hash,
+        differs_from_verified,
+        result_differs,
+        figure_differs,
+        published_fig_hash,
+        actual_fig_hash,
+        fig_rel,
+    )
+
+
+_GLOBAL_SAMPLE_ID_SYSTEM_ALIASES = {
+    "ukb_eid": "ukb_eid",
+    "uk_biobank_eid": "ukb_eid",
+    "ukbiobank_eid": "ukb_eid",
+    "biosample": "biosample",
+    "biosample_id": "biosample",
+    "ncbi_biosample": "biosample",
+    "sra_sample": "sra_sample",
+    "sra_sample_id": "sra_sample",
+    "geo_sample": "geo_sample",
+    "geo_gsm": "geo_sample",
+    "dbgap_subject_id": "dbgap_subject_id",
+    "dbgap_id": "dbgap_subject_id",
+    "orcid": "orcid",
+    "orcid_id": "orcid",
+}
+
+_TABULAR_EXTENSIONS = (".csv", ".tsv", ".tab")
+_BINARY_DATA_EXTENSIONS = (
+    ".xlsx", ".xls", ".ods", ".parquet", ".h5ad", ".h5", ".hdf5", ".loom",
+    ".rds", ".rda", ".rdata", ".npz", ".npy", ".feather", ".arrow", ".ipc",
+    ".bam", ".cram", ".sam", ".bcf", ".vcf", ".fastq", ".fq", ".fasta", ".fa",
+    ".fna", ".faa", ".bed", ".gff", ".gff3", ".gtf", ".mtx", ".nc", ".cdf",
+    ".mat", ".sav", ".dta", ".sas7bdat", ".biom", ".mzml", ".mzxml", ".fcs",
+    ".nii", ".json", ".jsonl", ".ndjson",
+)
+_COMPRESSED_DATA_SUFFIXES = (
+    ".vcf.gz", ".fastq.gz", ".fq.gz", ".fasta.gz", ".fa.gz", ".fna.gz", ".faa.gz",
+    ".bed.gz", ".gff.gz", ".gff3.gz", ".gtf.gz", ".mtx.gz", ".nii.gz", ".csv.gz",
+    ".tsv.gz", ".tab.gz", ".sam.gz",
+)
+
+
+_PURE_INTEGER_ID_RE = re.compile(r"^[+-]?[0-9]+$", re.ASCII)
+
+
+def _normalize_sample_id_for_overlap(raw: str) -> str:
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    if _PURE_INTEGER_ID_RE.match(trimmed):
+        sign = "-" if trimmed.startswith("-") else ""
+        unsigned = trimmed[1:] if trimmed[0] in "+-" else trimmed
+        digits = unsigned.lstrip("0")
+        return "0" if not digits else f"{sign}{digits}"
+    return trimmed.lower()
+
+
+def _hash_normalized_sample_id(raw: str) -> str:
+    return hashlib.sha256(_normalize_sample_id_for_overlap(raw).encode("utf-8")).hexdigest()
+
+
+def _extract_unit_identities(du: dict[str, Any]) -> tuple[set[str], set[str]]:
+    raw_norm = {
+        norm
+        for u in (du.get("unitIds") or [])
+        if (norm := _normalize_sample_id_for_overlap(str(u)))
+    }
+    hashed = {
+        str(h).strip().lower()
+        for h in (du.get("unitIdHashes") or [])
+        if str(h).strip()
+    }
+    return raw_norm, hashed
+
+
+def _unit_identities_overlap(
+    raw_a: set[str],
+    hash_a: set[str],
+    raw_b: set[str],
+    hash_b: set[str],
+) -> bool:
+    if (not raw_a and not hash_a) or (not raw_b and not hash_b):
+        return False
+    if raw_a and raw_b:
+        if raw_a & raw_b:
+            return True
+        if not hash_a and not hash_b:
+            return False
+    all_h_a = set(hash_a) | {hashlib.sha256(n.encode("utf-8")).hexdigest() for n in raw_a}
+    all_h_b = set(hash_b) | {hashlib.sha256(n.encode("utf-8")).hexdigest() for n in raw_b}
+    return bool(all_h_a & all_h_b)
+
+
+def _normalize_sample_id_system(raw: str) -> str:
+    canonical = re.sub(r"[\\s-]+", "_", raw.strip().lower())
+    return _GLOBAL_SAMPLE_ID_SYSTEM_ALIASES.get(canonical, canonical)
+
+
+def _classify_input_kind_by_ext(name: str) -> str:
+    lower = name.replace("\\\\", "/").strip().lower()
+    if any(lower.endswith(sfx) for sfx in _COMPRESSED_DATA_SUFFIXES):
+        return "binary-data"
+    if any(lower.endswith(ext) for ext in _TABULAR_EXTENSIONS):
+        return "tabular"
+    if any(lower.endswith(ext) for ext in _BINARY_DATA_EXTENSIONS):
+        return "binary-data"
+    if lower.endswith(".pdf"):
+        return "pdf"
+    if lower.endswith((".md", ".markdown", ".txt", ".rst", ".rtf", ".doc", ".docx")):
+        return "notes"
+    return "other"
+
+
+def _is_eligible_measured_check(check: dict[str, Any]) -> bool:
+    if check.get("kind") != "data":
+        return False
+    src_kind = check.get("evidenceSourceKind")
+    if src_kind is not None and src_kind != "measured":
+        return False
+    declared = check.get("declaredInputs")
+    if not isinstance(declared, list) or len(declared) == 0:
+        return False
+    last_run = check.get("lastRun")
+    if not isinstance(last_run, dict) or not isinstance(last_run.get("inputHashes"), dict):
+        return False
+    input_hashes = last_run["inputHashes"]
+    recorded_kinds = last_run.get("inputFileKinds") if isinstance(last_run.get("inputFileKinds"), dict) else {}
+    has_data = False
+    for inp in declared:
+        h = input_hashes.get(inp)
+        if not isinstance(h, str) or not h.strip():
+            return False
+        k = recorded_kinds.get(inp) or _classify_input_kind_by_ext(inp)
+        if k in ("tabular", "binary-data"):
+            has_data = True
+    return has_data
+
+
+def _verify_replicated_claims(
+    project_meta: dict[str, Any],
+    claims: list[dict[str, Any]],
+    manifest_claims_by_id: dict[str, dict[str, Any]],
+    checks_by_id: dict[str, dict[str, Any]],
+    check_row_fps: dict[str, dict[str, int]],
+    verified_verdicts_by_id: dict[str, Any],
+    verified_sources: dict[str, str],
+    reproduced_results: dict[str, dict[str, Any]],
+    verified_baseline_result_hashes: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    verified_replicated: list[str] = []
+    baseline_result_hashes = verified_baseline_result_hashes or {}
+    sampling_records = project_meta.get("sourceSamplingRecords")
+    if not isinstance(sampling_records, dict):
+        sampling_records = {}
+    ancestry_checks = project_meta.get("ancestryChecks")
+    if not isinstance(ancestry_checks, dict):
+        ancestry_checks = {}
+    require_break_it = bool(project_meta.get("requireBreakItForReplication", True))
+    claims_by_id: dict[str, dict[str, Any]] = {
+        str(c["id"]): c for c in claims if isinstance(c, dict) and isinstance(c.get("id"), str)
+    }
+
+    # Build transitive derivedFromHashes lineage graph across all exported + ancestry checks.
+    parents_by_hash: dict[str, set[str]] = {}
+    all_checks_list: list[dict[str, Any]] = list(checks_by_id.values()) + [
+        c for c in ancestry_checks.values() if isinstance(c, dict)
+    ]
+    for chk in all_checks_list:
+        du = chk.get("dataUnit") if isinstance(chk.get("dataUnit"), dict) else {}
+        derived = {str(h).strip().lower() for h in (du.get("derivedFromHashes") or []) if str(h).strip()}
+        if not derived:
+            continue
+        inputs = {str(h).strip().lower() for h in (du.get("inputHashes") or []) if str(h).strip()}
+        passage = chk.get("passage")
+        if isinstance(passage, dict) and isinstance(passage.get("sourceHash"), str) and passage["sourceHash"].strip():
+            inputs.add(passage["sourceHash"].strip().lower())
+        for inp_h in inputs:
+            parents_by_hash.setdefault(inp_h, set()).update(d for d in derived if d != inp_h)
+
+    def _expand_lineage(chk: dict[str, Any]) -> set[str]:
+        du = chk.get("dataUnit") if isinstance(chk.get("dataUnit"), dict) else {}
+        seeds = {
+            str(h).strip().lower()
+            for h in list(du.get("inputHashes") or []) + list(du.get("derivedFromHashes") or [])
+            if str(h).strip()
+        }
+        passage = chk.get("passage")
+        if isinstance(passage, dict) and isinstance(passage.get("sourceHash"), str) and passage["sourceHash"].strip():
+            seeds.add(passage["sourceHash"].strip().lower())
+        closure = set(seeds)
+        stack = list(seeds)
+        while stack:
+            cur = stack.pop()
+            for parent in parents_by_hash.get(cur, ()):
+                if parent not in closure:
+                    closure.add(parent)
+                    stack.append(parent)
+        return closure
+
+    def _is_valid_sampling_record(rec: Any) -> bool:
+        if not isinstance(rec, dict):
+            return False
+        if rec.get("confirmedBy") != "scientist":
+            return False
+        for req_f in ("sourceFile", "sourceHash", "sampledPopulation", "sampleIdSystem", "cohortId", "confirmedAt"):
+            if not isinstance(rec.get(req_f), str) or not rec[req_f].strip():
+                return False
+        return True
+
+    valid_sampling_records: list[dict[str, Any]] = [
+        rec
+        for key, rec in sampling_records.items()
+        if _is_valid_sampling_record(rec) and str(rec.get("sourceFile", "")).strip() == str(key).strip()
+    ]
+
+    def _resolve_sampling(chk: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+        declared = chk.get("declaredInputs") or []
+        last_run = chk.get("lastRun") if isinstance(chk.get("lastRun"), dict) else {}
+        run_hashes = last_run.get("inputHashes") if isinstance(last_run.get("inputHashes"), dict) else {}
+        recorded_kinds = last_run.get("inputFileKinds") if isinstance(last_run.get("inputFileKinds"), dict) else {}
+        primary_inputs = [
+            inp for inp in declared
+            if (recorded_kinds.get(inp) or _classify_input_kind_by_ext(inp)) in ("tabular", "binary-data")
+        ]
+        if not primary_inputs:
+            return [], "no measured data inputs"
+        matched: list[dict[str, Any]] = []
+        matched_hashes: set[str] = set()
+        du = chk.get("dataUnit") if isinstance(chk.get("dataUnit"), dict) else {}
+        unit_col_by_input = du.get("unitColumnByInput") if isinstance(du.get("unitColumnByInput"), dict) else None
+        for inp in primary_inputs:
+            expected_h = (verified_sources.get(inp) or run_hashes.get(inp) or "").strip().lower()
+            if not expected_h:
+                return [], f"missing verified SHA-256 hash for {inp!r}"
+            rec = sampling_records.get(inp)
+            if not isinstance(rec, dict):
+                return [], f"missing scientist-confirmed SourceSamplingRecord for {inp!r}"
+            if str(rec.get("sourceFile", "")).strip() != inp:
+                return [], f"SourceSamplingRecord for {inp!r} has mismatched sourceFile {rec.get('sourceFile')!r}"
+            if rec.get("confirmedBy") != "scientist":
+                return [], f"SourceSamplingRecord for {inp!r} is not scientist-confirmed"
+            if str(rec.get("sourceHash", "")).strip().lower() != expected_h:
+                return [], f"SourceSamplingRecord hash mismatch for {inp!r}"
+            for req_f in ("sampledPopulation", "sampleIdSystem", "cohortId", "confirmedAt"):
+                if not isinstance(rec.get(req_f), str) or not rec[req_f].strip():
+                    return [], f"SourceSamplingRecord for {inp!r} missing {req_f}"
+            matched.append(rec)
+            matched_hashes.add(expected_h)
+
+        # Ensure no extra unconfirmed measured inputHash exists in dataUnit.inputHashes outside declaredInputs.
+        non_data_declared_hashes: set[str] = set()
+        for inp in declared:
+            if inp in primary_inputs:
+                continue
+            h_val = (verified_sources.get(inp) or run_hashes.get(inp) or "").strip().lower()
+            if h_val:
+                non_data_declared_hashes.add(h_val)
+        for raw_h in (du.get("inputHashes") or []):
+            h_norm = str(raw_h).strip().lower()
+            if not h_norm or h_norm in matched_hashes or h_norm in non_data_declared_hashes:
+                continue
+            extra_rec = next(
+                (r for r in valid_sampling_records if str(r.get("sourceHash", "")).strip().lower() == h_norm),
+                None,
+            )
+            if extra_rec is None:
+                return [], f"unconfirmed extra inputHash {h_norm!r} in dataUnit.inputHashes"
+            matched.append(extra_rec)
+            matched_hashes.add(h_norm)
+
+        tabular_recs = [
+            rec for rec in matched
+            if (recorded_kinds.get(rec["sourceFile"]) or _classify_input_kind_by_ext(rec["sourceFile"])) == "tabular"
+        ]
+        for rec in matched:
+            src_file = rec["sourceFile"]
+            is_tabular = (recorded_kinds.get(src_file) or _classify_input_kind_by_ext(src_file)) == "tabular"
+            conf_col = rec.get("sampleIdColumn")
+            expected_col = conf_col.strip() if isinstance(conf_col, str) else ""
+            if is_tabular and not expected_col:
+                return [], f"missing scientist-confirmed sampleIdColumn for tabular source {src_file!r}"
+            if expected_col:
+                if unit_col_by_input is not None:
+                    actual_col = str(unit_col_by_input.get(src_file, "")).strip()
+                elif len(matched) == 1 or (is_tabular and len(tabular_recs) == 1):
+                    actual_col = str(du.get("unitColumn") or "").strip()
+                else:
+                    actual_col = ""
+                if actual_col != expected_col:
+                    return [], (
+                        f"sampleIdColumn mismatch for {src_file!r} "
+                        f"(expected {expected_col!r}, extracted {actual_col or '(none)'!r})"
+                    )
+        return matched, None
+
+    def _get_row_fps_for_check(cid: str, chk: dict[str, Any]) -> dict[str, int]:
+        if cid in check_row_fps:
+            return check_row_fps[cid]
+        du = chk.get("dataUnit") if isinstance(chk.get("dataUnit"), dict) else {}
+        inline = du.get("rowFingerprintCounts")
+        if isinstance(inline, dict):
+            return {str(k): int(v) for k, v in inline.items() if isinstance(v, int) and v > 0}
+        return {}
+
+    def _pair_checks_disjoint(
+        cid_a: str,
+        chk_a: dict[str, Any],
+        cid_b: str,
+        chk_b: dict[str, Any],
+        allow_passage_ancestor: bool = False,
+    ) -> tuple[bool, str]:
+        du_a = chk_a.get("dataUnit") if isinstance(chk_a.get("dataUnit"), dict) else {}
+        du_b = chk_b.get("dataUnit") if isinstance(chk_b.get("dataUnit"), dict) else {}
+        if _expand_lineage(chk_a) & _expand_lineage(chk_b):
+            return False, "shared input or transitive derived lineage"
+
+        agent_cohorts_a = {str(c).strip().lower() for c in (du_a.get("cohortIds") or []) if str(c).strip()}
+        agent_cohorts_b = {str(c).strip().lower() for c in (du_b.get("cohortIds") or []) if str(c).strip()}
+        if agent_cohorts_a & agent_cohorts_b:
+            return False, "shared cohortIds"
+
+        if allow_passage_ancestor and chk_b.get("kind") == "passage" and _is_eligible_measured_check(chk_a):
+            return True, "disjoint-from-passage-ancestor"
+
+        if du_a.get("rowFingerprintsTruncated") is True or du_b.get("rowFingerprintsTruncated") is True:
+            return False, "truncated row fingerprints"
+        if du_a.get("rowFingerprintsMissing") is True or du_b.get("rowFingerprintsMissing") is True:
+            return False, "missing row fingerprints"
+
+        fps_a = _get_row_fps_for_check(cid_a, chk_a)
+        fps_b = _get_row_fps_for_check(cid_b, chk_b)
+        for cid, chk, fps in ((cid_a, chk_a, fps_a), (cid_b, chk_b, fps_b)):
+            declared = chk.get("declaredInputs") or []
+            last_run = chk.get("lastRun") if isinstance(chk.get("lastRun"), dict) else {}
+            recorded_kinds = last_run.get("inputFileKinds") if isinstance(last_run.get("inputFileKinds"), dict) else {}
+            has_tabular = any((recorded_kinds.get(inp) or _classify_input_kind_by_ext(inp)) == "tabular" for inp in declared)
+            if has_tabular and not fps:
+                return False, f"{cid} missing row-fingerprints.json"
+
+        shared_rows = sum(min(cnt, fps_b.get(h, 0)) for h, cnt in fps_a.items() if cnt > 0 and fps_b.get(h, 0) > 0)
+        if shared_rows > 0:
+            return False, f"shared canonical rows ({shared_rows})"
+
+        recs_a, err_a = _resolve_sampling(chk_a)
+        if err_a is not None:
+            return False, f"{cid_a}: {err_a}"
+        recs_b, err_b = _resolve_sampling(chk_b)
+        if err_b is not None:
+            return False, f"{cid_b}: {err_b}"
+
+        cohorts_a = {r["cohortId"].strip().lower() for r in recs_a}
+        cohorts_b = {r["cohortId"].strip().lower() for r in recs_b}
+        if cohorts_a & cohorts_b:
+            return False, "shared scientist-confirmed cohortId"
+
+        sys_a = {_normalize_sample_id_system(r["sampleIdSystem"]) for r in recs_a}
+        sys_b = {_normalize_sample_id_system(r["sampleIdSystem"]) for r in recs_b}
+        if len(sys_a) != 1 or len(sys_b) != 1 or sys_a != sys_b:
+            return False, "incompatible sampleIdSystem across contributing files"
+
+        raw_a, hash_a = _extract_unit_identities(du_a)
+        raw_b, hash_b = _extract_unit_identities(du_b)
+        if _unit_identities_overlap(raw_a, hash_a, raw_b, hash_b):
+            return False, "overlapping unitIds"
+        if (not raw_a and not hash_a) or (not raw_b and not hash_b):
+            return False, "missing unitIds"
+        if du_a.get("hasMissingUnitIds") is True or du_b.get("hasMissingUnitIds") is True:
+            return False, "one or more rows have a blank value in the confirmed sample ID column"
+        return True, "disjoint"
+
+    def _pair_is_disjoint(cid_a: str, cid_b: str) -> tuple[bool, str]:
+        return _pair_checks_disjoint(cid_a, checks_by_id[cid_a], cid_b, checks_by_id[cid_b])
+
+    def _collect_refined_ancestor_ids(claim: dict[str, Any]) -> list[str]:
+        anc_ids: list[str] = []
+        seen_anc: set[str] = set()
+        for raw_id in (claim.get("refinedFromCheckIds") or []):
+            if isinstance(raw_id, str) and raw_id.strip() and raw_id not in seen_anc:
+                seen_anc.add(raw_id)
+                anc_ids.append(raw_id)
+        visited_claims: set[str] = {str(claim.get("id", ""))}
+        cursor = claim.get("refinedFrom")
+        while isinstance(cursor, str) and cursor and cursor not in visited_claims:
+            visited_claims.add(cursor)
+            parent = claims_by_id.get(cursor)
+            if parent is None:
+                break
+            for link in (parent.get("evidence") or []):
+                if isinstance(link, dict) and link.get("role") != "context":
+                    cid = link.get("checkId")
+                    if isinstance(cid, str) and cid and cid not in seen_anc:
+                        seen_anc.add(cid)
+                        anc_ids.append(cid)
+            for saved_id in (parent.get("refinedFromCheckIds") or []):
+                if isinstance(saved_id, str) and saved_id and saved_id not in seen_anc:
+                    seen_anc.add(saved_id)
+                    anc_ids.append(saved_id)
+            cursor = parent.get("refinedFrom")
+        return anc_ids
+
+    def _normalize_measured_input_path(raw: str) -> str:
+        norm = raw.strip().replace("\\\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return re.sub(r"/{2,}", "/", norm)
+
+    def _extract_verified_measured_file_hashes(chk: dict[str, Any]) -> dict[str, str]:
+        if not _is_eligible_measured_check(chk):
+            return {}
+        last_run = chk.get("lastRun") if isinstance(chk.get("lastRun"), dict) else {}
+        run_hashes = last_run.get("inputHashes") if isinstance(last_run.get("inputHashes"), dict) else {}
+        recorded_kinds = last_run.get("inputFileKinds") if isinstance(last_run.get("inputFileKinds"), dict) else {}
+        out: dict[str, str] = {}
+        for inp in (chk.get("declaredInputs") or []):
+            if not isinstance(inp, str) or not inp.strip():
+                continue
+            kind = recorded_kinds.get(inp) or _classify_input_kind_by_ext(inp)
+            if kind not in ("tabular", "binary-data"):
+                continue
+            raw_h = run_hashes.get(inp)
+            h = raw_h.strip().lower() if isinstance(raw_h, str) else ""
+            if not h:
+                continue
+            vs_h = verified_sources.get(inp)
+            if not isinstance(vs_h, str) or vs_h.strip().lower() != h:
+                continue
+            norm_path = _normalize_measured_input_path(inp)
+            if norm_path:
+                out[norm_path] = h
+        return out
+
+    def _compute_target_check_run_hash(
+        target_cid: str,
+        target_chk: dict[str, Any] | None,
+    ) -> str | None:
+        if not isinstance(target_chk, dict):
+            return None
+        last_run = target_chk.get("lastRun")
+        if not isinstance(last_run, dict):
+            return None
+        raw_script_hash = last_run.get("scriptHash")
+        raw_params_hash = last_run.get("paramsHash")
+        raw_result_hash = last_run.get("resultHash")
+        script_hash = raw_script_hash.strip() if isinstance(raw_script_hash, str) else ""
+        params_hash = raw_params_hash.strip() if isinstance(raw_params_hash, str) else ""
+        fallback_result_hash = baseline_result_hashes.get(target_cid)
+        result_hash = (
+            raw_result_hash.strip()
+            if isinstance(raw_result_hash, str) and raw_result_hash.strip()
+            else (fallback_result_hash.strip() if isinstance(fallback_result_hash, str) else "")
+        )
+        if not (script_hash and params_hash and result_hash):
+            return None
+        raw_input_hashes = last_run.get("inputHashes")
+        run_input_entries: list[tuple[str, str]] = []
+        if isinstance(raw_input_hashes, dict):
+            for k, v in raw_input_hashes.items():
+                ks = k.strip() if isinstance(k, str) else ""
+                vs = v.strip() if isinstance(v, str) else ""
+                if ks and vs:
+                    run_input_entries.append((ks, vs))
+        run_input_entries.sort(key=lambda item: item[0].encode("utf-16-be"))
+        if run_input_entries:
+            input_fp = ",".join(f"{k}={v}" for k, v in run_input_entries)
+        else:
+            du = target_chk.get("dataUnit")
+            du_hashes = du.get("inputHashes") if isinstance(du, dict) else None
+            cleaned = sorted(
+                (h.strip() for h in (du_hashes if isinstance(du_hashes, list) else []) if isinstance(h, str) and h.strip()),
+                key=lambda s: s.encode("utf-16-be"),
+            )
+            input_fp = ",".join(cleaned)
+        return f"{script_hash}:{params_hash}:{result_hash}:{input_fp}"
+
+    def _validate_targeted_check_freshness(
+        check_id: str,
+        check: dict[str, Any],
+        role_label: str,
+        checks_map: dict[str, dict[str, Any]],
+        out_errors: list[str],
+    ) -> bool:
+        target_cid_val = check.get("targetCheckId")
+        if not isinstance(target_cid_val, str) or not target_cid_val.strip():
+            return True
+        trimmed_target = target_cid_val.strip()
+        target_obj = checks_map.get(trimmed_target)
+        current_run_hash = _compute_target_check_run_hash(trimmed_target, target_obj)
+        if current_run_hash is None:
+            if isinstance(target_obj, dict) and target_obj.get("kind") == "data":
+                out_errors.append(
+                    f"targeted {role_label} check {check_id!r} (targeting {trimmed_target!r}) has unverifiable target check metadata: "
+                    f"target check is missing required lastRun/baseline hashes to verify targetCheckRunHash"
+                )
+                return False
+            return True
+        recorded_run_hash = check.get("targetCheckRunHash")
+        if (
+            not isinstance(recorded_run_hash, str)
+            or not recorded_run_hash.strip()
+            or recorded_run_hash != current_run_hash
+        ):
+            out_errors.append(
+                f"targeted {role_label} check {check_id!r} (targeting {trimmed_target!r}) has stale target metadata: "
+                f"targetCheckRunHash is missing or does not match target check's current run hash"
+            )
+            return False
+        return True
+
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        claim_id = str(claim.get("id", ""))
+        m_claim = manifest_claims_by_id.get(claim_id)
+        if not isinstance(m_claim, dict) or m_claim.get("primaryStatus") != "replicated":
+            continue
+
+        ancestor_check_ids = _collect_refined_ancestor_ids(claim)
+        evidence = claim.get("evidence") or []
+        active_core_ids: set[str] = {
+            str(l.get("checkId", ""))
+            for l in evidence
+            if isinstance(l, dict)
+            and l.get("role") in ("primary", "replication")
+            and str(l.get("checkId", "")) in checks_by_id
+        }
+        supporting_ids: list[str] = []
+        supporting_break_it_checks: list[tuple[dict[str, Any], bool]] = []
+        has_valid_measured_break_it = False
+        has_unhealthy_break_it = False
+        stale_target_errors: list[str] = []
+        has_orphaned_control = False
+        has_fragility = False
+        has_contradiction = False
+        missing_linked_error: str | None = None
+
+        for link in evidence:
+            if not isinstance(link, dict):
+                continue
+            cid = str(link.get("checkId", ""))
+            role = link.get("role")
+            chk = checks_by_id.get(cid)
+            if not isinstance(chk, dict):
+                missing_linked_error = f"linked {role} check {cid!r} is missing from bundle"
+                if role == "break-it":
+                    has_unhealthy_break_it = True
+                continue
+            kind = str(chk.get("kind", ""))
+            if kind == "data":
+                payload = reproduced_results.get(cid)
+                if not isinstance(payload, dict):
+                    payload = {"verdict": verified_verdicts_by_id.get(cid)}
+            else:
+                payload = {"verdict": verified_verdicts_by_id.get(cid)}
+            raw_verdict = payload.get("verdict")
+            pred = link.get("predicts")
+            shared_boundaries = (
+                _collect_shared_competing_boundaries(claim, pred["metric"], claims)
+                if isinstance(pred, dict) and isinstance(pred.get("metric"), str)
+                else None
+            )
+            eff_verdict = _effective_verdict(kind, payload, link, shared_boundaries)
+            target_cid = chk.get("targetCheckId")
+            target_not_active = (
+                role in ("control", "break-it")
+                and isinstance(target_cid, str)
+                and bool(target_cid.strip())
+                and target_cid.strip() not in active_core_ids
+            )
+            is_valid_raw = raw_verdict not in ("failed", "stale")
+            if is_valid_raw and not target_not_active and raw_verdict == "fragile":
+                has_fragility = True
+
+            if role in ("primary", "replication"):
+                if kind == "data" and is_valid_raw and _is_eligible_measured_check(chk):
+                    if eff_verdict == "contradicts":
+                        has_contradiction = True
+                    elif eff_verdict == "supports":
+                        anc_ok = True
+                        for anc_id in ancestor_check_ids:
+                            anc_chk = checks_by_id.get(anc_id) or (
+                                ancestry_checks.get(anc_id) if isinstance(ancestry_checks.get(anc_id), dict) else None
+                            )
+                            if anc_chk is None:
+                                anc_ok = False
+                                break
+                            ok_anc, _ = _pair_checks_disjoint(
+                                cid, chk, anc_id, anc_chk, allow_passage_ancestor=True
+                            )
+                            if not ok_anc:
+                                anc_ok = False
+                                break
+                        if anc_ok:
+                            supporting_ids.append(cid)
+            elif role == "control":
+                if target_not_active:
+                    has_orphaned_control = True
+                elif eff_verdict in ("fragile", "contradicts", "failed", "stale"):
+                    has_fragility = True
+                else:
+                    _validate_targeted_check_freshness(cid, chk, "control", checks_by_id, stale_target_errors)
+            elif role == "break-it":
+                if target_not_active:
+                    has_unhealthy_break_it = True
+                    continue
+                if raw_verdict in ("failed", "stale") or eff_verdict in ("failed", "stale"):
+                    has_unhealthy_break_it = True
+                    continue
+                # Validate targetCheckRunHash freshness on EVERY active targeted break-it BEFORE
+                # filtering to supporting targets, matching evaluator.ts freshness rules.
+                target_run_hash_stale = not _validate_targeted_check_freshness(
+                    cid, chk, "break-it", checks_by_id, stale_target_errors
+                )
+                if eff_verdict in ("fragile", "contradicts"):
+                    has_fragility = True
+                elif eff_verdict == "supports" and _is_eligible_measured_check(chk):
+                    supporting_break_it_checks.append((chk, target_run_hash_stale))
+
+        has_excluded_targeted_non_supporting_break_it = False
+        has_excluded_targeted_no_overlap_break_it = False
+        has_excluded_untargeted_break_it = False
+        if supporting_break_it_checks:
+            supporting_id_set = set(supporting_ids)
+            supporting_measured_by_path: dict[str, set[str]] = {}
+            for sup_cid in supporting_ids:
+                sup_chk = checks_by_id.get(sup_cid)
+                if isinstance(sup_chk, dict):
+                    for norm_p, h in _extract_verified_measured_file_hashes(sup_chk).items():
+                        supporting_measured_by_path.setdefault(norm_p, set()).add(h)
+            for bi_chk, target_run_hash_stale in supporting_break_it_checks:
+                bi_target = bi_chk.get("targetCheckId")
+                bi_measured = _extract_verified_measured_file_hashes(bi_chk)
+                if isinstance(bi_target, str) and bi_target.strip():
+                    trimmed_target = bi_target.strip()
+                    if trimmed_target in supporting_id_set:
+                        if target_run_hash_stale:
+                            continue
+                        target_chk = checks_by_id.get(trimmed_target)
+                        target_measured = (
+                            _extract_verified_measured_file_hashes(target_chk)
+                            if isinstance(target_chk, dict)
+                            else {}
+                        )
+                        if any(target_measured.get(p) == h for p, h in bi_measured.items()):
+                            has_valid_measured_break_it = True
+                            continue
+                        has_excluded_targeted_no_overlap_break_it = True
+                    else:
+                        has_excluded_targeted_non_supporting_break_it = True
+                    continue
+                if any(h in supporting_measured_by_path.get(p, ()) for p, h in bi_measured.items()):
+                    has_valid_measured_break_it = True
+                    continue
+                has_excluded_untargeted_break_it = True
+
+        claim_has_error = False
+        if missing_linked_error is not None:
+            errors.append(f"claim {claim_id}: manifest primaryStatus='replicated' invalid ({missing_linked_error})")
+            continue
+        if has_orphaned_control:
+            errors.append(
+                f"claim {claim_id}: manifest primaryStatus='replicated' has orphaned control check targeting inactive primary"
+            )
+            continue
+        if has_contradiction or has_fragility:
+            errors.append(
+                f"claim {claim_id}: manifest primaryStatus='replicated' invalid due to contradicting or fragile linked check"
+            )
+            claim_has_error = True
+        if stale_target_errors:
+            for stale_msg in stale_target_errors:
+                errors.append(
+                    f"claim {claim_id}: manifest primaryStatus='replicated' invalid ({stale_msg})"
+                )
+            claim_has_error = True
+        if has_contradiction or has_fragility:
+            continue
+        if has_unhealthy_break_it:
+            errors.append(
+                f"claim {claim_id}: manifest primaryStatus='replicated' has unhealthy (failed/stale/fragile/contradicting) break-it check"
+            )
+            claim_has_error = True
+        if require_break_it and not has_valid_measured_break_it:
+            if supporting_break_it_checks:
+                reason_parts: list[str] = []
+                if has_excluded_targeted_non_supporting_break_it:
+                    reason_parts.append(
+                        "targeted break-it check(s) do not target an active supporting measured primary/replication check"
+                    )
+                if has_excluded_targeted_no_overlap_break_it:
+                    reason_parts.append(
+                        "targeted break-it check(s) share no verified measured data file with matching path and SHA-256 hash with their target check"
+                    )
+                if has_excluded_untargeted_break_it:
+                    reason_parts.append(
+                        "untargeted break-it check(s) share no verified measured data file with matching path and SHA-256 hash with active supporting measured checks"
+                    )
+                if reason_parts:
+                    errors.append(
+                        f"claim {claim_id}: manifest primaryStatus='replicated' lacks a passing eligible measured-data break-it check "
+                        f"({'; '.join(reason_parts)})"
+                    )
+                elif not claim_has_error:
+                    errors.append(
+                        f"claim {claim_id}: manifest primaryStatus='replicated' lacks a passing eligible measured-data break-it check"
+                    )
+            else:
+                errors.append(
+                    f"claim {claim_id}: manifest primaryStatus='replicated' lacks a passing eligible measured-data break-it check"
+                )
+            claim_has_error = True
+        if claim_has_error:
+            continue
+
+        found_disjoint_pair = False
+        reasons: list[str] = []
+        for idx_i in range(len(supporting_ids)):
+            for idx_j in range(idx_i + 1, len(supporting_ids)):
+                ok_pair, pair_reason = _pair_is_disjoint(supporting_ids[idx_i], supporting_ids[idx_j])
+                if ok_pair:
+                    found_disjoint_pair = True
+                    break
+                reasons.append(f"({supporting_ids[idx_i]}, {supporting_ids[idx_j]}): {pair_reason}")
+            if found_disjoint_pair:
+                break
+
+        if not found_disjoint_pair:
+            detail = "; ".join(reasons[:3]) if reasons else "fewer than 2 supporting measured data checks"
+            errors.append(
+                f"claim {claim_id}: manifest primaryStatus='replicated' cannot be verified from exported provenance/row-fingerprints ({detail})"
+            )
+        else:
+            verified_replicated.append(claim_id)
+
+    return verified_replicated, errors
 
 
 def main() -> int:
@@ -1574,6 +2874,12 @@ def main() -> int:
         help="Absolute numeric tolerance for metric and table verification.",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Per-check execution timeout in seconds (default: 300).",
+    )
+    parser.add_argument(
         "--env-python",
         action="append",
         default=[],
@@ -1583,6 +2889,9 @@ def main() -> int:
     args = parser.parse_args()
     if not math.isfinite(args.tolerance) or args.tolerance < 0:
         sys.stderr.write(f"ERROR: --tolerance must be a finite non-negative number (got {args.tolerance!r})\\n")
+        return 1
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        sys.stderr.write(f"ERROR: --timeout must be a positive finite number of seconds (got {args.timeout!r})\\n")
         return 1
 
     env_python_overrides: dict[str, str] = {}
@@ -1611,13 +2920,20 @@ def main() -> int:
     expected_dir = bundle_dir / "expected"
 
     errors: list[str] = []
+    warnings: list[str] = []
+    notices: list[str] = list(REPLAY_LIMITATION_NOTICES)
     verified_sources: dict[str, str] = {}
     verified_checks: list[dict[str, Any]] = []
     reproduced_results: dict[str, dict[str, Any]] = {}
     expected_results: dict[str, dict[str, Any]] = {}
+    environment_checks: dict[str, dict[str, Any]] = {}
+    prediction_graded_verdicts: list[dict[str, Any]] = []
 
     try:
-        json.loads((bundle_dir / "project.json").read_text(encoding="utf-8"))
+        project_meta_raw = json.loads((bundle_dir / "project.json").read_text(encoding="utf-8"))
+        if not isinstance(project_meta_raw, dict):
+            raise ValueError("project.json must be a JSON object")
+        project_meta: dict[str, Any] = project_meta_raw
         claims_doc = json.loads((bundle_dir / "claims.json").read_text(encoding="utf-8"))
         claims = claims_doc.get("claims", [])
         if not isinstance(claims, list):
@@ -1664,20 +2980,29 @@ def main() -> int:
         sys.stderr.write(f"ERROR: Failed to load bundle metadata: {exc}\\n")
         return 1
 
+    base_lock_path = bundle_dir / "${REQUIREMENTS_LOCK_FILE}"
+    base_lock_pins: dict[str, str] | None = None
     expected_lock_hash = manifest.get("requirementsLockHash")
     if expected_lock_hash is not None:
         if not isinstance(expected_lock_hash, str) or not expected_lock_hash.strip():
             errors.append("manifest: invalid requirementsLockHash")
         else:
-            lock_path = bundle_dir / "${REQUIREMENTS_LOCK_FILE}"
-            if not lock_path.is_file() or lock_path.is_symlink():
+            if not base_lock_path.is_file() or base_lock_path.is_symlink():
                 errors.append("manifest: missing ${REQUIREMENTS_LOCK_FILE}")
             else:
-                actual_lock_hash = _sha256_file(lock_path)
+                actual_lock_hash = _sha256_file(base_lock_path)
                 if actual_lock_hash != expected_lock_hash:
                     errors.append(
                         f"manifest: SHA-256 mismatch for ${REQUIREMENTS_LOCK_FILE} (expected {expected_lock_hash}, got {actual_lock_hash})"
                     )
+                else:
+                    base_lock_pins = _parse_lockfile_pins(base_lock_path)
+    elif base_lock_path.is_file() and not base_lock_path.is_symlink():
+        base_lock_pins = _parse_lockfile_pins(base_lock_path)
+    else:
+        warnings.append(
+            "Missing lockfile ${REQUIREMENTS_LOCK_FILE} in bundle; base Python package versions cannot be verified."
+        )
 
     # Step 1a: Verify EVERY exported source file in expected/manifest.json (including upstream lineage sources).
     for src_rel in sorted(manifest_sources.keys()):
@@ -1837,6 +3162,7 @@ def main() -> int:
 
     # Step 1c: Verify every check's declared inputs, script.py, params.json, and passage source hashes.
     ordered_checks: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    check_row_fps: dict[str, dict[str, int]] = {}
     for cid in sorted(manifest_checks_by_id.keys()):
         manifest_entry = manifest_checks_by_id[cid]
         check = checks_by_id.get(cid)
@@ -1967,6 +3293,55 @@ def main() -> int:
                     errors.append(
                         f"{cid}: {safe_env_rel} hash does not match check.json lastRun.{hash_field}"
                     )
+            fp_rel = manifest_entry.get("rowFingerprintsFile")
+            expected_fp_hash = manifest_entry.get("rowFingerprintsHash")
+            if fp_rel is not None:
+                try:
+                    safe_fp_rel = _assert_safe_rel_path(fp_rel, f"{cid}.rowFingerprintsFile")
+                    if not safe_fp_rel.startswith(check_prefix):
+                        raise ValueError(f"rowFingerprintsFile must reside under {check_prefix!r}")
+                    fp_src = _resolve_inside(bundle_dir, safe_fp_rel, f"{cid}.rowFingerprintsFile")
+                except Exception as exc:
+                    errors.append(f"{cid}: unsafe rowFingerprintsFile: {exc}")
+                    fp_src = None
+                if fp_src is not None:
+                    if not fp_src.is_file():
+                        errors.append(f"{cid}: missing {safe_fp_rel}")
+                    else:
+                        actual_fp_hash = _sha256_file(fp_src)
+                        if isinstance(expected_fp_hash, str) and expected_fp_hash.strip() and actual_fp_hash != expected_fp_hash:
+                            errors.append(
+                                f"{cid}: SHA-256 mismatch for {safe_fp_rel} (expected {expected_fp_hash}, got {actual_fp_hash})"
+                            )
+                        else:
+                            try:
+                                parsed_fp = json.loads(fp_src.read_text(encoding="utf-8"))
+                                if not isinstance(parsed_fp, dict) or not all(
+                                    isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0
+                                    for k, v in parsed_fp.items()
+                                ):
+                                    errors.append(f"{cid}: {safe_fp_rel} must map row hashes to positive integers")
+                                else:
+                                    check_row_fps[cid] = parsed_fp
+                            except Exception as exc:
+                                errors.append(f"{cid}: invalid {safe_fp_rel}: {exc}")
+            else:
+                default_fp = checks_dir / cid / "${ROW_FINGERPRINTS_FILE}"
+                if default_fp.is_file() and not default_fp.is_symlink():
+                    try:
+                        parsed_fp = json.loads(default_fp.read_text(encoding="utf-8"))
+                        if isinstance(parsed_fp, dict):
+                            check_row_fps[cid] = {
+                                str(k): int(v) for k, v in parsed_fp.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                            }
+                    except Exception:
+                        pass
+                else:
+                    inline_fp = (check.get("dataUnit") or {}).get("rowFingerprintCounts")
+                    if isinstance(inline_fp, dict) and inline_fp:
+                        check_row_fps[cid] = {
+                            str(k): int(v) for k, v in inline_fp.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                        }
             ordered_checks.append((cid, check, manifest_entry))
         elif kind == "passage":
             passage = check.get("passage")
@@ -2024,24 +3399,43 @@ def main() -> int:
             errors.append(f"{cid}: unsupported check kind {kind!r}")
 
     if errors:
+        not_bundled_checks = [c for c in verified_checks if c.get("status") == "not_bundled"]
+        not_bundled_sources = [s for s in reference_source_statuses if s.get("status") == "not_bundled"]
         report = {
             "ok": False,
             "tolerance": args.tolerance,
+            "timeoutSeconds": args.timeout,
             "verifiedSources": sorted(verified_sources.keys()),
+            "verifiedSourceCount": len(verified_sources),
+            "notBundledSourceCount": len(not_bundled_sources),
             "referenceSources": reference_source_statuses,
             "verifiedChecks": verified_checks,
+            "verifiedCheckCount": sum(1 for c in verified_checks if c.get("status") != "not_bundled"),
+            "notBundledCheckCount": len(not_bundled_checks),
+            "notBundledChecks": not_bundled_checks,
             "resolvedLiveValues": [],
+            "predictionGradedVerdicts": [],
+            "environmentChecks": environment_checks,
+            "warnings": warnings,
+            "notices": notices,
             "errors": errors,
         }
         print(json.dumps(report, indent=2))
+        for notice in notices:
+            sys.stderr.write(f"NOTICE: {notice}\\n")
+        for warn in warnings:
+            sys.stderr.write(f"WARNING: {warn}\\n")
         for err in errors:
             sys.stderr.write(f"ERROR: {err}\\n")
         return 1
 
     # Step 2, 3, 4 & 5: Execute each data check in a clean temp workspace, verify results AND claim rendering
     # completely BEFORE publishing any outputs into checks/<id>/out/.
-    staged_to_publish: list[tuple[str, Path, Path, dict[str, Any], str]] = []
+    staged_to_publish: list[
+        tuple[str, Path, Path, dict[str, Any], Path, str, str, str | None, Path | None, str]
+    ] = []
     resolved_live_values: list[dict[str, Any]] = []
+    installed_pkgs_cache: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[dict[str, str] | None, str | None]] = {}
 
     with tempfile.TemporaryDirectory(prefix="deep-dive-replay-") as staging_root_name:
         staging_root = Path(staging_root_name)
@@ -2117,6 +3511,93 @@ def main() -> int:
             )
             if "SYSTEMROOT" in os.environ:
                 minimal_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+            if cid in env_python_overrides:
+                for env_var in PRESERVED_ENV_PYTHON_VARS:
+                    if env_var in os.environ:
+                        minimal_env[env_var] = os.environ[env_var]
+
+            # Check the actual interpreter for this check against both requirements.lock.txt
+            # and per-check resolved-requirements.lock.txt (when present).
+            preserved_key = tuple(
+                sorted((k, minimal_env[k]) for k in PRESERVED_ENV_PYTHON_VARS if k in minimal_env)
+            )
+            cache_key = (check_python, preserved_key)
+            if cache_key not in installed_pkgs_cache:
+                installed_pkgs_cache[cache_key] = _query_interpreter_packages(
+                    check_python,
+                    minimal_env,
+                    args.timeout,
+                )
+            installed_pkgs, inspect_err = installed_pkgs_cache[cache_key]
+            checked_lock_files: list[str] = []
+            missing_lock_files: list[str] = []
+            pkg_mismatches: list[dict[str, Any]] = []
+            checked_pkg_names: set[str] = set()
+
+            resolved_lock_rel = manifest_entry.get("resolvedLockFile")
+            if isinstance(resolved_lock_rel, str) and resolved_lock_rel.strip():
+                try:
+                    resolved_lock_path = _resolve_inside(bundle_dir, resolved_lock_rel, f"{cid}.resolvedLockFile")
+                    if resolved_lock_path.is_file() and not resolved_lock_path.is_symlink():
+                        checked_lock_files.append(resolved_lock_rel)
+                        resolved_pins = _parse_lockfile_pins(resolved_lock_path)
+                        if installed_pkgs is not None:
+                            for pkg_name, exp_ver in sorted(resolved_pins.items()):
+                                checked_pkg_names.add(pkg_name)
+                                inst_ver = installed_pkgs.get(pkg_name)
+                                if inst_ver != exp_ver:
+                                    pkg_mismatches.append(
+                                        {
+                                            "package": pkg_name,
+                                            "expected": exp_ver,
+                                            "installed": inst_ver,
+                                            "lockFile": resolved_lock_rel,
+                                        }
+                                    )
+                    else:
+                        missing_lock_files.append(resolved_lock_rel)
+                except Exception:
+                    missing_lock_files.append(str(resolved_lock_rel))
+
+            if base_lock_pins is not None:
+                checked_lock_files.append("${REQUIREMENTS_LOCK_FILE}")
+                if installed_pkgs is not None:
+                    for pkg_name, exp_ver in sorted(base_lock_pins.items()):
+                        if pkg_name in checked_pkg_names:
+                            continue
+                        inst_ver = installed_pkgs.get(pkg_name)
+                        if inst_ver != exp_ver:
+                            pkg_mismatches.append(
+                                {
+                                    "package": pkg_name,
+                                    "expected": exp_ver,
+                                    "installed": inst_ver,
+                                    "lockFile": "${REQUIREMENTS_LOCK_FILE}",
+                                }
+                            )
+            else:
+                missing_lock_files.append("${REQUIREMENTS_LOCK_FILE}")
+
+            env_check_entry: dict[str, Any] = {
+                "python": check_python,
+                "checkedLockFiles": checked_lock_files,
+                "missingLockFiles": missing_lock_files,
+                "mismatches": pkg_mismatches,
+                "ok": inspect_err is None and len(missing_lock_files) == 0 and len(pkg_mismatches) == 0,
+            }
+            if inspect_err is not None:
+                env_check_entry["inspectionError"] = inspect_err
+                warnings.append(f"{cid}: {inspect_err}")
+            elif pkg_mismatches:
+                sample = ", ".join(
+                    f"{m['package']} (expected {m['expected']}, installed {m['installed'] or 'missing'} [{m['lockFile']}])"
+                    for m in pkg_mismatches[:5]
+                )
+                more = f" (+{len(pkg_mismatches) - 5} more)" if len(pkg_mismatches) > 5 else ""
+                warnings.append(
+                    f"{cid}: interpreter {check_python!r} has {len(pkg_mismatches)} package mismatch(es) vs lockfile: {sample}{more}"
+                )
+            environment_checks[cid] = env_check_entry
 
             try:
                 proc = subprocess.run(
@@ -2125,8 +3606,12 @@ def main() -> int:
                     env=minimal_env,
                     capture_output=True,
                     text=True,
+                    timeout=args.timeout,
                     check=False,
                 )
+            except subprocess.TimeoutExpired:
+                errors.append(f"{cid}: script timed out after {args.timeout:g}s (increase with --timeout)")
+                continue
             except OSError as exc:
                 errors.append(f"{cid}: failed to execute Python interpreter {check_python!r}: {exc}")
                 continue
@@ -2163,9 +3648,15 @@ def main() -> int:
 
             try:
                 raw_actual = json.loads(result_path.read_text(encoding="utf-8"))
+                needs_disk_rewrite = isinstance(raw_actual, dict) and (
+                    isinstance(raw_actual.get("table"), list)
+                    or ("details" in raw_actual and not isinstance(raw_actual.get("details"), dict))
+                )
                 actual_payload = _validate_result_payload(raw_actual, tmp_out)
-                if actual_payload is not raw_actual:
-                    result_path.write_text(json.dumps(actual_payload, indent=2) + "\\n", encoding="utf-8")
+                if needs_disk_rewrite:
+                    rewritten_text = _canonical_json(_normalize_payload_for_disk(actual_payload), indent=2)
+                    result_path.write_text(rewritten_text, encoding="utf-8")
+                    actual_payload = json.loads(rewritten_text)
             except Exception as exc:
                 errors.append(f"{cid}: invalid out/result.json: {exc}")
                 continue
@@ -2197,14 +3688,68 @@ def main() -> int:
                 mismatches.append(
                     f"{cid}: manifest verdict mismatch (expected {manifest_entry.get('verdict')!r}, got {actual_payload.get('verdict')!r})"
                 )
+
+            # Require every expected figure declared in expected/manifest.json (or expected result.json)
+            # to be freshly produced in tmp_out even if a modified script omitted figurePath from result.json.
+            expected_fig_rel = manifest_entry.get("expectedFigurePath")
+            if not isinstance(expected_fig_rel, str) or not expected_fig_rel.strip():
+                expected_fig_rel = expected_payload.get("figurePath") if isinstance(expected_payload, dict) else None
+            if isinstance(expected_fig_rel, str) and expected_fig_rel.strip():
+                if actual_payload.get("figurePath") != expected_fig_rel:
+                    mismatches.append(
+                        f"{cid}: expected figurePath {expected_fig_rel!r} missing or changed in replayed result.json (got {actual_payload.get('figurePath')!r})"
+                    )
+                try:
+                    replayed_fig_path = _resolve_inside(
+                        tmp_out,
+                        expected_fig_rel,
+                        f"{cid}.expectedFigurePath",
+                        allow_symlinks=False,
+                    )
+                    if not replayed_fig_path.is_file() or replayed_fig_path.stat().st_size == 0:
+                        mismatches.append(
+                            f"{cid}: expected figure file out/{expected_fig_rel} was not produced (or is empty) during replay"
+                        )
+                except Exception as exc:
+                    mismatches.append(
+                        f"{cid}: expected figure file out/{expected_fig_rel} invalid or missing: {exc}"
+                    )
+
             if mismatches:
                 errors.extend(mismatches)
                 continue
 
             reproduced_results[cid] = actual_payload
             expected_results[cid] = expected_payload
-            result_hash = _sha256_file(result_path)
-            staged_to_publish.append((cid, out_dest, tmp_out, actual_payload, result_hash))
+            recorded_result_hash = str((check.get("lastRun") or {}).get("resultHash") or "").strip()
+            manifest_result_hash = str(manifest_entry.get("expectedResultHash") or "").strip()
+            recorded_fig_hash = str(manifest_entry.get("expectedFigureHash") or "").strip()
+            expected_fig_path_obj: Path | None = None
+            if isinstance(expected_fig_rel, str) and expected_fig_rel.strip():
+                try:
+                    expected_fig_path_obj = _resolve_inside(
+                        expected_dir,
+                        f"{cid}/{expected_fig_rel}",
+                        f"{cid}.expectedFigure",
+                        allow_symlinks=False,
+                    )
+                except Exception as exc:
+                    errors.append(f"{cid}: unsafe expectedFigurePath {expected_fig_rel!r}: {exc}")
+                    continue
+            staged_to_publish.append(
+                (
+                    cid,
+                    out_dest,
+                    tmp_out,
+                    actual_payload,
+                    expected_result_path,
+                    recorded_result_hash,
+                    manifest_result_hash,
+                    expected_fig_rel if isinstance(expected_fig_rel, str) and expected_fig_rel.strip() else None,
+                    expected_fig_path_obj,
+                    recorded_fig_hash,
+                )
+            )
 
         # Step 4: Re-resolve every {{checkId:...}} live value reference and verify renderedText & prediction-graded verdicts.
         if not errors:
@@ -2219,21 +3764,22 @@ def main() -> int:
                 args.tolerance,
             )
             errors.extend(live_errors)
-            errors.extend(
-                _verify_prediction_graded_verdicts(
-                    claims,
-                    reproduced_results,
-                    expected_results,
-                    skipped_failed_ids,
-                )
+            prediction_graded_verdicts, pred_errors = _verify_prediction_graded_verdicts(
+                claims,
+                reproduced_results,
+                expected_results,
+                skipped_failed_ids,
             )
+            errors.extend(pred_errors)
 
         # Step 4b: Confirm every exported check's replayed/verified verdict matches expected/manifest.json.
+        replicated_claims_verified: list[str] = []
+        verified_verdicts_by_id: dict[str, Any] = {}
         if not errors:
-            verified_verdicts_by_id: dict[str, Any] = {
+            verified_verdicts_by_id = {
                 item["checkId"]: item.get("verdict") for item in verified_checks
             }
-            for cid, _out_dest, _tmp_out, actual_payload, _result_hash in staged_to_publish:
+            for cid, _out_dest, _tmp_out, actual_payload, _exp_path, _rec_hash, _man_hash, _efr, _efp, _rfh in staged_to_publish:
                 verified_verdicts_by_id[cid] = actual_payload.get("verdict")
             for cid, manifest_entry in sorted(manifest_checks_by_id.items()):
                 if cid not in verified_verdicts_by_id:
@@ -2243,30 +3789,187 @@ def main() -> int:
                         f"{cid}: replayed verdict mismatch against manifest (expected {manifest_entry.get('verdict')!r}, got {verified_verdicts_by_id[cid]!r})"
                     )
 
+        # Step 4c: Verify original expected/<id>/result.json and expected/<id>/<figure> hashes BEFORE
+        # verifying replicated claims or publishing any outputs on EVERY replay (including repeat replays),
+        # so external reformatting or tampering fails loudly with zero partial writes and never lists
+        # unverified claims under replicatedClaimsVerified.
+        verified_baseline_result_hashes: dict[str, str] = {}
+        if not errors:
+            for (
+                cid,
+                _out_dest,
+                _tmp_out,
+                _actual_payload,
+                expected_result_path,
+                recorded_result_hash,
+                manifest_result_hash,
+                expected_fig_rel,
+                expected_fig_path_obj,
+                recorded_fig_hash,
+            ) in staged_to_publish:
+                expected_hash = _sha256_file(expected_result_path)
+                if not recorded_result_hash and not manifest_result_hash:
+                    errors.append(
+                        f"{cid}: missing baseline result hash (both check.json lastRun.resultHash and "
+                        f"manifest expectedResultHash are missing or blank); refusing to publish unverified result.json"
+                    )
+                else:
+                    baseline_ok = True
+                    if recorded_result_hash and expected_hash != recorded_result_hash:
+                        errors.append(
+                            f"{cid}: expected/{cid}/result.json SHA-256 mismatch against check.json lastRun.resultHash "
+                            f"(expected {recorded_result_hash}, got {expected_hash}); refusing to publish mismatched result.json"
+                        )
+                        baseline_ok = False
+                    if manifest_result_hash and expected_hash != manifest_result_hash:
+                        errors.append(
+                            f"{cid}: expected/{cid}/result.json SHA-256 mismatch against manifest expectedResultHash "
+                            f"(expected {manifest_result_hash}, got {expected_hash}); refusing to publish mismatched result.json"
+                        )
+                        baseline_ok = False
+                    if baseline_ok:
+                        verified_baseline_result_hashes[cid] = expected_hash
+                if isinstance(expected_fig_rel, str):
+                    if not recorded_fig_hash:
+                        errors.append(
+                            f"{cid}: manifest declares figure '{expected_fig_rel}' without expectedFigureHash"
+                        )
+                    elif expected_fig_path_obj is None or not expected_fig_path_obj.is_file() or expected_fig_path_obj.is_symlink():
+                        errors.append(f"{cid}: missing expected/{cid}/{expected_fig_rel} declared in manifest")
+                    else:
+                        actual_exp_fig_hash = _sha256_file(expected_fig_path_obj)
+                        if actual_exp_fig_hash != recorded_fig_hash:
+                            errors.append(
+                                f"{cid}: expected/{cid}/{expected_fig_rel} SHA-256 mismatch against manifest expectedFigureHash "
+                                f"(expected {recorded_fig_hash}, got {actual_exp_fig_hash})"
+                            )
+
+        # Step 4d: Verify replicated claims ONLY after verdict replay and Step 4c baseline hash checks pass.
+        if not errors:
+            replicated_claims_verified, rep_errors = _verify_replicated_claims(
+                project_meta,
+                claims,
+                manifest_claims_by_id,
+                checks_by_id,
+                check_row_fps,
+                verified_verdicts_by_id,
+                verified_sources,
+                reproduced_results,
+                verified_baseline_result_hashes,
+            )
+            errors.extend(rep_errors)
+
         # Step 5: Only publish outputs into checks/<id>/out/ AFTER all verification checks succeed.
         if not errors:
-            for cid, out_dest, tmp_out, actual_payload, result_hash in staged_to_publish:
-                _publish_check_output(out_dest, tmp_out, actual_payload)
-                verified_checks.append(
-                    {
-                        "checkId": cid,
-                        "kind": "data",
-                        "verdict": actual_payload["verdict"],
-                        "resultHash": result_hash,
-                    }
+            for (
+                cid,
+                out_dest,
+                tmp_out,
+                actual_payload,
+                expected_result_path,
+                recorded_result_hash,
+                _manifest_result_hash,
+                expected_fig_rel,
+                expected_fig_path_obj,
+                recorded_fig_hash,
+            ) in staged_to_publish:
+                replay_result_dest = checks_dir / cid / "replay_result.json"
+                replay_out_dest = checks_dir / cid / "replay_out"
+                (
+                    published_hash,
+                    actual_hash,
+                    differs_from_verified,
+                    result_differs,
+                    figure_differs,
+                    published_fig_hash,
+                    actual_fig_hash,
+                    fig_rel,
+                ) = _publish_check_output(
+                    cid,
+                    out_dest,
+                    tmp_out,
+                    actual_payload,
+                    expected_result_path,
+                    recorded_result_hash,
+                    expected_fig_rel,
+                    expected_fig_path_obj,
+                    recorded_fig_hash,
+                    replay_result_dest,
+                    replay_out_dest,
                 )
+                verified_entry: dict[str, Any] = {
+                    "checkId": cid,
+                    "kind": "data",
+                    "verdict": actual_payload["verdict"],
+                    "resultHash": published_hash,
+                }
+                if published_fig_hash is not None:
+                    verified_entry["figureHash"] = published_fig_hash
+                if differs_from_verified:
+                    replay_rel = f"checks/{cid}/replay_result.json"
+                    replay_out_rel = f"checks/{cid}/replay_out"
+                    verified_entry["replayResultHash"] = actual_hash
+                    verified_entry["replayResultFile"] = replay_rel
+                    verified_entry["replayOutputDir"] = replay_out_rel
+                    verified_entry["differsWithinTolerance"] = True
+                    if isinstance(fig_rel, str) and actual_fig_hash is not None:
+                        verified_entry["replayFigures"] = [
+                            {
+                                "figurePath": fig_rel,
+                                "replayFile": f"{replay_out_rel}/{fig_rel}",
+                                "expectedHash": published_fig_hash,
+                                "replayHash": actual_fig_hash,
+                                "differs": figure_differs,
+                            }
+                        ]
+                    if result_differs and figure_differs:
+                        notices.append(
+                            f"{cid}: replay verified within tolerance (kept originally verified out/result.json and original figure; saved replay outputs to {replay_out_rel})"
+                        )
+                    elif figure_differs:
+                        notices.append(
+                            f"{cid}: replayed figure differed from originally exported figure (kept original figure in out/; saved replay outputs to {replay_out_rel})"
+                        )
+                    else:
+                        notices.append(
+                            f"{cid}: replay verified within tolerance (kept originally verified out/result.json; saved replay output to {replay_rel} and {replay_out_rel})"
+                        )
+                verified_checks.append(verified_entry)
+
+    not_bundled_checks = [c for c in verified_checks if c.get("status") == "not_bundled"]
+    not_bundled_sources = [s for s in reference_source_statuses if s.get("status") == "not_bundled"]
+    if not_bundled_sources:
+        missing_refs = ", ".join(s["relPath"] for s in not_bundled_sources)
+        warnings.append(
+            f"{len(not_bundled_sources)} reference PDF(s) are not_bundled and excluded from verified counts: {missing_refs}"
+        )
 
     report = {
         "ok": len(errors) == 0,
         "tolerance": args.tolerance,
+        "timeoutSeconds": args.timeout,
         "verifiedSources": sorted(verified_sources.keys()),
+        "verifiedSourceCount": len(verified_sources),
+        "notBundledSourceCount": len(not_bundled_sources),
         "referenceSources": reference_source_statuses,
         "verifiedChecks": verified_checks,
+        "verifiedCheckCount": sum(1 for c in verified_checks if c.get("status") != "not_bundled"),
+        "notBundledCheckCount": len(not_bundled_checks),
+        "notBundledChecks": not_bundled_checks,
         "skippedFailedChecks": manifest_skipped_raw,
         "resolvedLiveValues": resolved_live_values,
+        "predictionGradedVerdicts": prediction_graded_verdicts,
+        "replicatedClaimsVerified": replicated_claims_verified,
+        "environmentChecks": environment_checks,
+        "warnings": warnings,
+        "notices": notices,
         "errors": errors,
     }
     print(json.dumps(report, indent=2))
+    for notice in notices:
+        sys.stderr.write(f"NOTICE: {notice}\\n")
+    for warn in warnings:
+        sys.stderr.write(f"WARNING: {warn}\\n")
     if errors:
         for err in errors:
             sys.stderr.write(f"ERROR: {err}\\n")
@@ -2315,33 +4018,246 @@ export async function exportReproducibleBundle(
 
       const liveClaims = project.claims.filter((claim) => claim.retiredAt === undefined);
       const liveClaimIds = new Set(liveClaims.map((claim) => claim.id));
+      const retiredClaimIds = new Set(
+        project.claims.filter((claim) => claim.retiredAt !== undefined).map((claim) => claim.id),
+      );
+      const claimsById = new Map(project.claims.map((claim) => [claim.id, claim]));
+
+      exportedChecks = [];
+      skippedChecks = [];
+      warnings = [];
+
+      // Decide which question Answers are current BEFORE scanning exported live-value refs so
+      // refreshed mixed-question Answers are exported while stale Answers about dismissed evidence
+      // are omitted and never drag dismissed checks into the export.
+      const normalizedQuestions = getNormalizedProjectQuestions(project);
+      const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
+      const excludedQuestionIds = new Set<string>();
+      for (const claim of project.claims) {
+        if (claim.retiredAt !== undefined) {
+          for (const qId of getClaimQuestionIds(claim, primaryQuestionId)) {
+            excludedQuestionIds.add(qId);
+          }
+        }
+      }
+      const liveCountByQuestionId = new Map<string, number>();
+      for (const claim of liveClaims) {
+        for (const qId of getClaimQuestionIds(claim, primaryQuestionId)) {
+          liveCountByQuestionId.set(qId, (liveCountByQuestionId.get(qId) ?? 0) + 1);
+        }
+      }
+      const hasMatchingCurrentV2AnswerBasis = (q: ProjectQuestion): boolean => {
+        const basis = q.answerBasis?.trim();
+        if (!basis || !basis.startsWith(QUESTION_ANSWER_BASIS_PREFIX)) return false;
+        return computeQuestionAnswerBasisBrowser(evaluated, q.id) === basis;
+      };
+      const evaluateExportQuestionAnswer = (q: ProjectQuestion): { drop: boolean; warning?: string } => {
+        if (q.answerSummary === undefined || q.answerSummary.trim().length === 0) {
+          return { drop: false };
+        }
+        if ((liveCountByQuestionId.get(q.id) ?? 0) === 0) {
+          return { drop: true };
+        }
+        if (isQuestionAnswerBasisStale(evaluated, q)) {
+          return {
+            drop: true,
+            warning: `Omitted out-of-date Answer for question "${q.id}" from export`,
+          };
+        }
+        if (excludedQuestionIds.has(q.id) && !hasMatchingCurrentV2AnswerBasis(q)) {
+          return {
+            drop: true,
+            warning: `Omitted out-of-date Answer for question "${q.id}" from export because retired claims changed its evidence without a refreshed Answer basis`,
+          };
+        }
+        return { drop: false };
+      };
+
+      const freshAnswerQuestionIdsBeforeStrip = new Set<string>();
+      const exportedQuestions: ProjectQuestion[] | undefined =
+        project.questions !== undefined && project.questions.length > 0
+          ? normalizedQuestions.map((q): ProjectQuestion => {
+              const decision = evaluateExportQuestionAnswer(q);
+              if (decision.warning !== undefined) {
+                warnings.push(decision.warning);
+              }
+              if (!decision.drop) {
+                if (
+                  q.answerSummary !== undefined &&
+                  q.answerSummary.trim().length > 0 &&
+                  q.answerStaleReason === undefined &&
+                  hasMatchingCurrentV2AnswerBasis(q)
+                ) {
+                  freshAnswerQuestionIdsBeforeStrip.add(q.id);
+                }
+                return q;
+              }
+              const {
+                answerSummary: _droppedAns,
+                answerBasis: _droppedBasis,
+                answerStaleReason: _droppedStaleReason,
+                ...restQ
+              } = q;
+              return restQ;
+            })
+          : undefined;
+
+      let exportedSingleAnswerSummary: string | undefined;
+      if (exportedQuestions === undefined && project.answerSummary !== undefined) {
+        const primaryQ = normalizedQuestions[0];
+        if (primaryQ !== undefined) {
+          const decision = evaluateExportQuestionAnswer(primaryQ);
+          if (decision.warning !== undefined) {
+            warnings.push(decision.warning);
+          }
+          if (!decision.drop) {
+            exportedSingleAnswerSummary = project.answerSummary;
+          }
+        } else if ((liveCountByQuestionId.get(primaryQuestionId) ?? 0) > 0 && !excludedQuestionIds.has(primaryQuestionId)) {
+          exportedSingleAnswerSummary = project.answerSummary;
+        }
+      }
 
       const allCheckIds = Object.keys(project.checks).sort();
+      const liveValueReferencedCheckIds = new Set<string>();
       const requiredCheckIds = new Set<string>();
       const activeLinkedCheckIds = new Set<string>();
+      const ancestryOnlyCheckIds = new Set<string>();
+      const ancestorCheckIdsByClaimId = new Map<string, string[]>();
+      const supersededOnActiveClaimCheckIds = new Set<string>();
+      const supersededByClaimId = new Map<string, Set<string>>();
+      const skippedSupersededCheckIds = new Set<string>();
+      const skippedOptionalFailedCheckIds = new Set<string>();
       const retiredLinkedCheckIds = new Set<string>();
+
+      const scanExportedLiveValueRefs = (text: string | undefined): void => {
+        if (typeof text !== "string" || text.length === 0) return;
+        for (const ref of parseValueRefs(text).refs) {
+          liveValueReferencedCheckIds.add(ref.checkId);
+          requiredCheckIds.add(ref.checkId);
+          activeLinkedCheckIds.add(ref.checkId);
+        }
+      };
+
+      // Scan project-level exported prose and exported questions/Answers.
+      scanExportedLiveValueRefs(project.title);
+      scanExportedLiveValueRefs(project.question);
+      scanExportedLiveValueRefs(project.scopeNotes);
+      scanExportedLiveValueRefs(project.overviewSummary);
+      for (const suggested of project.suggestedQuestions ?? []) {
+        scanExportedLiveValueRefs(suggested);
+      }
+      if (exportedQuestions !== undefined) {
+        for (const q of exportedQuestions) {
+          scanExportedLiveValueRefs(q.text);
+          scanExportedLiveValueRefs(q.answerSummary);
+        }
+      } else {
+        scanExportedLiveValueRefs(exportedSingleAnswerSummary);
+      }
+
       for (const claim of project.claims) {
         if (claim.retiredAt !== undefined) {
           for (const ref of parseValueRefs(claim.text).refs) {
             retiredLinkedCheckIds.add(ref.checkId);
+          }
+          if (claim.needsData !== undefined) {
+            for (const ref of parseValueRefs(claim.needsData).refs) {
+              retiredLinkedCheckIds.add(ref.checkId);
+            }
           }
           for (const link of claim.evidence) {
             retiredLinkedCheckIds.add(link.checkId);
           }
           continue;
         }
-        for (const ref of parseValueRefs(claim.text).refs) {
-          requiredCheckIds.add(ref.checkId);
-          activeLinkedCheckIds.add(ref.checkId);
-        }
+
+        const supersededForClaim = computeSupersededCheckIdsForClaim(
+          claim,
+          project.checks,
+          evaluated.checkFreshness,
+        );
+        supersededByClaimId.set(claim.id, supersededForClaim);
+        scanExportedLiveValueRefs(claim.text);
+        scanExportedLiveValueRefs(claim.needsData);
+        scanExportedLiveValueRefs(claim.relevanceNote);
+
         for (const link of claim.evidence) {
+          if (supersededForClaim.has(link.checkId)) {
+            supersededOnActiveClaimCheckIds.add(link.checkId);
+            continue;
+          }
           activeLinkedCheckIds.add(link.checkId);
           if (link.role === "primary" || link.role === "replication" || link.role === "control") {
             requiredCheckIds.add(link.checkId);
           }
         }
+
+        // Preserve historical ancestor checks referenced by refinedFromCheckIds (and refinedFrom
+        // ancestor chain) in exportedProject.ancestryChecks (NOT activeLinkedCheckIds) so retired
+        // parent checks stay provenance-only without blocking export or being re-run in run_all.py.
+        const claimAncestors = new Set<string>();
+        const hasCheckOrAncestry = (id: string): boolean =>
+          Object.hasOwn(project.checks, id) ||
+          (project.ancestryChecks !== undefined && Object.hasOwn(project.ancestryChecks, id));
+        for (const ancestorCheckId of claim.refinedFromCheckIds ?? []) {
+          if (hasCheckOrAncestry(ancestorCheckId)) {
+            ancestryOnlyCheckIds.add(ancestorCheckId);
+            claimAncestors.add(ancestorCheckId);
+          }
+        }
+        const visitedAncestors = new Set<string>([claim.id]);
+        let cursor = claim.refinedFrom;
+        while (cursor !== undefined && !visitedAncestors.has(cursor)) {
+          visitedAncestors.add(cursor);
+          const parent = claimsById.get(cursor);
+          if (!parent) break;
+          for (const link of parent.evidence) {
+            if (link.role !== "context" && hasCheckOrAncestry(link.checkId)) {
+              ancestryOnlyCheckIds.add(link.checkId);
+              claimAncestors.add(link.checkId);
+            }
+          }
+          for (const savedId of parent.refinedFromCheckIds ?? []) {
+            if (hasCheckOrAncestry(savedId)) {
+              ancestryOnlyCheckIds.add(savedId);
+              claimAncestors.add(savedId);
+            }
+          }
+          cursor = parent.refinedFrom;
+        }
+        if (claimAncestors.size > 0) {
+          ancestorCheckIdsByClaimId.set(claim.id, Array.from(claimAncestors));
+        }
       }
+
       for (const change of project.trackedChanges) {
+        const isExportedPendingChange =
+          change.status === "pending" &&
+          !retiredClaimIds.has(change.claimId) &&
+          (liveClaimIds.has(change.claimId) || change.kind === "add-claim");
+        if (isExportedPendingChange) {
+          // Do not let a pending change resurrect a check already superseded on an active claim.
+          const targetsSuperseded =
+            (change.targetCheckId !== undefined && supersededOnActiveClaimCheckIds.has(change.targetCheckId)) ||
+            (change.proposedEvidence?.some((link) => supersededOnActiveClaimCheckIds.has(link.checkId)) ?? false);
+          if (targetsSuperseded) {
+            continue;
+          }
+          scanExportedLiveValueRefs(change.proposedText);
+          scanExportedLiveValueRefs(change.reason);
+          scanExportedLiveValueRefs(change.proposedNeedsData);
+          scanExportedLiveValueRefs(change.proposedRelevanceNote);
+          for (const link of change.proposedEvidence ?? []) {
+            if (!supersededOnActiveClaimCheckIds.has(link.checkId)) {
+              activeLinkedCheckIds.add(link.checkId);
+            }
+          }
+          if (change.targetCheckId !== undefined && !supersededOnActiveClaimCheckIds.has(change.targetCheckId)) {
+            activeLinkedCheckIds.add(change.targetCheckId);
+          }
+          continue;
+        }
         if (!liveClaimIds.has(change.claimId) || change.status === "rejected") {
           for (const link of change.proposedEvidence ?? []) {
             retiredLinkedCheckIds.add(link.checkId);
@@ -2351,17 +4267,22 @@ export async function exportReproducibleBundle(
           }
         }
       }
+
+      for (const checkId of liveValueReferencedCheckIds) {
+        if (!Object.hasOwn(project.checks, checkId)) {
+          throw new Error(`Cannot export bundle: exported live value references missing check "${checkId}"`);
+        }
+      }
       for (const checkId of activeLinkedCheckIds) {
         if (!Object.hasOwn(project.checks, checkId)) {
           throw new Error(`Cannot export bundle: active claim depends on missing check "${checkId}"`);
         }
       }
 
-      exportedChecks = [];
-      skippedChecks = [];
-      warnings = [];
       const manifestSkippedFailedChecks: SkippedExportCheck[] = [];
       const exportedChecksMap: Record<string, Check> = {};
+      const embeddedFigures: Record<string, string> = {};
+      const figureReadTasks: Array<{ checkId: string; safeFigureRel: string; fullPath: string }> = [];
       const dataCheckCopySpecs: Array<{
         checkId: string;
         scriptRel: string;
@@ -2373,6 +4294,9 @@ export async function exportReproducibleBundle(
         outRel: string;
         resultFull: string;
         resultHash: string;
+        expectedFigurePath?: string;
+        expectedFigureFull?: string;
+        expectedFigureHash?: string;
         resolvedLockRel?: string;
         resolvedLockFull?: string;
         resolvedLockHash?: string;
@@ -2388,7 +4312,6 @@ export async function exportReproducibleBundle(
 
       const requiredSources = new Set<string>();
       const referencedPaperSources = new Set<string>();
-      const lineageHashes = new Set<string>();
       const evaluatedSourceHashes = new Map<string, string>();
       const recordExpectedSourceHash = (sourceRel: string, hash: string, context: string): void => {
         const existing = evaluatedSourceHashes.get(sourceRel);
@@ -2412,6 +4335,22 @@ export async function exportReproducibleBundle(
       for (const checkId of allCheckIds) {
         const check = project.checks[checkId]!;
         const freshness = evaluated.checkFreshness[checkId];
+        const isDataFailed =
+          check.kind === "data" && (check.verdict === "failed" || !check.lastRun || check.lastRun.exitCode !== 0);
+        const isPassageFailed = check.kind === "passage" && check.verdict === "failed";
+
+        if (
+          supersededOnActiveClaimCheckIds.has(checkId) &&
+          !activeLinkedCheckIds.has(checkId) &&
+          (freshness?.isStale || isDataFailed || isPassageFailed)
+        ) {
+          const reason = "Superseded by a newer check";
+          skippedSupersededCheckIds.add(checkId);
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped superseded check "${checkId}": ${reason}`);
+          manifestSkippedFailedChecks.push({ checkId, reason });
+          continue;
+        }
         if (retiredLinkedCheckIds.has(checkId) && !activeLinkedCheckIds.has(checkId)) {
           const reason = freshness?.isStale
             ? `Check is stale (${freshness.reasons.join("; ")})`
@@ -2420,7 +4359,33 @@ export async function exportReproducibleBundle(
           warnings.push(`Skipped dismissed/retired-only check "${checkId}": ${reason}`);
           continue;
         }
+        // MF #11b: A check NOT referenced by any live claim's active evidence/live value/pending change
+        // that IS referenced only as refinedFrom ancestry MUST be classified exclusively as an ancestry
+        // check so its raw source & full sampling record are never bundled and it always minimizes.
+        if (ancestryOnlyCheckIds.has(checkId) && !activeLinkedCheckIds.has(checkId)) {
+          const reason = "Referenced only as refinedFrom ancestry provenance (minimized in ancestryChecks)";
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped ancestry-only check "${checkId}": ${reason}`);
+          continue;
+        }
+        // MF #1c & MF #6: Never select unlinked checks (not in activeLinkedCheckIds, liveValueReferencedCheckIds,
+        // or active non-superseded pendingChangeReferencedCheckIds) as full exported checks. If an unlinked
+        // check is needed only for transitive A -> B -> C derivation, the lineage pass below classifies it
+        // exclusively into ancestryChecks as a hash-only "derivation-link"; otherwise it is omitted cleanly.
+        if (!activeLinkedCheckIds.has(checkId)) {
+          const reason = freshness?.isStale
+            ? `Check is stale (${freshness.reasons.join("; ")})`
+            : "Not linked to any live claim, exported live value, or pending tracked change";
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped unlinked check "${checkId}": ${reason}`);
+          continue;
+        }
         if (freshness?.isStale) {
+          if (liveValueReferencedCheckIds.has(checkId)) {
+            throw new Error(
+              `Cannot export bundle: exported live value references stale check "${checkId}" (${freshness.reasons.join("; ")})`,
+            );
+          }
           if (activeLinkedCheckIds.has(checkId)) {
             throw new Error(`Cannot export bundle: check "${checkId}" is stale (${freshness.reasons.join("; ")})`);
           }
@@ -2430,23 +4395,34 @@ export async function exportReproducibleBundle(
           continue;
         }
 
-        if (check.kind === "data") {
-          const isFailed = check.verdict === "failed" || !check.lastRun || check.lastRun.exitCode !== 0;
-          if (isFailed) {
-            if (requiredCheckIds.has(checkId)) {
-              if (!check.lastRun) {
-                throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
-              }
-              throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
+        if (isDataFailed) {
+          if (requiredCheckIds.has(checkId)) {
+            if (!check.lastRun) {
+              throw new Error(`Cannot export bundle: data check "${checkId}" has no lastRun record`);
             }
-            const reason = check.summary.trim().length > 0 ? check.summary.trim() : "Data check is in failed state";
-            skippedChecks.push({ checkId, reason });
-            warnings.push(`Skipped failed non-supporting check "${checkId}": ${reason}`);
-            if (activeLinkedCheckIds.has(checkId)) {
-              manifestSkippedFailedChecks.push({ checkId, reason });
-            }
-            continue;
+            throw new Error(`Cannot export bundle: data check "${checkId}" is in failed state`);
           }
+          const reason = check.summary.trim().length > 0 ? check.summary.trim() : "Data check is in failed state";
+          skippedOptionalFailedCheckIds.add(checkId);
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped failed non-supporting check "${checkId}": ${reason}`);
+          if (activeLinkedCheckIds.has(checkId)) {
+            manifestSkippedFailedChecks.push({ checkId, reason });
+          }
+          continue;
+        }
+        if (isPassageFailed) {
+          if (requiredCheckIds.has(checkId)) {
+            throw new Error(`Cannot export bundle: passage check "${checkId}" is in failed state`);
+          }
+          const reason = check.summary.trim().length > 0 ? check.summary.trim() : "Passage check is in failed state";
+          skippedOptionalFailedCheckIds.add(checkId);
+          skippedChecks.push({ checkId, reason });
+          warnings.push(`Skipped failed non-supporting check "${checkId}": ${reason}`);
+          if (activeLinkedCheckIds.has(checkId)) {
+            manifestSkippedFailedChecks.push({ checkId, reason });
+          }
+          continue;
         }
 
         exportedChecks.push(checkId);
@@ -2471,12 +4447,6 @@ export async function exportReproducibleBundle(
           } else {
             requiredSources.add(safeInput);
           }
-        }
-        for (const hash of check.dataUnit.derivedFromHashes) {
-          if (hash.trim().length > 0) lineageHashes.add(hash.trim());
-        }
-        for (const hash of check.dataUnit.inputHashes) {
-          if (hash.trim().length > 0) lineageHashes.add(hash.trim());
         }
 
         if (check.kind === "data") {
@@ -2513,10 +4483,17 @@ export async function exportReproducibleBundle(
               throw new Error(`Cannot export bundle: check "${checkId}" ${label} is not a regular file`);
             }
           }
-          const scriptHash = evaluatedCheckHashes?.scriptHash;
-          const paramsHash = evaluatedCheckHashes?.paramsHash;
-          const resultHash = evaluatedCheckHashes?.resultHash;
-          if (scriptHash === undefined || paramsHash === undefined || resultHash === undefined) {
+          const scriptHash = evaluatedCheckHashes?.scriptHash?.trim();
+          const paramsHash = evaluatedCheckHashes?.paramsHash?.trim();
+          const resultHash = evaluatedCheckHashes?.resultHash?.trim();
+          if (
+            scriptHash === undefined ||
+            scriptHash.length === 0 ||
+            paramsHash === undefined ||
+            paramsHash.length === 0 ||
+            resultHash === undefined ||
+            resultHash.length === 0
+          ) {
             throw new Error(`Cannot export bundle: check "${checkId}" is missing evaluated file hashes`);
           }
           if (scriptHash !== check.lastRun.scriptHash || paramsHash !== check.lastRun.paramsHash) {
@@ -2585,6 +4562,40 @@ export async function exportReproducibleBundle(
             resolveRecordedCheckEnvFile(CONDA_ENVIRONMENT_FILE, check.lastRun.condaEnvHash),
           ]);
 
+          let expectedFigurePath: string | undefined;
+          let expectedFigureFull: string | undefined;
+          let expectedFigureHash: string | undefined;
+          if (typeof check.result?.figurePath === "string" && check.result.figurePath.trim().length > 0) {
+            const safeFigureRel = assertSafeRelativePath(
+              check.result.figurePath,
+              `check("${checkId}").result.figurePath`,
+            );
+            if (safeFigureRel === RESULT_FILE) {
+              throw new Error(`Cannot export bundle: check "${checkId}" figurePath must not equal "${RESULT_FILE}"`);
+            }
+            expectedFigurePath = safeFigureRel;
+            const figureProjectRel = `${outRel}/${safeFigureRel}`;
+            const resolvedFigure = await resolveSafeProjectFileNoSymlink(
+              projectDir,
+              figureProjectRel,
+              `check("${checkId}").figurePath`,
+            );
+            if (!resolvedFigure.exists) {
+              throw new Error(
+                `Cannot export bundle: check "${checkId}" declares figure "${safeFigureRel}" at "${figureProjectRel}", which is missing on disk`,
+              );
+            }
+            const figureInfo = await stat(resolvedFigure.fullPath);
+            if (!figureInfo.isFile() || figureInfo.size === 0) {
+              throw new Error(
+                `Cannot export bundle: check "${checkId}" declares figure "${safeFigureRel}" at "${figureProjectRel}", which is empty (0 bytes) on disk`,
+              );
+            }
+            expectedFigureFull = resolvedFigure.fullPath;
+            expectedFigureHash = await sha256File(resolvedFigure.fullPath);
+            figureReadTasks.push({ checkId, safeFigureRel, fullPath: resolvedFigure.fullPath });
+          }
+
           dataCheckCopySpecs.push({
             checkId,
             scriptRel,
@@ -2596,6 +4607,10 @@ export async function exportReproducibleBundle(
             outRel,
             resultFull,
             resultHash,
+            ...(expectedFigurePath !== undefined ? { expectedFigurePath } : {}),
+            ...(expectedFigureFull !== undefined && expectedFigureHash !== undefined
+              ? { expectedFigureFull, expectedFigureHash }
+              : {}),
             ...(resolvedLockFile !== undefined
               ? {
                   resolvedLockRel: resolvedLockFile.relPath,
@@ -2649,14 +4664,21 @@ export async function exportReproducibleBundle(
         }
       }
 
-      // Include any parent sources in sources/ whose SHA-256 appears in derivedFromHashes or inputHashes,
-      // excluding fetched publisher PDFs that are exported by reference only.
-      const excludeFromLineage = new Set<string>([...requiredSources, ...fetchedPaperByRelPath.keys()]);
-      const lineageMatchedSources = await findSourcesMatchingHashes(projectDir, lineageHashes, excludeFromLineage);
-      for (const matched of lineageMatchedSources) {
-        requiredSources.add(matched.relPath);
-        recordExpectedSourceHash(matched.relPath, matched.hash, `lineage source "${matched.relPath}"`);
+      const encodedFigures = await mapWithConcurrency(
+        figureReadTasks,
+        EXPORT_IO_CONCURRENCY,
+        async (task): Promise<{ checkId: string; dataUri: string } | undefined> => {
+          const figureBytes = await readFile(task.fullPath);
+          const dataUri = encodeFigureDataUri(task.safeFigureRel, figureBytes);
+          return dataUri !== undefined ? { checkId: task.checkId, dataUri } : undefined;
+        },
+      );
+      for (const encoded of encodedFigures) {
+        if (encoded !== undefined) {
+          embeddedFigures[encoded.checkId] = encoded.dataUri;
+        }
       }
+
       for (const refRel of fetchedPaperByRelPath.keys()) {
         requiredSources.delete(refRel);
       }
@@ -2708,78 +4730,265 @@ export async function exportReproducibleBundle(
         return exportedSourceSet.has(safeRel) || referencedPaperSources.has(safeRel);
       });
 
-      const exportedOrActiveSkippedCheckIds = new Set<string>([
-        ...exportedChecks,
-        ...manifestSkippedFailedChecks.map((s) => s.checkId),
-      ]);
+      const exportedCheckIdSet = new Set<string>(exportedChecks);
       const exportedTrackedChanges = project.trackedChanges.filter((change) => {
-        if (!liveClaimIds.has(change.claimId)) return false;
-        if (change.targetCheckId !== undefined && !exportedOrActiveSkippedCheckIds.has(change.targetCheckId)) {
+        const isPendingAdd = change.status === "pending" && change.kind === "add-claim" && !retiredClaimIds.has(change.claimId);
+        if (!liveClaimIds.has(change.claimId) && !isPendingAdd) return false;
+        if (change.targetCheckId !== undefined && !exportedCheckIdSet.has(change.targetCheckId)) {
           return false;
         }
         if (
           change.proposedEvidence !== undefined &&
-          change.proposedEvidence.some((link) => !exportedOrActiveSkippedCheckIds.has(link.checkId))
+          change.proposedEvidence.some((link) => !exportedCheckIdSet.has(link.checkId))
         ) {
           return false;
         }
         return true;
       });
 
-      // Build ONE immutable filtered exportProject snapshot: live claims only, exported checks only,
-      // referenced fetchedSources only, no private guidance or directionBrief, and no answers for
-      // questions with 0 exported claims or excluded dismissed/retired claims.
-      const normalizedQuestions = getNormalizedProjectQuestions(project);
-      const primaryQuestionId = normalizedQuestions[0]?.id ?? DEFAULT_QUESTION_ID;
-      const excludedQuestionIds = new Set<string>();
-      for (const claim of project.claims) {
-        if (claim.retiredAt !== undefined) {
-          for (const qId of getClaimQuestionIds(claim, primaryQuestionId)) {
-            excludedQuestionIds.add(qId);
+      const cleanedExportedChecksMap: Record<string, Check> = {};
+      for (const checkId of exportedChecks) {
+        const check = exportedChecksMap[checkId]!;
+        if (check.targetCheckId !== undefined && !Object.hasOwn(exportedChecksMap, check.targetCheckId)) {
+          throw new Error(
+            `Cannot export bundle: stress-test check "${checkId}" targets omitted check "${check.targetCheckId}"; rerun, replace, or remove it before exporting.`,
+          );
+        }
+        if (check.supersedesCheckId !== undefined && !Object.hasOwn(exportedChecksMap, check.supersedesCheckId)) {
+          const { supersedesCheckId: _droppedSupId, supersedesMeta: _droppedSupMeta, ...cleanedCheck } = check;
+          cleanedExportedChecksMap[checkId] = cleanedCheck;
+        } else {
+          cleanedExportedChecksMap[checkId] = check;
+        }
+      }
+
+      // Trace the full transitive derivation graph (inputHashes <-> derivedFromHashes) across ALL
+      // project.checks + project.ancestryChecks starting from exported checks and refinedFrom ancestors
+      // so intermediate dismissed/retired checks (e.g. B in A -> B -> C) stay preserved in ancestryChecks.
+      const allKnownChecks: Record<string, Check> = {
+        ...(project.ancestryChecks ?? {}),
+        ...project.checks,
+      };
+      const getNormalizedInputHashes = (chk: Check): string[] => {
+        const out: string[] = [];
+        for (const h of chk.dataUnit.inputHashes) {
+          const norm = h.trim().toLowerCase();
+          if (norm.length > 0) out.push(norm);
+        }
+        if (chk.kind === "passage" && chk.passage?.sourceHash) {
+          const norm = chk.passage.sourceHash.trim().toLowerCase();
+          if (norm.length > 0) out.push(norm);
+        }
+        return out;
+      };
+      const getNormalizedDerivedHashes = (chk: Check): string[] => {
+        const out: string[] = [];
+        for (const h of chk.dataUnit.derivedFromHashes) {
+          const norm = h.trim().toLowerCase();
+          if (norm.length > 0) out.push(norm);
+        }
+        return out;
+      };
+
+      const reachableLineageHashes = new Set<string>();
+      for (const cid of new Set<string>([...exportedChecks, ...ancestryOnlyCheckIds])) {
+        const chk = allKnownChecks[cid];
+        if (!chk) continue;
+        for (const h of getNormalizedInputHashes(chk)) reachableLineageHashes.add(h);
+        for (const h of getNormalizedDerivedHashes(chk)) reachableLineageHashes.add(h);
+      }
+
+      const transitiveLineageAncestryCheckIds = new Set<string>();
+      let addedLineageCheck = true;
+      while (addedLineageCheck) {
+        addedLineageCheck = false;
+        for (const [cid, chk] of Object.entries(allKnownChecks)) {
+          if (Object.hasOwn(cleanedExportedChecksMap, cid)) continue;
+          if (ancestryOnlyCheckIds.has(cid) || transitiveLineageAncestryCheckIds.has(cid)) continue;
+          const derived = getNormalizedDerivedHashes(chk);
+          if (derived.length === 0) continue;
+          const inputs = getNormalizedInputHashes(chk);
+          if (inputs.some((h) => reachableLineageHashes.has(h))) {
+            transitiveLineageAncestryCheckIds.add(cid);
+            addedLineageCheck = true;
+            for (const h of inputs) reachableLineageHashes.add(h);
+            for (const h of derived) reachableLineageHashes.add(h);
           }
         }
       }
-      const liveCountByQuestionId = new Map<string, number>();
-      for (const claim of liveClaims) {
-        for (const qId of getClaimQuestionIds(claim, primaryQuestionId)) {
-          liveCountByQuestionId.set(qId, (liveCountByQuestionId.get(qId) ?? 0) + 1);
+
+      // Build minimal ancestryChecks distinguishing refinedFrom ancestors from derivation-chain-only intermediates.
+      const exportedAncestryChecks: Record<string, Check> = {};
+      for (const ancId of ancestryOnlyCheckIds) {
+        if (Object.hasOwn(cleanedExportedChecksMap, ancId)) continue;
+        const ancCheck = allKnownChecks[ancId];
+        if (ancCheck !== undefined) {
+          exportedAncestryChecks[ancId] = minimizeAncestryCheckForExport(ancCheck, "refined-ancestor");
         }
       }
-      const shouldDropAnswerForQuestion = (questionId: string): boolean =>
-        (liveCountByQuestionId.get(questionId) ?? 0) === 0 || excludedQuestionIds.has(questionId);
-      const exportedQuestions =
-        project.questions !== undefined && project.questions.length > 0
-          ? normalizedQuestions.map((q) => {
-              if (!shouldDropAnswerForQuestion(q.id)) {
-                return q;
-              }
-              const { answerSummary: _droppedAns, answerBasis: _droppedBasis, ...restQ } = q;
-              return restQ;
-            })
-          : undefined;
+      for (const ancId of transitiveLineageAncestryCheckIds) {
+        if (Object.hasOwn(cleanedExportedChecksMap, ancId) || Object.hasOwn(exportedAncestryChecks, ancId)) continue;
+        const ancCheck = allKnownChecks[ancId];
+        if (ancCheck !== undefined) {
+          exportedAncestryChecks[ancId] = minimizeAncestryCheckForExport(ancCheck, "derivation-link");
+        }
+      }
 
+      // Preserve scientist-confirmed SourceSamplingRecords for bundled sources (matching exact file + hash),
+      // plus redacted provenance-only sampling records (without population prose) ONLY for unbundled
+      // refinedFrom ancestors matching BOTH exact sourceFile path AND exact sourceHash (never ||).
+      // Never export SourceSamplingRecords for dismissed or transitive A -> B -> C intermediate checks.
+      const refinedAncestryFileHashPairs = new Set<string>();
+      for (const ancId of ancestryOnlyCheckIds) {
+        const ancCheck = exportedAncestryChecks[ancId] ?? allKnownChecks[ancId];
+        if (!ancCheck) continue;
+        const runHashes = ancCheck.lastRun?.inputHashes;
+        for (const inp of ancCheck.declaredInputs) {
+          let expectedHash: string | undefined;
+          if (runHashes !== undefined && Object.hasOwn(runHashes, inp)) {
+            expectedHash = runHashes[inp]?.trim().toLowerCase();
+          } else if (ancCheck.kind === "passage" && ancCheck.passage?.sourceFile === inp) {
+            expectedHash = ancCheck.passage.sourceHash.trim().toLowerCase();
+          } else if (ancCheck.declaredInputs.length === 1 && ancCheck.dataUnit.inputHashes.length === 1) {
+            expectedHash = ancCheck.dataUnit.inputHashes[0]?.trim().toLowerCase();
+          }
+          if (expectedHash && expectedHash.length > 0) {
+            refinedAncestryFileHashPairs.add(`${inp}\0${expectedHash}`);
+          }
+        }
+      }
+      const exportedSourceSamplingRecords: Record<string, SourceSamplingRecord> = {};
+      for (const [srcRel, rec] of Object.entries(project.sourceSamplingRecords ?? {})) {
+        const recHashLower = rec.sourceHash.trim().toLowerCase();
+        if (
+          exportedSourceSet.has(srcRel) &&
+          rec.sourceFile === srcRel &&
+          recHashLower === (exportedSourceHashes[srcRel] ?? "").trim().toLowerCase()
+        ) {
+          exportedSourceSamplingRecords[srcRel] = rec;
+        } else if (
+          rec.sourceFile === srcRel &&
+          refinedAncestryFileHashPairs.has(`${srcRel}\0${recHashLower}`)
+        ) {
+          exportedSourceSamplingRecords[srcRel] = {
+            sourceFile: rec.sourceFile,
+            sourceHash: rec.sourceHash,
+            sampledPopulation: "Unbundled ancestry source",
+            sampleIdSystem: rec.sampleIdSystem,
+            ...(rec.sampleIdColumn !== undefined ? { sampleIdColumn: rec.sampleIdColumn } : {}),
+            cohortId: rec.cohortId,
+            confirmedBy: rec.confirmedBy,
+            confirmedAt: rec.confirmedAt,
+          };
+        }
+      }
+
+      // First pass: strip intentionally omitted superseded AND optional failed check links from exported
+      // live claims so reopened bundles contain zero dangling check links and re-export cleanly.
+      const strippedLiveClaims = liveClaims.map((claim) => {
+        const supersededForClaim = supersededByClaimId.get(claim.id);
+        const filteredEvidence = claim.evidence.filter((link) => {
+          if (supersededForClaim?.has(link.checkId) && skippedSupersededCheckIds.has(link.checkId)) {
+            return false;
+          }
+          if (skippedOptionalFailedCheckIds.has(link.checkId)) {
+            return false;
+          }
+          return Object.hasOwn(cleanedExportedChecksMap, link.checkId);
+        });
+        return filteredEvidence.length !== claim.evidence.length ? { ...claim, evidence: filteredEvidence } : claim;
+      });
+      const strippedLiveClaimsById = new Map(strippedLiveClaims.map((c) => [c.id, c]));
+
+      // Second pass: preserve any refinedFrom ancestor check IDs that are no longer reachable through
+      // remaining live exported ancestor evidence (whether because a parent was retired OR because a
+      // superseded/skipped check was stripped from a live parent's evidence), and update confirmed wording basis.
+      const evalClaimById = new Map(evaluated.claims.map((ev) => [ev.claim.id, ev]));
+      const exportedLiveClaims = strippedLiveClaims.map((claim) => {
+        let nextClaim = claim;
+        const collectedAncestors = ancestorCheckIdsByClaimId.get(claim.id);
+        if (collectedAncestors !== undefined && collectedAncestors.length > 0) {
+          const reachableFromExportedLiveParents = new Set<string>();
+          const visitedParents = new Set<string>([claim.id]);
+          let cursor = nextClaim.refinedFrom;
+          while (cursor !== undefined && !visitedParents.has(cursor)) {
+            visitedParents.add(cursor);
+            const liveParent = strippedLiveClaimsById.get(cursor);
+            if (!liveParent) break;
+            for (const link of liveParent.evidence) {
+              if (link.role !== "context") {
+                reachableFromExportedLiveParents.add(link.checkId);
+              }
+            }
+            for (const savedId of liveParent.refinedFromCheckIds ?? []) {
+              reachableFromExportedLiveParents.add(savedId);
+            }
+            cursor = liveParent.refinedFrom;
+          }
+          const missingFromLiveParents = collectedAncestors.filter(
+            (ancId) => !reachableFromExportedLiveParents.has(ancId),
+          );
+          if (missingFromLiveParents.length > 0) {
+            const mergedAncestors = Array.from(
+              new Set([...(nextClaim.refinedFromCheckIds ?? []), ...missingFromLiveParents]),
+            );
+            nextClaim = { ...nextClaim, refinedFromCheckIds: mergedAncestors };
+          }
+        }
+        const supersededForClaim = supersededByClaimId.get(claim.id);
+        const origEvalClaim = evalClaimById.get(claim.id);
+        if (
+          nextClaim.textEditedAfterEvidenceAt !== undefined &&
+          nextClaim.textEditedAfterEvidenceAt.trim().length > 0 &&
+          nextClaim.wordingConfirmedBasis !== undefined &&
+          origEvalClaim !== undefined &&
+          origEvalClaim.needsWordingConfirmation !== true &&
+          nextClaim.wordingConfirmedBasis === origEvalClaim.wordingConfirmBasis
+        ) {
+          const remainingSuperseded = new Set(
+            Array.from(supersededForClaim ?? []).filter((id) => !skippedSupersededCheckIds.has(id)),
+          );
+          const exportedBasis = computeClaimWordingBasis(nextClaim, cleanedExportedChecksMap, remainingSuperseded);
+          if (exportedBasis !== nextClaim.wordingConfirmedBasis) {
+            nextClaim = { ...nextClaim, wordingConfirmedBasis: exportedBasis };
+          }
+        }
+        if (nextClaim.explainsClaimId !== undefined && !liveClaimIds.has(nextClaim.explainsClaimId)) {
+          const { explainsClaimId: _droppedExplainsClaimId, ...claimWithoutDanglingExplains } = nextClaim;
+          nextClaim = claimWithoutDanglingExplains;
+        }
+        return nextClaim;
+      });
+
+      // Build ONE immutable filtered exportProject snapshot: live claims only, exported checks only,
+      // referenced fetchedSources only, confirmed sourceSamplingRecords + provenance-only ancestryChecks,
+      // no private guidance or directionBrief, and only current (non-stale) Answers on questions with live claims.
       const {
         guidance: _omittedGuidance,
         directionBrief: _omittedDirectionBrief,
         fetchedSources: _rawFetchedSources,
-        answerSummary: rawAnswerSummary,
+        sourceSamplingRecords: _rawSamplingRecords,
+        ancestryChecks: _rawAncestryChecks,
+        answerSummary: _rawAnswerSummary,
         questions: _rawQuestions,
         ...exportProjectBase
       } = project;
       const exportProjectRaw: DraftProject = {
         ...exportProjectBase,
-        claims: liveClaims,
-        checks: exportedChecksMap,
+        claims: exportedLiveClaims,
+        checks: cleanedExportedChecksMap,
         trackedChanges: exportedTrackedChanges,
         ...(exportedQuestions !== undefined ? { questions: exportedQuestions } : {}),
-        ...(exportedQuestions === undefined &&
-        rawAnswerSummary !== undefined &&
-        !shouldDropAnswerForQuestion(primaryQuestionId)
-          ? { answerSummary: rawAnswerSummary }
+        ...(exportedQuestions === undefined && exportedSingleAnswerSummary !== undefined
+          ? { answerSummary: exportedSingleAnswerSummary }
           : {}),
         ...(exportedFetchedSources.length > 0 ? { fetchedSources: exportedFetchedSources } : {}),
+        ...(Object.keys(exportedSourceSamplingRecords).length > 0
+          ? { sourceSamplingRecords: exportedSourceSamplingRecords }
+          : {}),
+        ...(Object.keys(exportedAncestryChecks).length > 0 ? { ancestryChecks: exportedAncestryChecks } : {}),
       };
-      const exportProject: DraftProject =
+      let exportProject: DraftProject =
         exportedQuestions !== undefined ? syncPrimaryQuestionMirrors(exportProjectRaw) : exportProjectRaw;
       const exportOnDiskHashes: Record<string, OnDiskCheckHashes> = {};
       for (const checkId of exportedChecks) {
@@ -2787,7 +4996,57 @@ export async function exportReproducibleBundle(
           exportOnDiskHashes[checkId] = onDiskHashes[checkId]!;
         }
       }
-      const exportEvaluated = evaluateProject(exportProject, exportOnDiskHashes);
+      let exportEvaluated = evaluateProject(exportProject, exportOnDiskHashes);
+
+      // MF #1 invariant guard: exporting/stripping skipped checks MUST NEVER change any live claim's primaryStatus
+      // (in particular, dropping an unreplaced failed break-it check must NEVER upgrade Supported -> Replicated).
+      const afterEvalClaimById = new Map(exportEvaluated.claims.map((ev) => [ev.claim.id, ev]));
+      for (const origClaim of liveClaims) {
+        const beforeEv = evalClaimById.get(origClaim.id);
+        const afterEv = afterEvalClaimById.get(origClaim.id);
+        if (!beforeEv || !afterEv) continue;
+        if (beforeEv.primaryStatus !== afterEv.primaryStatus) {
+          const supersededForClaim = supersededByClaimId.get(origClaim.id);
+          const strippedFailedBreakIt = origClaim.evidence.find(
+            (link) =>
+              link.role === "break-it" &&
+              !supersededForClaim?.has(link.checkId) &&
+              skippedOptionalFailedCheckIds.has(link.checkId),
+          );
+          if (strippedFailedBreakIt !== undefined) {
+            const targetLabel = afterEv.primaryStatus === "replicated" ? "Replicated" : afterEv.primaryStatus;
+            throw new Error(
+              `Cannot export bundle: failed stress-test "${strippedFailedBreakIt.checkId}" withholds ${targetLabel} on claim "${origClaim.id}". Before exporting, either (1) rerun or replace the failed stress test, (2) accept a proposed removal of the check, or (3) dismiss the finding.`,
+            );
+          }
+          throw new Error(
+            `Cannot export bundle: stripping skipped checks would change claim "${origClaim.id}" status from "${beforeEv.primaryStatus}" to "${afterEv.primaryStatus}"; resolve or rerun failing/stale checks before exporting.`,
+          );
+        }
+      }
+
+      // When dropping an optional failed check (such as a failed context check) did not alter any claim status,
+      // refresh answerBasis on questions whose Answer was fresh BEFORE stripping so reopened bundles stay current.
+      if (exportProject.questions !== undefined && freshAnswerQuestionIdsBeforeStrip.size > 0) {
+        let updatedAnyAnswerBasis = false;
+        const refreshedQuestions = exportProject.questions.map((q): ProjectQuestion => {
+          if (!freshAnswerQuestionIdsBeforeStrip.has(q.id)) return q;
+          const nextBasis = computeQuestionAnswerBasisBrowser(exportEvaluated, q.id);
+          if (nextBasis === q.answerBasis) return q;
+          updatedAnyAnswerBasis = true;
+          return { ...q, answerBasis: nextBasis };
+        });
+        if (updatedAnyAnswerBasis) {
+          exportProject = syncPrimaryQuestionMirrors({
+            ...exportProject,
+            questions: refreshedQuestions,
+          });
+          exportEvaluated = evaluateProject(exportProject, exportOnDiskHashes);
+        }
+      }
+
+      // Validate the final exported project snapshot so bundles are guaranteed to reopen cleanly.
+      validateProject(exportProject);
 
       const [plotStylePath, requirementsLockPath] = await Promise.all([
         resolvePlotStylePath(),
@@ -2806,6 +5065,9 @@ export async function exportReproducibleBundle(
             verdict: string;
             scriptHash: string;
             paramsHash: string;
+            expectedResultHash: string;
+            expectedFigurePath?: string;
+            expectedFigureHash?: string;
             envLockHash?: string;
             environment?: CheckEnvironmentSpec;
             resolvedPackages?: string[];
@@ -2814,9 +5076,12 @@ export async function exportReproducibleBundle(
             resolvedLockHash?: string;
             condaEnvFile?: string;
             condaEnvHash?: string;
+            rowFingerprintsFile?: string;
+            rowFingerprintsHash?: string;
           }
         | { id: string; kind: "passage"; verdict: string }
       > = [];
+      const exportedRowFingerprintJsonById = new Map<string, string>();
       const envLockMismatches: Array<{
         checkId: string;
         recordedEnvLockHash: string;
@@ -2826,12 +5091,23 @@ export async function exportReproducibleBundle(
         const check = exportProject.checks[checkId]!;
         if (check.kind === "data") {
           const spec = dataSpecsById.get(checkId)!;
+          let rowFingerprintsFile: string | undefined;
+          let rowFingerprintsHash: string | undefined;
+          if (Object.keys(check.dataUnit.rowFingerprintCounts).length > 0) {
+            const fpJson = `${JSON.stringify(check.dataUnit.rowFingerprintCounts)}\n`;
+            exportedRowFingerprintJsonById.set(checkId, fpJson);
+            rowFingerprintsFile = `${CHECKS_DIR}/${checkId}/${ROW_FINGERPRINTS_FILE}`;
+            rowFingerprintsHash = sha256Text(fpJson);
+          }
           manifestChecks.push({
             id: checkId,
             kind: "data",
             verdict: check.verdict,
             scriptHash: spec.scriptHash,
             paramsHash: spec.paramsHash,
+            expectedResultHash: spec.resultHash,
+            ...(spec.expectedFigurePath !== undefined ? { expectedFigurePath: spec.expectedFigurePath } : {}),
+            ...(spec.expectedFigureHash !== undefined ? { expectedFigureHash: spec.expectedFigureHash } : {}),
             ...(check.lastRun?.envLockHash !== undefined ? { envLockHash: check.lastRun.envLockHash } : {}),
             ...(check.environment !== undefined ? { environment: check.environment } : {}),
             ...(check.lastRun?.resolvedPackages !== undefined && check.lastRun.resolvedPackages.length > 0
@@ -2842,6 +5118,7 @@ export async function exportReproducibleBundle(
             ...(spec.resolvedLockHash !== undefined ? { resolvedLockHash: spec.resolvedLockHash } : {}),
             ...(spec.condaEnvRel !== undefined ? { condaEnvFile: spec.condaEnvRel } : {}),
             ...(spec.condaEnvHash !== undefined ? { condaEnvHash: spec.condaEnvHash } : {}),
+            ...(rowFingerprintsFile !== undefined ? { rowFingerprintsFile, rowFingerprintsHash } : {}),
           });
           const hasCustomEnvPackages =
             (check.environment?.pipPackages?.length ?? 0) > 0 ||
@@ -2890,6 +5167,7 @@ export async function exportReproducibleBundle(
           : {}),
         ...(requirementsLockHash !== undefined ? { requirementsLockHash } : {}),
         ...(envLockMismatches.length > 0 ? { envLockMismatches } : {}),
+        ancestryProvenanceNote: ANCESTRY_PROVENANCE_NOTE,
         claims: manifestClaims,
       };
 
@@ -2903,7 +5181,19 @@ export async function exportReproducibleBundle(
         writeTextIntoDest(serializeExportedProjectMeta(exportProject), stagingDir, PROJECT_FILE),
         writeTextIntoDest(serializeExportedClaimsDoc(exportProject), stagingDir, CLAIMS_FILE),
         writeFile(path.join(stagingDir, DRAFT_MD_FILE), renderDraftMarkdown(exportEvaluated), "utf8"),
-        writeFile(path.join(stagingDir, DRAFT_HTML_FILE), renderDraftHtml(exportEvaluated), "utf8"),
+        writeFile(
+          path.join(stagingDir, DRAFT_HTML_FILE),
+          renderDraftHtml(
+            exportEvaluated,
+            Object.keys(embeddedFigures).length > 0 ? { embeddedFigures } : undefined,
+          ),
+          "utf8",
+        ),
+        writeFile(
+          path.join(stagingDir, README_FILE),
+          buildBundleReadme(exportProject.title, Object.keys(exportedAncestryChecks).length > 0),
+          "utf8",
+        ),
         writeFile(
           path.join(stagingDir, EXPECTED_DIR, MANIFEST_FILE),
           `${JSON.stringify(manifestPayload, null, 2)}\n`,
@@ -2915,7 +5205,7 @@ export async function exportReproducibleBundle(
           : []),
       ]);
 
-      for (const sourceRel of exportedSources) {
+      await mapWithConcurrency(exportedSources, EXPORT_IO_CONCURRENCY, async (sourceRel) => {
         const sourceFull = resolvedSourcePaths.get(sourceRel)!;
         await copyFileIntoDestAndVerifyHash(
           sourceFull,
@@ -2924,63 +5214,95 @@ export async function exportReproducibleBundle(
           exportedSourceHashes[sourceRel]!,
           `source "${sourceRel}"`,
         );
-      }
+      });
 
-      for (const spec of dataCheckCopySpecs) {
+      await mapWithConcurrency(dataCheckCopySpecs, EXPORT_IO_CONCURRENCY, async (spec) => {
         const sanitizedCheck = sanitizeCheckForExport(exportProject.checks[spec.checkId]!);
-        await writeTextIntoDest(
-          `${JSON.stringify(sanitizedCheck, null, 2)}\n`,
-          stagingDir,
-          `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`,
-        );
-        await copyFileIntoDestAndVerifyHash(
-          spec.scriptFull,
-          stagingDir,
-          spec.scriptRel,
-          spec.scriptHash,
-          `check "${spec.checkId}" script`,
-        );
-        await copyFileIntoDestAndVerifyHash(
-          spec.paramsFull,
-          stagingDir,
-          spec.paramsRel,
-          spec.paramsHash,
-          `check "${spec.checkId}" params`,
-        );
-        // Intentionally leave checks/<id>/out/ empty so run_all.py proves clean regeneration from scratch.
-        await mkdir(path.join(stagingDir, ...spec.outRel.split("/")), { recursive: true });
-        await copyFileIntoDestAndVerifyHash(
-          spec.resultFull,
-          stagingDir,
-          `${EXPECTED_DIR}/${spec.checkId}/${RESULT_FILE}`,
-          spec.resultHash,
-          `check "${spec.checkId}" result`,
-        );
+        const copyOps: Promise<unknown>[] = [
+          writeTextIntoDest(
+            `${JSON.stringify(sanitizedCheck, null, 2)}\n`,
+            stagingDir,
+            `${CHECKS_DIR}/${spec.checkId}/${CHECK_FILE}`,
+          ),
+          copyFileIntoDestAndVerifyHash(
+            spec.scriptFull,
+            stagingDir,
+            spec.scriptRel,
+            spec.scriptHash,
+            `check "${spec.checkId}" script`,
+          ),
+          copyFileIntoDestAndVerifyHash(
+            spec.paramsFull,
+            stagingDir,
+            spec.paramsRel,
+            spec.paramsHash,
+            `check "${spec.checkId}" params`,
+          ),
+          // Intentionally leave checks/<id>/out/ empty so run_all.py proves clean regeneration from scratch.
+          mkdir(path.join(stagingDir, ...spec.outRel.split("/")), { recursive: true }),
+          copyFileIntoDestAndVerifyHash(
+            spec.resultFull,
+            stagingDir,
+            `${EXPECTED_DIR}/${spec.checkId}/${RESULT_FILE}`,
+            spec.resultHash,
+            `check "${spec.checkId}" result`,
+          ),
+        ];
+        if (
+          spec.expectedFigurePath !== undefined &&
+          spec.expectedFigureFull !== undefined &&
+          spec.expectedFigureHash !== undefined
+        ) {
+          copyOps.push(
+            copyFileIntoDestAndVerifyHash(
+              spec.expectedFigureFull,
+              stagingDir,
+              `${EXPECTED_DIR}/${spec.checkId}/${spec.expectedFigurePath}`,
+              spec.expectedFigureHash,
+              `check "${spec.checkId}" figure`,
+            ),
+          );
+        }
+        const fpJson = exportedRowFingerprintJsonById.get(spec.checkId);
+        if (fpJson !== undefined) {
+          copyOps.push(
+            writeTextIntoDest(
+              fpJson,
+              stagingDir,
+              `${CHECKS_DIR}/${spec.checkId}/${ROW_FINGERPRINTS_FILE}`,
+            ),
+          );
+        }
         if (
           spec.resolvedLockFull !== undefined &&
           spec.resolvedLockRel !== undefined &&
           spec.resolvedLockHash !== undefined
         ) {
-          await copyFileIntoDestAndVerifyHash(
-            spec.resolvedLockFull,
-            stagingDir,
-            spec.resolvedLockRel,
-            spec.resolvedLockHash,
-            `check "${spec.checkId}" ${RESOLVED_REQUIREMENTS_LOCK_FILE}`,
+          copyOps.push(
+            copyFileIntoDestAndVerifyHash(
+              spec.resolvedLockFull,
+              stagingDir,
+              spec.resolvedLockRel,
+              spec.resolvedLockHash,
+              `check "${spec.checkId}" ${RESOLVED_REQUIREMENTS_LOCK_FILE}`,
+            ),
           );
         }
         if (spec.condaEnvFull !== undefined && spec.condaEnvRel !== undefined && spec.condaEnvHash !== undefined) {
-          await copyFileIntoDestAndVerifyHash(
-            spec.condaEnvFull,
-            stagingDir,
-            spec.condaEnvRel,
-            spec.condaEnvHash,
-            `check "${spec.checkId}" ${CONDA_ENVIRONMENT_FILE}`,
+          copyOps.push(
+            copyFileIntoDestAndVerifyHash(
+              spec.condaEnvFull,
+              stagingDir,
+              spec.condaEnvRel,
+              spec.condaEnvHash,
+              `check "${spec.checkId}" ${CONDA_ENVIRONMENT_FILE}`,
+            ),
           );
         }
-      }
+        await Promise.all(copyOps);
+      });
 
-      for (const spec of passageCheckCopySpecs) {
+      await mapWithConcurrency(passageCheckCopySpecs, EXPORT_IO_CONCURRENCY, async (spec) => {
         const sanitizedCheck = sanitizeCheckForExport(exportProject.checks[spec.checkId]!);
         await writeTextIntoDest(
           `${JSON.stringify(sanitizedCheck, null, 2)}\n`,
@@ -2990,7 +5312,7 @@ export async function exportReproducibleBundle(
         if (spec.cropRel !== undefined && spec.cropFull !== undefined) {
           await copyFileIntoDest(spec.cropFull, stagingDir, spec.cropRel);
         }
-      }
+      });
 
       const stagedRunAllPath = path.join(stagingDir, RUN_ALL_FILE);
       await writeFile(stagedRunAllPath, buildRunAllPython(tolerance), "utf8");
