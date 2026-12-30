@@ -61,7 +61,17 @@ jobs:
           python-version: "3.12"
 
       - name: Install macOS PDF tools (poppler)
-        run: brew install poppler
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then SUBDIR="osx-arm64"; else SUBDIR="osx-64"; fi
+          mkdir -p "$RUNNER_TEMP/micromamba"
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/${SUBDIR}/latest" | tar -xj -C "$RUNNER_TEMP/micromamba" bin/micromamba
+          MAMBA_ROOT_PREFIX="$RUNNER_TEMP/micromamba" "$RUNNER_TEMP/micromamba/bin/micromamba" create -y -p "$RUNNER_TEMP/poppler" -c conda-forge --override-channels poppler
+          echo "$RUNNER_TEMP/poppler/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/poppler/bin/pdftotext" -v
+          "$RUNNER_TEMP/poppler/bin/pdfinfo" -v
+          "$RUNNER_TEMP/poppler/bin/pdftoppm" -v
 
       - name: Install Python Playwright, Chromium, and uv
         run: |
