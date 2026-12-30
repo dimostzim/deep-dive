@@ -1668,11 +1668,16 @@ time.sleep(30)
 
     // 4. Must-Fix #8: Failing/hanging agentRun.stop() never hangs autopilot.stop() and records stopReason = "teardown-failed".
     {
+      let markRunStarted!: () => void;
+      const runStarted = new Promise<void>((resolve) => {
+        markRunStarted = resolve;
+      });
       const brokenStopProgram: AgentProgram = {
         name: "Codex",
         defaultChoice: { model: "gpt-5.4" },
         listModels: async () => [{ name: "gpt-5.4", displayName: "gpt-5.4", efforts: [] }],
         startRun(): AgentRun {
+          markRunStarted();
           return {
             done: new Promise(() => {}),
             async stop() {
@@ -1699,7 +1704,7 @@ time.sleep(30)
         maxRuns: 2,
         stopWhen: "budget",
       });
-      await new Promise((r) => setTimeout(r, 80));
+      await runStarted;
       const stopped = await autopilot.stop("proj-teardown");
       assert.equal(stopped.isRunning, false);
       assert.equal(stopped.stopReason, "teardown-failed");

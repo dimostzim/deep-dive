@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -3014,49 +3015,67 @@ val = float(params.get("min_rise_pct", 10.0))
     );
     await assertPreserved("exit-0 verdict failed");
 
+    const mutateAfterStaging = (targetPath: string, mutatedContent: string) => ({
+      commandWrapper: (command: string, args: string[]) => {
+        if (args[0] === "script.py") {
+          writeFileSync(targetPath, mutatedContent, "utf8");
+        }
+        return { command, args };
+      },
+    });
+
     // 5a. Concurrent script.py edit detected at lock time
     const origScript = await readFile(scriptPath, "utf8");
-    const scriptEditTimer = setTimeout(() => {
-      void writeFile(scriptPath, `${origScript}\n# concurrent edit\n`, "utf8");
-    }, 60);
     try {
       await assert.rejects(
-        () => updateCheckParamsAndRerun(projectDir, "chk-primary", { min_rise_pct: 12, delay_s: 0.25 }),
+        () =>
+          updateCheckParamsAndRerun(
+            projectDir,
+            "chk-primary",
+            { min_rise_pct: 12 },
+            mutateAfterStaging(scriptPath, `${origScript}\n# concurrent edit\n`),
+          ),
         /script\.py changed during execution/i,
       );
     } finally {
-      clearTimeout(scriptEditTimer);
       await writeFile(scriptPath, origScript, "utf8");
     }
     await assertPreserved("concurrent script edit");
 
     // 5b. Concurrent declared input edit detected at lock time
     const origSource = await readFile(sourcePath, "utf8");
-    const inputEditTimer = setTimeout(() => {
-      void writeFile(sourcePath, `${origSource}P9,wild-type,treated,1.99\n`, "utf8");
-    }, 60);
     try {
       await assert.rejects(
-        () => updateCheckParamsAndRerun(projectDir, "chk-primary", { min_rise_pct: 12, delay_s: 0.25 }),
+        () =>
+          updateCheckParamsAndRerun(
+            projectDir,
+            "chk-primary",
+            { min_rise_pct: 12 },
+            mutateAfterStaging(sourcePath, `${origSource}P9,wild-type,treated,1.99\n`),
+          ),
         /input "growth-rates\.csv" changed during execution/i,
       );
     } finally {
-      clearTimeout(inputEditTimer);
       await writeFile(sourcePath, origSource, "utf8");
     }
     await assertPreserved("concurrent input edit");
 
     // 5c. Concurrent params.json edit detected at lock time
-    const paramsEditTimer = setTimeout(() => {
-      void writeFile(paramsPath, `${JSON.stringify({ input_file: "growth-rates.csv", min_rise_pct: 77 }, null, 2)}\n`, "utf8");
-    }, 60);
     try {
       await assert.rejects(
-        () => updateCheckParamsAndRerun(projectDir, "chk-primary", { min_rise_pct: 12, delay_s: 0.25 }),
+        () =>
+          updateCheckParamsAndRerun(
+            projectDir,
+            "chk-primary",
+            { min_rise_pct: 12 },
+            mutateAfterStaging(
+              paramsPath,
+              `${JSON.stringify({ input_file: "growth-rates.csv", min_rise_pct: 77 }, null, 2)}\n`,
+            ),
+          ),
         /params\.json changed during execution/i,
       );
     } finally {
-      clearTimeout(paramsEditTimer);
       await writeFile(paramsPath, origParams, "utf8");
     }
     await assertPreserved("concurrent params edit");
