@@ -45,7 +45,7 @@ jobs:
 
   check-macos:
     name: macOS — typecheck, build, verify bundle, and test
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
