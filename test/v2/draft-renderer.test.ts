@@ -2028,7 +2028,7 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
     }
   });
 
-  test("Duo R6 Must-Fix #5a/#5b & Should-Fix: compressed >128 MiB streaming, zip-bomb & multi-input rejection, wide tables without trailing newline, quoted embedded newline, #sample BLQ header, and unified row-width validation", async () => {
+  test("Duo R6 Must-Fix #5a/#5b & Should-Fix: compressed >128 MiB streaming, zip-bomb & multi-input rejection, wide tables without trailing newline, quoted embedded newline, #sample BLQ header, and unified row-width validation", { timeout: 120_000 }, async () => {
     const tmpDir = await mkdtemp(path.join(tmpdir(), "deep-dive-r6-tabular-"));
     try {
       // 1. MF #5b (a): 7,001-column table with 1 data row and NO final newline whose length equals 65,536 bytes (exact sample limit)

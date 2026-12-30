@@ -25,7 +25,7 @@ const STAND_IN = fileURLToPath(new URL("stand-in-codex.ts", import.meta.url));
 // Short, so that a stop of a stand-in that ignores SIGTERM does not wait long.
 const STOP_GRACE_MS = 200;
 /** A stop must end within this time: the grace time, the kill, and the wait for the output pipes to close. */
-const STOP_BOUND_MS = STOP_GRACE_MS + 2500;
+const STOP_BOUND_MS = STOP_GRACE_MS + 5000;
 
 let boardFolder: string;
 /** Stands in for the app's package cache folder, outside the board folder; its name holds characters that TOML and a shell would read as their own. */

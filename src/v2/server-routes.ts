@@ -2443,11 +2443,6 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         const briefStatus = outcome.directionBrief?.status ?? latestProject.directionBrief?.status;
 
         if (briefStatus === "skipped" && !latestProject.claims.some((c) => c.retiredAt === undefined)) {
-          const currentMap = postProcessingRunsByProject.get(projectId);
-          currentMap?.delete(launched.runId);
-          if (currentMap && currentMap.size === 0) {
-            postProcessingRunsByProject.delete(projectId);
-          }
           if (activeDirectionGrillByProject.get(projectId)?.token === runToken) {
             activeDirectionGrillByProject.delete(projectId);
           }
@@ -2491,12 +2486,12 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         if (activeDirectionGrillByProject.get(projectId)?.token === runToken) {
           activeDirectionGrillByProject.delete(projectId);
         }
+        const currentMap = postProcessingRunsByProject.get(projectId);
+        currentMap?.delete(launched.runId);
+        if (currentMap && currentMap.size === 0) {
+          postProcessingRunsByProject.delete(projectId);
+        }
         if (!handedOffToIntake) {
-          const currentMap = postProcessingRunsByProject.get(projectId);
-          currentMap?.delete(launched.runId);
-          if (currentMap && currentMap.size === 0) {
-            postProcessingRunsByProject.delete(projectId);
-          }
           releaseOutermostRun(projectId, runToken, { allowDrain: true });
         }
         if (!deletingProjects.has(projectId)) {
