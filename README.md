@@ -26,8 +26,8 @@ Python analyses run offline inside an OS sandbox (`sandbox-exec` on macOS, `bubb
 
 ## Install
 
-- **macOS 13 or later (Apple Silicon)** · Download [Deep-Dive-1.4.1-arm64.dmg](https://github.com/dimostzim/deep-dive/releases/download/v1.4.1/Deep-Dive-1.4.1-arm64.dmg) and drag Deep Dive into Applications. Apple has not notarized the app. After the first launch attempt, open **System Settings → Privacy & Security → Open Anyway**.
-- **Linux (x64, Ubuntu or Debian)** · Download [deep-dive_1.4.1_amd64.deb](https://github.com/dimostzim/deep-dive/releases/download/v1.4.1/deep-dive_1.4.1_amd64.deb) and run `sudo apt install ./deep-dive_1.4.1_amd64.deb` in the download directory.
+- **macOS 13 or later (Apple Silicon)** · Download [Deep-Dive-1.4.2-arm64.dmg](https://github.com/dimostzim/deep-dive/releases/download/v1.4.2/Deep-Dive-1.4.2-arm64.dmg) and drag Deep Dive into Applications. Apple has not notarized the app. After the first launch attempt, open **System Settings → Privacy & Security → Open Anyway**.
+- **Linux (x64, Ubuntu or Debian)** · Download [deep-dive_1.4.2_amd64.deb](https://github.com/dimostzim/deep-dive/releases/download/v1.4.2/deep-dive_1.4.2_amd64.deb) and run `sudo apt install ./deep-dive_1.4.2_amd64.deb` in the download directory.
 
 Open Deep Dive and use the model picker to install an agent program and sign in.
 

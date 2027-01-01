@@ -105,12 +105,20 @@ describe("verify-bundle", () => {
     const readme = readFileSync(path.join(repoRoot, "README.md"), "utf8");
     const version = pkg.version;
     assert.ok(
-      readme.includes(`https://github.com/dimostzim/deep-dive/releases/download/v${version}/Deep-Dive-${version}-arm64.dmg`),
-      `README.md macOS installer link must match package.json version ${version}`,
+      readme.includes(
+        `[Deep-Dive-${version}-arm64.dmg](https://github.com/dimostzim/deep-dive/releases/download/v${version}/Deep-Dive-${version}-arm64.dmg)`,
+      ),
+      `README.md macOS installer link and label must match package.json version ${version}`,
     );
     assert.ok(
-      readme.includes(`https://github.com/dimostzim/deep-dive/releases/download/v${version}/deep-dive_${version}_amd64.deb`),
-      `README.md Linux installer link must match package.json version ${version}`,
+      readme.includes(
+        `[deep-dive_${version}_amd64.deb](https://github.com/dimostzim/deep-dive/releases/download/v${version}/deep-dive_${version}_amd64.deb)`,
+      ),
+      `README.md Linux installer link and label must match package.json version ${version}`,
+    );
+    assert.ok(
+      readme.includes(`sudo apt install ./deep-dive_${version}_amd64.deb`),
+      `README.md Linux install command must match package.json version ${version}`,
     );
   });
 });
