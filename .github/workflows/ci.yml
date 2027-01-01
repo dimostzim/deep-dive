@@ -66,8 +66,8 @@ jobs:
           ARCH=$(uname -m)
           if [ "$ARCH" = "arm64" ]; then SUBDIR="osx-arm64"; else SUBDIR="osx-64"; fi
           mkdir -p "$RUNNER_TEMP/micromamba"
-          curl -fsSL "https://micro.mamba.pm/api/micromamba/${SUBDIR}/latest" | tar -xj -C "$RUNNER_TEMP/micromamba" bin/micromamba
-          MAMBA_ROOT_PREFIX="$RUNNER_TEMP/micromamba" "$RUNNER_TEMP/micromamba/bin/micromamba" create -y -p "$RUNNER_TEMP/poppler" -c conda-forge --override-channels poppler
+          curl -fsSL "https://conda.anaconda.org/conda-forge/${SUBDIR}/micromamba-2.10.0-1.tar.bz2" | tar -xj -C "$RUNNER_TEMP/micromamba" bin/micromamba
+          MAMBA_ROOT_PREFIX="$RUNNER_TEMP/micromamba" "$RUNNER_TEMP/micromamba/bin/micromamba" create -y -p "$RUNNER_TEMP/poppler" -c conda-forge --override-channels poppler=26.12.0
           echo "$RUNNER_TEMP/poppler/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/poppler/bin/pdftotext" -v
           "$RUNNER_TEMP/poppler/bin/pdfinfo" -v
