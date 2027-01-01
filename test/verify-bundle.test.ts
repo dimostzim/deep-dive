@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 // @ts-expect-error ESM packaging config without a .d.ts declaration.
 import { createElectronBuilderConfig } from "../electron-builder.config.mjs";
 import { verifyMainBundle, verifyPreloadBundle } from "../scripts/verify-bundle.ts";
@@ -94,5 +97,20 @@ describe("verify-bundle", () => {
       assert.equal(releaseConfig.mac.identity, undefined, `expected Developer ID auto-discovery for ${envVar}`);
       assert.equal(releaseConfig.mac.notarize, undefined, `expected notarization not disabled for ${envVar}`);
     }
+  });
+
+  it("keeps README installer download links aligned with package.json version", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as { version: string };
+    const readme = readFileSync(path.join(repoRoot, "README.md"), "utf8");
+    const version = pkg.version;
+    assert.ok(
+      readme.includes(`https://github.com/dimostzim/deep-dive/releases/download/v${version}/Deep-Dive-${version}-arm64.dmg`),
+      `README.md macOS installer link must match package.json version ${version}`,
+    );
+    assert.ok(
+      readme.includes(`https://github.com/dimostzim/deep-dive/releases/download/v${version}/deep-dive_${version}_amd64.deb`),
+      `README.md Linux installer link must match package.json version ${version}`,
+    );
   });
 });
