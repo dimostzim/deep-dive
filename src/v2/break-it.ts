@@ -773,7 +773,7 @@ def _parse_delimited_records(raw_text: str, delim: str) -> list[list[str]]:
         field_chars.append(ch)
         i += 1
     if in_quotes:
-        raise ValueError("unclosed quoted field")
+        raise ValueError(f"unclosed quoted field (row {emitted_rows + 1})")
     if field_chars or row or field_started_quoted:
         row.append("".join(field_chars))
         records.append((row, row_had_quoted_field))
@@ -1212,6 +1212,7 @@ def _iter_delimited_records_streaming(text_stream, delim: str):
     field_started_quoted = False
     field_closed_quote = False
     row_had_quoted_field = False
+    emitted_rows = 0
     carry = ""
 
     def _emit_if_non_blank(r: list[str], had_q: bool) -> bool:
@@ -1254,6 +1255,7 @@ def _iter_delimited_records_streaming(text_stream, delim: str):
                 for cell in fields:
                     if len(cell) > _MAX_TABULAR_FIELD_CHARS:
                         raise ValueError(f"field exceeds maximum size of {_MAX_TABULAR_FIELD_CHARS} characters")
+                emitted_rows += 1
                 yield fields
             if is_eof:
                 break
@@ -1313,6 +1315,7 @@ def _iter_delimited_records_streaming(text_stream, delim: str):
                     field_started_quoted = False
                     field_closed_quote = False
                     if _emit_if_non_blank(row, row_had_quoted_field):
+                        emitted_rows += 1
                         yield row
                     row = []
                     row_had_quoted_field = False
@@ -1340,7 +1343,7 @@ def _iter_delimited_records_streaming(text_stream, delim: str):
                     if verdict == "too-large":
                         raise ValueError(f"quoted field exceeds maximum size of {_MAX_TABULAR_FIELD_CHARS} characters")
                     if verdict == "unclosed":
-                        raise ValueError("unclosed quoted field")
+                        raise ValueError(f"unclosed quoted field (row {emitted_rows + 1})")
                     if verdict == "yes":
                         in_quotes = True
                         field_started_quoted = True
@@ -1371,6 +1374,7 @@ def _iter_delimited_records_streaming(text_stream, delim: str):
                 field_len = 0
                 field_started_quoted = False
                 if _emit_if_non_blank(row, row_had_quoted_field):
+                    emitted_rows += 1
                     yield row
                 row = []
                 row_had_quoted_field = False
@@ -1389,7 +1393,7 @@ def _iter_delimited_records_streaming(text_stream, delim: str):
             break
 
     if in_quotes:
-        raise ValueError("unclosed quoted field")
+        raise ValueError(f"unclosed quoted field (row {emitted_rows + 1})")
     if field_chars or row or field_started_quoted:
         row.append("".join(field_chars))
         if _emit_if_non_blank(row, row_had_quoted_field):
@@ -1401,6 +1405,16 @@ def _is_simple_numeric(cell: str) -> bool:
     return bool(trimmed) and bool(_SIMPLE_NUMERIC_RE.match(trimmed))
 
 
+def _looks_like_question_header_cell(cell: str) -> bool:
+    trimmed = (cell or "").strip()
+    if not trimmed or len(trimmed) > 48 or not trimmed.endswith("?"):
+        return False
+    if "." in trimmed or "!" in trimmed:
+        return False
+    words = trimmed.split()
+    return 1 <= len(words) <= 5
+
+
 def _looks_like_prose_header_cell(cell: str, allow_abbreviated: bool = True) -> bool:
     trimmed = (cell or "").strip()
     if not trimmed:
@@ -1408,7 +1422,11 @@ def _looks_like_prose_header_cell(cell: str, allow_abbreviated: bool = True) -> 
     words = trimmed.split()
     if len(words) < 2:
         return False
-    if trimmed[-1] in ("!", "?"):
+    if trimmed.endswith("?"):
+        if allow_abbreviated and _looks_like_question_header_cell(trimmed):
+            return False
+        return True
+    if trimmed.endswith("!"):
         return True
     if trimmed.endswith("."):
         if allow_abbreviated and len(trimmed) <= 36 and len(words) <= 4 and not _PROSE_CLAUSE_WORD_RE.search(trimmed) and _ABBREV_END_RE.match(words[-1]):
@@ -1496,7 +1514,21 @@ def _eval_delim_sample(sample: str, delim: str):
         r_matches = len(r_rows)
         r_ratio = r_matches / len(data_rows)
         is_trailing_empty = r_matches > 0 and all((r[-1] or "").strip() == "" for r in r_rows)
-        if r_ratio >= 0.9 and not is_trailing_empty and _row_looks_like_header(header_row) and (header_cols < 2 or exact_ratio < 0.9):
+        is_decimal_comma_single_col = (
+            delim == ","
+            and header_cols == 1
+            and r_matches > 0
+            and all(
+                len(r) != 2
+                or (
+                    bool(re.match(r"^-?\\d+$", (r[0] or "").strip()))
+                    and bool(re.match(r"^\\d+$", (r[1] or "").strip()))
+                )
+                for r in data_rows
+            )
+            and not any(line.lstrip().startswith('"') for line in sample.splitlines()[1:])
+        )
+        if r_ratio >= 0.9 and not is_trailing_empty and not is_decimal_comma_single_col and _row_looks_like_header(header_row) and (header_cols < 2 or exact_ratio < 0.9):
             return {
                 "delim": delim,
                 "header_cols": header_cols,

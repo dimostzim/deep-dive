@@ -793,6 +793,7 @@ async function* streamCsvRecords(
   let fieldStartedQuoted = false;
   let fieldClosedQuote = false;
   let rowHadQuotedField = false;
+  let emittedRows = 0;
   let carry = "";
 
   const chunks = streamDecodedTextChunks(
@@ -854,6 +855,7 @@ async function* streamCsvRecords(
           fieldStartedQuoted = false;
           fieldClosedQuote = false;
           if (rowHadQuotedField || !(row.length === 1 && row[0]!.trim() === "")) {
+            emittedRows += 1;
             yield row;
           }
           row = [];
@@ -891,7 +893,7 @@ async function* streamCsvRecords(
             );
           }
           if (tsvQuote === "unclosed") {
-            throw new Error("Malformed TSV: unclosed quoted field");
+            throw new Error(`Malformed TSV: unclosed quoted field (row ${emittedRows + 1})`);
           }
           if (tsvQuote === "yes") {
             inQuotes = true;
@@ -931,6 +933,7 @@ async function* streamCsvRecords(
         field = "";
         fieldStartedQuoted = false;
         if (rowHadQuotedField || !(row.length === 1 && row[0]!.trim() === "")) {
+          emittedRows += 1;
           yield row;
         }
         row = [];

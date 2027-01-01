@@ -424,7 +424,10 @@ export function parseTabularRecords(rawText: string, delimiter: TabularDelimiter
           throw new Error(`Malformed TSV: quoted field exceeds maximum size of ${MAX_TABULAR_FIELD_CHARS} characters`);
         }
         if (decision === "unclosed") {
-          throw new Error("Malformed TSV: unclosed quoted field");
+          const nonBlankCount = records.filter(
+            (rec) => rec.hadQuotedField || !(rec.fields.length === 1 && rec.fields[0]!.trim() === ""),
+          ).length;
+          throw new Error(`Malformed TSV: unclosed quoted field (row ${nonBlankCount + 1})`);
         }
         if (decision === "yes") {
           inQuotes = true;
@@ -644,12 +647,27 @@ function looksLikeAbbreviatedHeaderCell(cell: string): boolean {
   return /^[A-Za-z]{1,5}\.$/.test(lastWord) || /^[A-Za-z](?:\.[A-Za-z])+\.$/.test(lastWord);
 }
 
+function looksLikeQuestionHeaderCell(cell: string): boolean {
+  const trimmed = cell.trim();
+  if (trimmed.length === 0 || trimmed.length > 48) return false;
+  if (!trimmed.endsWith("?")) return false;
+  if (/[.!]/.test(trimmed)) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 5;
+}
+
 function looksLikeProseSentenceCell(cell: string, allowAbbreviatedHeaders = false): boolean {
   const trimmed = cell.trim();
   if (trimmed.length === 0) return false;
   const words = trimmed.split(/\s+/).filter(Boolean);
   if (words.length < 2) return false;
-  if (/[!?]$/.test(trimmed)) return true;
+  if (trimmed.endsWith("?")) {
+    if (allowAbbreviatedHeaders && looksLikeQuestionHeaderCell(trimmed)) {
+      return false;
+    }
+    return true;
+  }
+  if (trimmed.endsWith("!")) return true;
   if (trimmed.endsWith(".")) {
     if (allowAbbreviatedHeaders && looksLikeAbbreviatedHeaderCell(trimmed)) {
       return false;
@@ -722,9 +740,23 @@ function evaluateDelimiterCandidate(sample: string, delimiter: TabularDelimiter)
       const rRowRatio = rRowNameMatches / dataRows.length;
       const isTrailingDelimiterArtifact =
         rRowNameMatches > 0 && trailingEmptyExtraCount === rRowNameMatches;
+      const isDecimalCommaSingleCol =
+        delimiter === "," &&
+        headerCols === 1 &&
+        rRowNameMatches > 0 &&
+        dataRows.every(
+          (row) =>
+            row.length !== 2 ||
+            (/^-?\d+$/.test((row[0] ?? "").trim()) && /^\d+$/.test((row[1] ?? "").trim())),
+        ) &&
+        !sample
+          .split(/\r?\n/)
+          .slice(1)
+          .some((line) => line.trimStart().startsWith('"'));
       const shouldPreferRRowNames =
         rRowRatio >= 0.9 &&
         !isTrailingDelimiterArtifact &&
+        !isDecimalCommaSingleCol &&
         rowLooksLikeHeaderNames(headerRow, true) &&
         (headerCols < 2 || exactRatio < 0.9);
       if (shouldPreferRRowNames) {
@@ -1352,10 +1384,16 @@ function looksLikeTabularText(rawText: string, fileName: string, wasTruncated = 
   const dataRows = records.slice(1);
   const hasAnyNumericDataCell = dataRows.some((row) => row.some((cell) => isSimpleNumericLiteral(cell)));
 
-  // Match evaluateLayoutForDelimiter: allow short abbreviated headers ("Sample No.", "Std. Dev.")
-  // even on categorical tables, while prose-sentence checks below still reject notes fixtures.
+  const ext = getLowerExtension(stripGzipSuffix(fileName));
+  const isExplicitTabularExt = TABULAR_EXTENSIONS.has(ext);
+  // Match evaluateLayoutForDelimiter: allow short abbreviated or question headers ("Sample No.", "Passed QC?"),
+  // and do not reject explicit .csv/.tsv/.tab files with consistent multi-column numeric data solely for header punctuation.
   if (!headerRowLooksValid(headerCells, true)) {
-    return false;
+    const nonEmptyHeaders = headerCells.map((c) => c.trim()).filter((c) => c.length > 0);
+    const allNumericHeader = nonEmptyHeaders.length === 0 || nonEmptyHeaders.every((c) => isSimpleNumericLiteral(c));
+    if (!(isExplicitTabularExt && hasAnyNumericDataCell && !allNumericHeader)) {
+      return false;
+    }
   }
 
   const headerWordCounts = headerCells.map((cell) => cell.trim().split(/\s+/).filter(Boolean).length);
@@ -1370,8 +1408,7 @@ function looksLikeTabularText(rawText: string, fileName: string, wasTruncated = 
     }).length;
     if (sentenceEndingRows * 2 >= records.length) return false;
 
-    const ext = getLowerExtension(stripGzipSuffix(fileName));
-    if (!TABULAR_EXTENSIONS.has(ext) && ev.dataCols <= 3 && avgHeaderWords >= 2.5) {
+    if (!isExplicitTabularExt && ev.dataCols <= 3 && avgHeaderWords >= 2.5) {
       return false;
     }
     if (layout.delimiter === ";" && ev.dataCols <= 3 && avgHeaderWords >= 2.5) {

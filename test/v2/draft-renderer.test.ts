@@ -2932,4 +2932,62 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
     assert.match(md, /stress test ran and was inconclusive/i);
     assert.equal(md.includes("not yet stress-tested"), false);
   });
+
+  test("Fable v1.4.1 post-release review fixes: question-mark CSV headers, 1-column decimal-comma R-row-name guard, and semicolon decimal-comma hint", async () => {
+    const tmpDir = await mkdtemp(path.join(tmpdir(), "deep-dive-fable-v142-"));
+    try {
+      // 1. Must-Fix #1: CSV with question-mark header ("Passed QC?", "On treatment?") classifies as tabular and parses cleanly.
+      const questionCsv = [
+        "sample_id,group,value,Passed QC?,On treatment?",
+        "S1,ctrl,1.2,yes,no",
+        "S2,ctrl,1.4,yes,no",
+        "S3,drug,5.1,yes,yes",
+        "S4,drug,5.5,no,yes",
+        "",
+      ].join("\n");
+      const questionPath = path.join(tmpDir, "samples.csv");
+      await writeFile(questionPath, questionCsv, "utf8");
+      assert.equal(classifyInputFileKind("samples.csv", Buffer.from(questionCsv)), "tabular");
+      assert.equal(await classifyInputFileFromPath(questionPath), "tabular");
+      const qProf = await profileCsvFile(questionPath);
+      assert.equal(qProf.rowCount, 4);
+      assert.deepEqual(
+        qProf.columns.map((c) => c.name),
+        ["sample_id", "group", "value", "Passed QC?", "On treatment?"],
+      );
+      const qUnit = await extractCsvDataUnit(questionPath, { sampleIdColumn: "sample_id", sourceFile: "samples.csv" });
+      assert.deepEqual(qUnit.unitIds, ["S1", "S2", "S3", "S4"]);
+
+      // Explicit .csv with numeric data and exclamation/descriptive header also stays tabular, while prose notes stay notes.
+      const exclCsv = "sample_id,group,value,QC Alert!\nS1,ctrl,1.2,ok\nS2,drug,5.4,ok\n";
+      assert.equal(classifyInputFileKind("qc.csv", Buffer.from(exclCsv)), "tabular");
+      assert.equal(
+        classifyInputFileKind("notes.csv", "Did treatment work?\nWe saw no improvement in this pilot.\n"),
+        "notes",
+      );
+
+      // 2. Should-Fix: 1-column European decimal-comma file (`value\n1,5\n2,7\n`) must NOT trigger R row names.
+      const decCommaOneCol = "value\n1,5\n2,7\n3,9\n";
+      const decPrep = prepareTabularText(decCommaOneCol, "dec.csv");
+      assert.equal(decPrep.hasRRowNames, false);
+
+      // 3. Should-Fix: Semicolon CSV with European decimal commas reports a helpful decimal-comma hint.
+      const semiDecCsv = "sample_id;group;value\nS1;ctrl;1,5\nS2;ctrl;1,8\nS3;drug;4,2\nS4;drug;4,6\n";
+      const semiProf = profileCsvText("euro.csv", semiDecCsv);
+      assert.throws(
+        () =>
+          validateCheckDesignAgainstCsv(
+            {
+              input_csv: "euro.csv",
+              value_column: "value",
+              comparison: { kind: "two-group", condition_column: "group", group_a: "drug", group_b: "ctrl" },
+            },
+            semiProf,
+          ),
+        /decimal-comma values such as "1,5".*convert decimal commas to periods/i,
+      );
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

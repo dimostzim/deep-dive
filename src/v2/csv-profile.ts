@@ -314,10 +314,12 @@ async function streamCsvRecords(
   let rowHadQuotedField = false;
   let pendingCR = false;
   let stoppedEarly = false;
+  let emittedRows = 0;
 
   const emitRow = () => {
     const isEmptyUnquoted = !rowHadQuotedField && row.length === 1 && row[0]!.trim() === "";
     if (!isEmptyUnquoted) {
+      emittedRows += 1;
       if (onRecord(row) === false) {
         stoppedEarly = true;
       }
@@ -368,7 +370,7 @@ async function streamCsvRecords(
             );
           }
           if (decision === "unclosed") {
-            throw new Error("Malformed TSV: unclosed quoted field");
+            throw new Error(`Malformed TSV: unclosed quoted field (row ${emittedRows + 1})`);
           }
           if (decision === "no") {
             field += ch;
@@ -602,7 +604,7 @@ export async function countCsvDataRowsStreaming(csvPath: string, delimiter?: Tab
               );
             }
             if (decision === "unclosed") {
-              throw new Error("Malformed TSV: unclosed quoted field");
+              throw new Error(`Malformed TSV: unclosed quoted field (row ${totalRecords + 1})`);
             }
             if (decision === "no") {
               fieldHasChars = true;
@@ -1023,8 +1025,15 @@ export function validateCheckDesignAgainstCsv(design: CheckDesign, profile: CsvP
 
   const valueCol = requireColumn(design.value_column, "value_column");
   if (valueCol.nonEmptyCount === 0 || valueCol.numericFraction < MIN_VALUE_NUMERIC_FRACTION) {
+    const decimalCommaExample =
+      valueCol.sampleValues.find((v) => /^-?\d+,\d+$/.test(v.trim())) ??
+      valueCol.distinctValues?.find((v) => /^-?\d+,\d+$/.test(v.trim()));
+    const decimalHint =
+      decimalCommaExample !== undefined
+        ? `; detected decimal-comma values such as "${decimalCommaExample.trim()}" (convert decimal commas to periods ".")`
+        : "";
     throw new Error(
-      `design.value_column ("${valueCol.name}") must be numeric (>= ${MIN_VALUE_NUMERIC_FRACTION * 100}% numeric, got ${(valueCol.numericFraction * 100).toFixed(1)}%)`,
+      `design.value_column ("${valueCol.name}") must be numeric (>= ${MIN_VALUE_NUMERIC_FRACTION * 100}% numeric, got ${(valueCol.numericFraction * 100).toFixed(1)}%${decimalHint})`,
     );
   }
 

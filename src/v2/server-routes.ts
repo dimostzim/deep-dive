@@ -4069,9 +4069,11 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
         let fieldStartedQuoted = false;
         let fieldClosedQuote = false;
         let rowHadQuotedField = false;
+        let emittedRows = 0;
         let carry = "";
 
         const handleRecord = (rec: string[]): void => {
+          emittedRows += 1;
           if (!sawHeader) {
             sawHeader = true;
             const cleaned = rec.map((raw, idx) => (idx === 0 ? raw.replace(/^\uFEFF/, "") : raw));
@@ -4189,7 +4191,7 @@ export function createV2ServerRouter(options: V2ServerRouterOptions): V2ServerRo
                   );
                 }
                 if (tsvQuote === "unclosed") {
-                  throw new Error("Malformed TSV: unclosed quoted field");
+                  throw new Error(`Malformed TSV: unclosed quoted field (row ${emittedRows + 1})`);
                 }
                 if (tsvQuote === "yes") {
                   inQuotes = true;

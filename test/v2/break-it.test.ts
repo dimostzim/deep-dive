@@ -2320,10 +2320,10 @@ describe("v1.4 T2 Stress-Test Correctness Regressions", () => {
       ].join("\n");
       const unclosedPath = path.join(workDir, "sources", "unclosed.tsv");
       writeFileSync(unclosedPath, unclosedTsv, "utf8");
-      await assert.rejects(() => profileCsvFile(unclosedPath), /unclosed quoted field/i);
-      await assert.rejects(() => profileCsvFileStreaming(unclosedPath), /unclosed quoted field/i);
-      await assert.rejects(() => countCsvDataRowsStreaming(unclosedPath), /unclosed quoted field/i);
-      await assert.rejects(() => extractCsvDataUnit(unclosedPath, { sampleIdColumn: "sample_id" }), /unclosed quoted field/i);
+      await assert.rejects(() => profileCsvFile(unclosedPath), /unclosed quoted field \(row 2\)/i);
+      await assert.rejects(() => profileCsvFileStreaming(unclosedPath), /unclosed quoted field \(row 2\)/i);
+      await assert.rejects(() => countCsvDataRowsStreaming(unclosedPath), /unclosed quoted field \(row 2\)/i);
+      await assert.rejects(() => extractCsvDataUnit(unclosedPath, { sampleIdColumn: "sample_id" }), /unclosed quoted field \(row 2\)/i);
 
       const unclosedParamsPath = path.join(workDir, "params-unclosed.json");
       const unclosedOutDir = path.join(workDir, "out-unclosed");
@@ -2348,7 +2348,44 @@ describe("v1.4 T2 Stress-Test Correctness Regressions", () => {
         timeout: 20_000,
       });
       assert.notEqual(unclosedProc.status, 0, "Python must reject unclosed quoted TSV field explicitly");
-      assert.match(unclosedProc.stderr, /unclosed quoted field/i);
+      assert.match(unclosedProc.stderr, /unclosed quoted field \(row 2\)/i);
+
+      // Fable Must-Fix #1 Python parity: CSV with question-mark header ("Passed QC?") runs cleanly in Break-It!
+      const qcCsv = [
+        "sample_id,arm,value,Passed QC?",
+        "S1,ctrl,1.0,yes",
+        "S2,ctrl,1.2,yes",
+        "S3,ctrl,1.1,yes",
+        "S4,drug,8.0,yes",
+        "S5,drug,8.2,yes",
+        "S6,drug,8.4,no",
+        "",
+      ].join("\n");
+      const qcPath = path.join(workDir, "sources", "qc-question.csv");
+      writeFileSync(qcPath, qcCsv, "utf8");
+      const qcParamsPath = path.join(workDir, "params-qc.json");
+      const qcOutDir = path.join(workDir, "out-qc");
+      mkdirSync(qcOutDir, { recursive: true });
+      writeFileSync(
+        qcParamsPath,
+        JSON.stringify(
+          buildLabelPermutationParams({
+            input_csv: "sources/qc-question.csv",
+            condition_column: "arm",
+            value_column: "value",
+            group_a: "drug",
+            group_b: "ctrl",
+            claim_assertion: "effect",
+          }),
+        ),
+        "utf8",
+      );
+      const qcProc = spawnSync("python3", ["perm.py", "--params", qcParamsPath, "--out", qcOutDir], {
+        cwd: workDir,
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+      assert.equal(qcProc.status, 0, `Python Break-It must accept "Passed QC?" CSV header: ${qcProc.stderr}`);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
