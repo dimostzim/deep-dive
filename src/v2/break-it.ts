@@ -665,11 +665,21 @@ def _parse_delimited_records(raw_text: str, delim: str) -> list[list[str]]:
     row_had_quoted_field = False
     i = 0
     n = len(text)
+    def _current_row_num() -> int:
+        return (
+            sum(
+                1
+                for fields, had_quoted in records
+                if had_quoted or not (len(fields) == 1 and fields[0].strip() == "")
+            )
+            + 1
+        )
+
     while i < n:
         if in_quotes:
             q = text.find('"', i)
             if q == -1:
-                raise ValueError("unclosed quoted field")
+                raise ValueError(f"unclosed quoted field (row {_current_row_num()})")
             if q > i:
                 seg = text[i:q]
                 field_len += len(seg)
@@ -728,7 +738,7 @@ def _parse_delimited_records(raw_text: str, delim: str) -> list[list[str]]:
                 if verdict == "too-large":
                     raise ValueError(f"quoted field exceeds maximum size of {_MAX_TABULAR_FIELD_CHARS} characters")
                 if verdict == "unclosed":
-                    raise ValueError("unclosed quoted field")
+                    raise ValueError(f"unclosed quoted field (row {_current_row_num()})")
                 if verdict == "yes":
                     in_quotes = True
                     field_started_quoted = True
@@ -773,7 +783,7 @@ def _parse_delimited_records(raw_text: str, delim: str) -> list[list[str]]:
         field_chars.append(ch)
         i += 1
     if in_quotes:
-        raise ValueError(f"unclosed quoted field (row {emitted_rows + 1})")
+        raise ValueError(f"unclosed quoted field (row {_current_row_num()})")
     if field_chars or row or field_started_quoted:
         row.append("".join(field_chars))
         records.append((row, row_had_quoted_field))

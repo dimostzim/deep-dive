@@ -1025,15 +1025,16 @@ export function validateCheckDesignAgainstCsv(design: CheckDesign, profile: CsvP
 
   const valueCol = requireColumn(design.value_column, "value_column");
   if (valueCol.nonEmptyCount === 0 || valueCol.numericFraction < MIN_VALUE_NUMERIC_FRACTION) {
-    const decimalCommaExample =
-      valueCol.sampleValues.find((v) => /^-?\d+,\d+$/.test(v.trim())) ??
-      valueCol.distinctValues?.find((v) => /^-?\d+,\d+$/.test(v.trim()));
-    const decimalHint =
-      decimalCommaExample !== undefined
-        ? `; detected decimal-comma values such as "${decimalCommaExample.trim()}" (convert decimal commas to periods ".")`
+    const commaFormattedRe = /^-?\d+(?:,\d+)+$/;
+    const commaFormattedExample =
+      valueCol.sampleValues.find((v) => commaFormattedRe.test(v.trim())) ??
+      valueCol.distinctValues?.find((v) => commaFormattedRe.test(v.trim()));
+    const commaHint =
+      commaFormattedExample !== undefined
+        ? `; detected comma-formatted values such as "${commaFormattedExample.trim()}" (decimal comma or thousands separator; verify format before normalizing)`
         : "";
     throw new Error(
-      `design.value_column ("${valueCol.name}") must be numeric (>= ${MIN_VALUE_NUMERIC_FRACTION * 100}% numeric, got ${(valueCol.numericFraction * 100).toFixed(1)}%${decimalHint})`,
+      `design.value_column ("${valueCol.name}") must be numeric (>= ${MIN_VALUE_NUMERIC_FRACTION * 100}% numeric, got ${(valueCol.numericFraction * 100).toFixed(1)}%${commaHint})`,
     );
   }
 

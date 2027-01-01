@@ -2386,6 +2386,33 @@ describe("v1.4 T2 Stress-Test Correctness Regressions", () => {
         timeout: 20_000,
       });
       assert.equal(qcProc.status, 0, `Python Break-It must accept "Passed QC?" CSV header: ${qcProc.stderr}`);
+
+      // Fable S1: _parse_delimited_records ending inside an open quote must raise ValueError("unclosed quoted field (row N)"), never NameError.
+      const pyParseCheck = spawnSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import importlib.util, sys",
+            "spec = importlib.util.spec_from_file_location('perm_mod', sys.argv[1])",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "for sample in ('a,b\\n1,\"unclosed', 'a,b\\n1,\"'):",
+            "    try:",
+            "        mod._parse_delimited_records(sample, ',')",
+            "        print('UNEXPECTED_SUCCESS')",
+            "    except ValueError as e:",
+            "        print('VALUE_ERROR:', str(e))",
+          ].join("\n"),
+          path.join(workDir, "perm.py"),
+        ],
+        { cwd: workDir, encoding: "utf8", timeout: 10_000 },
+      );
+      assert.equal(pyParseCheck.status, 0, pyParseCheck.stderr);
+      assert.deepEqual(
+        pyParseCheck.stdout.trim().split(/\r?\n/),
+        ["VALUE_ERROR: unclosed quoted field (row 2)", "VALUE_ERROR: unclosed quoted field (row 2)"],
+      );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

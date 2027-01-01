@@ -2971,7 +2971,9 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
       const decPrep = prepareTabularText(decCommaOneCol, "dec.csv");
       assert.equal(decPrep.hasRRowNames, false);
 
-      // 3. Should-Fix: Semicolon CSV with European decimal commas reports a helpful decimal-comma hint.
+      // 3. Must-Fix #1 (Fable v1.4.2): Comma-formatted values (both European decimal commas like "1,5" AND
+      //    Excel thousands separators like "1,234" / "12,500") report a neutral hint naming both possibilities
+      //    and NEVER advise blindly converting commas to periods.
       const semiDecCsv = "sample_id;group;value\nS1;ctrl;1,5\nS2;ctrl;1,8\nS3;drug;4,2\nS4;drug;4,6\n";
       const semiProf = profileCsvText("euro.csv", semiDecCsv);
       assert.throws(
@@ -2984,7 +2986,32 @@ describe("Track A Store, Evaluator & Draft Renderer regressions", () => {
             },
             semiProf,
           ),
-        /decimal-comma values such as "1,5".*convert decimal commas to periods/i,
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /comma-formatted values such as "1,5" \(decimal comma or thousands separator/i);
+          assert.doesNotMatch(err.message, /convert decimal commas to periods/i);
+          return true;
+        },
+      );
+
+      const thousandsCsv = 'sample_id,group,value\nS1,ctrl,850\nS2,ctrl,"1,234"\nS3,drug,"12,500"\nS4,drug,"1,234,567"\n';
+      const thousandsProf = profileCsvText("excel-thousands.csv", thousandsCsv);
+      assert.throws(
+        () =>
+          validateCheckDesignAgainstCsv(
+            {
+              input_csv: "excel-thousands.csv",
+              value_column: "value",
+              comparison: { kind: "two-group", condition_column: "group", group_a: "drug", group_b: "ctrl" },
+            },
+            thousandsProf,
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /comma-formatted values such as "1,234" \(decimal comma or thousands separator/i);
+          assert.doesNotMatch(err.message, /convert decimal commas to periods/i);
+          return true;
+        },
       );
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
