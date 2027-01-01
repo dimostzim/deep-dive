@@ -2075,55 +2075,77 @@ def _publish_check_output(
             f"manifest expectedFigureHash ({recorded_fig_hash}); refusing to publish mismatched figure"
         )
 
-    if out_dest.exists():
-        shutil.rmtree(out_dest)
-    out_dest.mkdir(parents=True, exist_ok=True)
+    out_tmp = out_dest.parent / f".out.tmp.{os.getpid()}"
+    if out_tmp.exists():
+        shutil.rmtree(out_tmp)
+    out_tmp.mkdir(parents=True, exist_ok=True)
 
     published_fig_hash: str | None = None
-    if differs_from_verified:
-        if preserved_existing_bytes is not None:
-            (out_dest / "result.json").write_bytes(preserved_existing_bytes)
-            published_hash = recorded_result_hash
-        else:
-            shutil.copy2(expected_result_path, out_dest / "result.json")
-            published_hash = expected_hash
-
-        if replay_out_dest.exists():
-            shutil.rmtree(replay_out_dest)
-        replay_out_dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(actual_result_path, replay_out_dest / "result.json")
-        replay_result_dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(actual_result_path, replay_result_dest)
-
-        if isinstance(fig_rel, str) and actual_fig_src is not None:
-            fig_dst = out_dest / Path(*fig_rel.split("/"))
-            fig_dst.parent.mkdir(parents=True, exist_ok=True)
-            if preserved_existing_fig_bytes is not None:
-                fig_dst.write_bytes(preserved_existing_fig_bytes)
-                published_fig_hash = recorded_fig_hash or expected_fig_hash
-            elif expected_fig_path is not None and expected_fig_path.is_file() and not expected_fig_path.is_symlink():
-                shutil.copy2(expected_fig_path, fig_dst)
-                published_fig_hash = expected_fig_hash
+    try:
+        if differs_from_verified:
+            if preserved_existing_bytes is not None:
+                (out_tmp / "result.json").write_bytes(preserved_existing_bytes)
+                published_hash = recorded_result_hash
             else:
-                raise ValueError(
-                    f"{cid}: missing verified expected/{cid}/{fig_rel}; refusing to publish drifted figure beside original result.json"
-                )
+                shutil.copy2(expected_result_path, out_tmp / "result.json")
+                published_hash = expected_hash
 
-            replay_fig_dst = replay_out_dest / Path(*fig_rel.split("/"))
-            replay_fig_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(actual_fig_src, replay_fig_dst)
-    else:
-        shutil.copy2(actual_result_path, out_dest / "result.json")
-        published_hash = actual_hash
-        if isinstance(fig_rel, str) and actual_fig_src is not None:
-            fig_dst = out_dest / Path(*fig_rel.split("/"))
-            fig_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(actual_fig_src, fig_dst)
-            published_fig_hash = actual_fig_hash
-        if replay_result_dest.is_file() and not replay_result_dest.is_symlink():
-            replay_result_dest.unlink()
-        if replay_out_dest.exists():
-            shutil.rmtree(replay_out_dest)
+            if isinstance(fig_rel, str) and actual_fig_src is not None:
+                fig_dst = out_tmp / Path(*fig_rel.split("/"))
+                fig_dst.parent.mkdir(parents=True, exist_ok=True)
+                if preserved_existing_fig_bytes is not None:
+                    fig_dst.write_bytes(preserved_existing_fig_bytes)
+                    published_fig_hash = recorded_fig_hash or expected_fig_hash
+                elif expected_fig_path is not None and expected_fig_path.is_file() and not expected_fig_path.is_symlink():
+                    shutil.copy2(expected_fig_path, fig_dst)
+                    published_fig_hash = expected_fig_hash
+                else:
+                    raise ValueError(
+                        f"{cid}: missing verified expected/{cid}/{fig_rel}; refusing to publish drifted figure beside original result.json"
+                    )
+
+            if replay_out_dest.exists():
+                shutil.rmtree(replay_out_dest)
+            replay_out_dest.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(actual_result_path, replay_out_dest / "result.json")
+            replay_result_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(actual_result_path, replay_result_dest)
+            if isinstance(fig_rel, str) and actual_fig_src is not None:
+                replay_fig_dst = replay_out_dest / Path(*fig_rel.split("/"))
+                replay_fig_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(actual_fig_src, replay_fig_dst)
+        else:
+            shutil.copy2(actual_result_path, out_tmp / "result.json")
+            published_hash = actual_hash
+            if isinstance(fig_rel, str) and actual_fig_src is not None:
+                fig_dst = out_tmp / Path(*fig_rel.split("/"))
+                fig_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(actual_fig_src, fig_dst)
+                published_fig_hash = actual_fig_hash
+            if replay_result_dest.is_file() and not replay_result_dest.is_symlink():
+                replay_result_dest.unlink()
+            if replay_out_dest.exists():
+                shutil.rmtree(replay_out_dest)
+
+        out_bak = out_dest.parent / f".out.bak.{os.getpid()}"
+        if out_bak.exists():
+            shutil.rmtree(out_bak)
+        moved_existing = False
+        try:
+            if out_dest.exists():
+                out_dest.rename(out_bak)
+                moved_existing = True
+            out_tmp.rename(out_dest)
+        except Exception:
+            if moved_existing and out_bak.exists() and not out_dest.exists():
+                out_bak.rename(out_dest)
+            raise
+        finally:
+            if out_bak.exists():
+                shutil.rmtree(out_bak, ignore_errors=True)
+    finally:
+        if out_tmp.exists():
+            shutil.rmtree(out_tmp, ignore_errors=True)
 
     return (
         published_hash,
@@ -5177,16 +5199,23 @@ export async function exportReproducibleBundle(
         mkdir(path.join(stagingDir, EXPECTED_DIR), { recursive: true }),
       ]);
 
+      const figureDisplayPaths: Record<string, string> = {};
+      for (const spec of dataCheckCopySpecs) {
+        if (spec.expectedFigurePath !== undefined) {
+          figureDisplayPaths[spec.checkId] = `${EXPECTED_DIR}/${spec.checkId}/${spec.expectedFigurePath}`;
+        }
+      }
+
       await Promise.all([
         writeTextIntoDest(serializeExportedProjectMeta(exportProject), stagingDir, PROJECT_FILE),
         writeTextIntoDest(serializeExportedClaimsDoc(exportProject), stagingDir, CLAIMS_FILE),
         writeFile(path.join(stagingDir, DRAFT_MD_FILE), renderDraftMarkdown(exportEvaluated), "utf8"),
         writeFile(
           path.join(stagingDir, DRAFT_HTML_FILE),
-          renderDraftHtml(
-            exportEvaluated,
-            Object.keys(embeddedFigures).length > 0 ? { embeddedFigures } : undefined,
-          ),
+          renderDraftHtml(exportEvaluated, {
+            ...(Object.keys(embeddedFigures).length > 0 ? { embeddedFigures } : {}),
+            ...(Object.keys(figureDisplayPaths).length > 0 ? { figureDisplayPaths } : {}),
+          }),
           "utf8",
         ),
         writeFile(

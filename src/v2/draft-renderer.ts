@@ -535,6 +535,8 @@ export function resolveTextWithLiveValues(
 export interface RenderDraftHtmlOptions {
   /** Map of checkId -> raw SVG string or base64 image data URI to embed safely. */
   embeddedFigures?: Record<string, string>;
+  /** Optional display path per checkId when a figure cannot be embedded (e.g. `expected/<id>/<fig>` in exported bundles). */
+  figureDisplayPaths?: Record<string, string>;
 }
 
 const PLAIN_PRIMARY_STATUS_LABELS: Record<ClaimPrimaryStatus, string> = {
@@ -3208,6 +3210,7 @@ function renderFiguresGalleryHtml(
   checksById: Readonly<Record<string, Check>>,
   checkFreshness: Readonly<Record<string, CheckFreshness>>,
   figureUris: ReadonlyMap<string, string>,
+  figureDisplayPaths?: ReadonlyMap<string, string>,
 ): string {
   const figureChecks = checks.filter((c) => figureUris.has(c.id) || Boolean(c.result?.figurePath));
   if (figureChecks.length === 0) {
@@ -3218,9 +3221,10 @@ function renderFiguresGalleryHtml(
       const uri = figureUris.get(check.id);
       const resolvedTitle = resolveTextWithLiveValues(check.title, checksById, { checkFreshness });
       const resolvedSummary = resolveTextWithLiveValues(check.summary, checksById, { checkFreshness });
+      const displayPath = figureDisplayPaths?.get(check.id) ?? check.result?.figurePath ?? "";
       const visualHtml = uri
         ? `<img src="${escapeHtml(uri)}" alt="${escapeHtml(resolvedTitle)}" class="figure-img"/>`
-        : `<div class="figure-placeholder">Figure file: <code>${escapeHtml(check.result?.figurePath ?? "")}</code> (not embedded)</div>`;
+        : `<div class="figure-placeholder">Figure file: <code>${escapeHtml(displayPath)}</code> (not embedded)</div>`;
       const originBadgeHtml = uri ? `<span class="pill pill-neutral">Original exported figure</span>` : "";
       const roleLabel = formatEvidenceRoleLabel(check.role);
       const rolePillHtml = roleLabel !== "" ? `<span class="pill pill-neutral">${escapeHtml(roleLabel)}</span>` : "";
@@ -3270,6 +3274,14 @@ export function renderDraftHtml(
     }
   }
 
+  const figureDisplayPaths = new Map<string, string>();
+  if (options?.figureDisplayPaths) {
+    for (const [checkId, rawPath] of Object.entries(options.figureDisplayPaths)) {
+      if (typeof rawPath === "string" && rawPath.trim().length > 0) {
+        figureDisplayPaths.set(checkId, rawPath);
+      }
+    }
+  }
   const allChecks = Object.values(project.checks).sort((a, b) => a.id.localeCompare(b.id));
   const claimsById = new Map(claims.map((c) => [c.claim.id, c]));
   const renderQuestions = getRenderQuestions(project);
@@ -3441,7 +3453,13 @@ export function renderDraftHtml(
 
   const pendingHtml = renderPendingChangesHtml(pendingChanges, claimsById, project.checks, checkFreshness);
   const rejectedHtml = renderRejectedChangesHtml(rejectedChanges, claimsById, project.checks, checkFreshness);
-  const galleryHtml = renderFiguresGalleryHtml(allChecks, project.checks, checkFreshness, figureUris);
+  const galleryHtml = renderFiguresGalleryHtml(
+    allChecks,
+    project.checks,
+    checkFreshness,
+    figureUris,
+    figureDisplayPaths.size > 0 ? figureDisplayPaths : undefined,
+  );
   const figureCount = allChecks.filter((c) => figureUris.has(c.id) || Boolean(c.result?.figurePath)).length;
 
   return `<!DOCTYPE html>

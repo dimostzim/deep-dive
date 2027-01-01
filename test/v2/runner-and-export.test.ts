@@ -7290,3 +7290,89 @@ test("R11 Standards 3: shared _validate_targeted_check_freshness rejects stale t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Fable Should-Fix: non-embedded PDF figure displays expected/<id>/<fig> in DRAFT.html and replay stages out/ atomically before replacing existing outputs", async () => {
+  const pdfScript = [
+    "import argparse, json, os",
+    "p = argparse.ArgumentParser()",
+    "p.add_argument('--params', required=True)",
+    "p.add_argument('--out', required=True)",
+    "a = p.parse_args()",
+    "os.makedirs(a.out, exist_ok=True)",
+    "with open(os.path.join(a.out, 'plot.pdf'), 'wb') as f:",
+    "    f.write(b'%PDF-1.4\\n% minimal pdf figure\\n%%EOF\\n')",
+    "with open(os.path.join(a.out, 'result.json'), 'w', encoding='utf-8') as f:",
+    "    json.dump({'verdict': 'supports', 'summary': 'PDF figure check passed.', 'metrics': {'wt_rise_pct': 19.0}, 'table': {'keyColumn': 'strain', 'columns': ['strain', 'delta_pct'], 'rows': [{'strain': 'wild-type', 'delta_pct': 19.0}]}, 'figurePath': 'plot.pdf'}, f)",
+    "",
+  ].join("\n");
+  const { projectDir, cleanup } = await createSampleWorkspace({
+    script: pdfScript,
+    params: { input_file: "growth-rates.csv" },
+  });
+  const exportRoot = await mkdtemp(path.join(tmpdir(), "deep-dive-fable-pdf-export-"));
+  try {
+    const run = await runDataCheck(projectDir, "chk-primary");
+    assert.equal(run.check.verdict, "supports");
+    const exportDir = path.join(exportRoot, "exported-pdf-fig");
+    const exported = await exportReproducibleBundle(projectDir, exportDir);
+    const html = await readFile(path.join(exportDir, "DRAFT.html"), "utf8");
+    assert.ok(
+      html.includes("Figure file: <code>expected/chk-primary/plot.pdf</code> (not embedded)"),
+      "Non-embedded PDF figure placeholder in fresh bundle DRAFT.html must point to expected/chk-primary/plot.pdf",
+    );
+
+    // First replay succeeds and populates checks/chk-primary/out/plot.pdf and result.json.
+    const firstReplay = await runPythonScript(exported.runAllPath);
+    assert.equal(firstReplay.exitCode, 0, `Initial replay failed: ${firstReplay.stderr}`);
+    const outResultPath = path.join(exportDir, "checks/chk-primary/out/result.json");
+    const outPdfPath = path.join(exportDir, "checks/chk-primary/out/plot.pdf");
+    const origOutResult = await readFile(outResultPath, "utf8");
+    const origOutPdf = await readFile(outPdfPath);
+
+    // Mutate expected/chk-primary/plot.pdf away while script drifts its PDF bytes -> _publish_check_output must fail BEFORE wiping out/!
+    await rm(path.join(exportDir, "expected/chk-primary/plot.pdf"));
+    const pythonCmd = process.platform === "win32" ? "python" : "python3";
+    const pyCheck = await execFileAsync(pythonCmd, [
+      "-c",
+      [
+        "import importlib.util, json, pathlib, sys, tempfile",
+        "bundle = pathlib.Path(sys.argv[1])",
+        "spec = importlib.util.spec_from_file_location('run_all', str(bundle / 'run_all.py'))",
+        "mod = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(mod)",
+        "manifest = json.loads((bundle / 'expected' / 'manifest.json').read_text(encoding='utf-8'))",
+        "entry = next(c for c in manifest['checks'] if c['id'] == 'chk-primary')",
+        "check_meta = json.loads((bundle / 'checks' / 'chk-primary' / 'check.json').read_text(encoding='utf-8'))",
+        "actual_payload = json.loads((bundle / 'expected' / 'chk-primary' / 'result.json').read_text(encoding='utf-8'))",
+        "with tempfile.TemporaryDirectory() as td:",
+        "    actual_dir = pathlib.Path(td)",
+        "    (actual_dir / 'result.json').write_bytes((bundle / 'expected' / 'chk-primary' / 'result.json').read_bytes() + b'\\n')",
+        "    (actual_dir / 'plot.pdf').write_bytes(b'%PDF-1.4\\n% drifted pdf\\n%%EOF\\n')",
+        "    try:",
+        "        mod._publish_check_output(",
+        "            'chk-primary',",
+        "            bundle / 'checks' / 'chk-primary' / 'out',",
+        "            actual_dir,",
+        "            actual_payload,",
+        "            bundle / 'expected' / 'chk-primary' / 'result.json',",
+        "            entry['expectedResultHash'],",
+        "            'plot.pdf',",
+        "            bundle / 'expected' / 'chk-primary' / 'plot.pdf',",
+        "            '',",
+        "            bundle / 'checks' / 'chk-primary' / 'replay_result.json',",
+        "            bundle / 'checks' / 'chk-primary' / 'replay_out',",
+        "        )",
+        "        print('UNEXPECTED_SUCCESS')",
+        "    except ValueError as e:",
+        "        print('EXPECTED_ERROR:', str(e))",
+      ].join("\n"),
+      exportDir,
+    ]);
+    assert.match(pyCheck.stdout, /EXPECTED_ERROR:/);
+    assert.equal(await readFile(outResultPath, "utf8"), origOutResult, "Existing out/result.json must survive failed publish");
+    assert.deepEqual(await readFile(outPdfPath), origOutPdf, "Existing out/plot.pdf must survive failed publish");
+  } finally {
+    await rm(exportRoot, { recursive: true, force: true });
+    await cleanup();
+  }
+});
